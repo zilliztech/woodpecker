@@ -174,7 +174,8 @@ EOF
     log "Step 4 done: etcd and MinIO ready"
 }
 
-wp_create_cr() {
+wp_create_cr() {  # $1 (optional) = server segmentSyncPolicy.maxEntries
+    local max_entries="${1:-}"
     log "=== Step 5: Creating WoodpeckerCluster ($REPLICAS replicas) ==="
 
     # Generate seeds
@@ -205,7 +206,8 @@ data:
         type: service
         rootPath: /woodpecker/data
       logstore:
-        segmentSyncPolicy:
+        segmentSyncPolicy:${max_entries:+
+          maxEntries: $max_entries}
           syncInterval: 1000
           syncMaxBytes: 4194304
         retentionPolicy:
