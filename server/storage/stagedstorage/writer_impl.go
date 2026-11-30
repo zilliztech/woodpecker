@@ -460,17 +460,7 @@ func (w *StagedFileWriter) rollBufferAndEnqueueFlushTaskUnsafe(ctx context.Conte
 		return
 	}
 
-	expectedNextEntryId := currentBuffer.ExpectedNextEntryId.Load()
-	if expectedNextEntryId-currentBuffer.FirstEntryId == 0 {
-		return
-	}
-
-	// Get entries from old buffer
-	toFlushEntries, err := currentBuffer.ReadEntriesRange(currentBuffer.GetFirstEntryId(), currentBuffer.GetExpectedNextEntryId())
-	if err != nil {
-		logger.Ctx(ctx).Warn("rollBufferAndEnqueueFlushTaskUnsafe: error reading entries from buffer", zap.Int64("logId", w.logId), zap.Int64("segmentId", w.segmentId), zap.Error(err))
-		return
-	}
+	toFlushEntries, newBuffer := currentBuffer.PrepareFlush()
 	if len(toFlushEntries) == 0 {
 		return
 	}
@@ -483,13 +473,6 @@ func (w *StagedFileWriter) rollBufferAndEnqueueFlushTaskUnsafe(ctx context.Conte
 		lastEntryId:  toFlushEntries[len(toFlushEntries)-1].EntryId,
 		blockNumber:  int32(blockNumber),
 	}
-
-	restData, err := currentBuffer.ReadEntriesToLast(expectedNextEntryId)
-	if err != nil {
-		return
-	}
-	restDataFirstEntryId := expectedNextEntryId
-	newBuffer := cache.NewSequentialBufferWithData(w.logId, w.segmentId, restDataFirstEntryId, w.maxBufferEntries, restData, w.logNs)
 
 	// Submit flush task
 	logger.Ctx(ctx).Debug("Submitting flush task to channel",

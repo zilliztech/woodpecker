@@ -20,6 +20,7 @@ package cache
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -174,6 +175,27 @@ func (b *SequentialBuffer) GetFirstEntryId() int64 {
 
 func (b *SequentialBuffer) GetExpectedNextEntryId() int64 {
 	return b.ExpectedNextEntryId.Load()
+}
+
+// PrepareFlush returns the contiguous prefix and its successor, or nils when
+// nothing is ready. Callers must serialize writes until they either switch to
+// next, giving the flush task ownership of ready, or discard both results.
+func (b *SequentialBuffer) PrepareFlush() (ready []*BufferEntry, next *SequentialBuffer) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	nextID := b.ExpectedNextEntryId.Load()
+	n := nextID - b.FirstEntryId
+	if n == 0 {
+		return nil, nil
+	}
+	ready = b.Entries[:n:n]
+	if n == int64(len(b.Entries)) {
+		// The flush task takes the whole backing array. The next write starts fresh.
+		return ready, NewSequentialBuffer(b.logId, b.segmentId, nextID, b.MaxEntries, b.logNs)
+	}
+	// Avoid retaining the out-of-order tail in a queued flush task.
+	return slices.Clone(ready), NewSequentialBufferWithData(b.logId, b.segmentId, nextID, b.MaxEntries, b.Entries[n:], b.logNs)
 }
 
 // NotifyEntriesInRange notifies all entries in the given range with the specified result
