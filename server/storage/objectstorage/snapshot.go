@@ -5,13 +5,10 @@ import (
 )
 
 func (f *MinioFileWriter) Snapshot() storage.WriterSnapshot {
-	buf := f.buffer.Load()
+	first, last := f.firstEntryID.Load(), f.lastEntryID.Load()
 	var entryCount int64
-	if buf != nil {
-		entryCount = f.lastEntryID.Load() - f.firstEntryID.Load() + 1
-		if entryCount < 0 {
-			entryCount = 0
-		}
+	if first >= 0 && last >= first {
+		entryCount = last - first + 1
 	}
 	return storage.WriterSnapshot{
 		LogID:      f.logId,
@@ -22,8 +19,8 @@ func (f *MinioFileWriter) Snapshot() storage.WriterSnapshot {
 		Finalized:  f.finalized.Load(),
 		Closed:     f.closed.Load(),
 		EntryCount: entryCount,
-		FirstEntry: f.firstEntryID.Load(),
-		LastEntry:  f.lastEntryID.Load(),
+		FirstEntry: first,
+		LastEntry:  last,
 		BlockCount: f.lastBlockID.Load(),
 	}
 }

@@ -324,18 +324,21 @@ func TestLocalFileWriter_WriteAndFinalize(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	// Sync to flush
-	err = writer.Sync(context.Background())
+	// ID 5 never arrives, so ID 6 cannot be included in the final flush.
+	tail := channel.NewLocalResultChannel("out-of-order")
+	_, err = writer.WriteDataAsync(context.Background(), 6, []byte("tail"), tail)
 	require.NoError(t, err)
-
-	// Wait for async flush
-	time.Sleep(100 * time.Millisecond)
 
 	// Finalize
 	lastId, err := writer.Finalize(context.Background(), 4)
 	assert.NoError(t, err)
-	assert.GreaterOrEqual(t, lastId, int64(0))
+	require.EqualValues(t, 4, lastId)
 	assert.True(t, writer.finalized.Load())
+	require.Nil(t, writer.buffer.Load())
+	result, ok := tail.TryReadResult()
+	require.True(t, ok)
+	require.ErrorIs(t, result.Err, werr.ErrFileWriterFinalized)
+	require.EqualValues(t, -1, result.SyncedId)
 
 	// Second finalize should be idempotent
 	lastId2, err := writer.Finalize(context.Background(), 4)

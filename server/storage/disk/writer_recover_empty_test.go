@@ -56,6 +56,7 @@ func TestLocalFileWriter_RecoverFinalizedEmptySegment(t *testing.T) {
 	rw, err := NewLocalFileWriterWithMode(ctx, dir, 1, 7, cfg, true)
 	require.NoError(t, err, "recovery of a finalized empty segment")
 	assert.True(t, rw.finalized.Load(), "recovered as finalized")
+	require.Nil(t, rw.buffer.Load())
 	assert.Empty(t, rw.blockIndexes)
 	assert.EqualValues(t, -1, rw.GetFirstEntryId(ctx))
 	assert.EqualValues(t, -1, rw.GetLastEntryId(ctx))

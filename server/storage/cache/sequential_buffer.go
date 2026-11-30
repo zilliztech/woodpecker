@@ -293,6 +293,14 @@ func (b *SequentialBuffer) NotifyAllPendingEntries(ctx context.Context, result i
 	}
 }
 
+// ReleaseFinalizedBuffer detaches the writer's buffer once the footer is durable.
+// Entries still waiting for a gap can never be flushed by this writer.
+func ReleaseFinalizedBuffer(ctx context.Context, buffer *atomic.Pointer[SequentialBuffer]) {
+	if pending := buffer.Swap(nil); pending != nil {
+		pending.NotifyAllPendingEntries(context.WithoutCancel(ctx), -1, werr.ErrFileWriterFinalized)
+	}
+}
+
 func (b *SequentialBuffer) ReadEntriesToLast(fromEntryId int64) ([]*BufferEntry, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

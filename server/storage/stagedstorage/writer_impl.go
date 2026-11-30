@@ -291,9 +291,6 @@ func NewStagedFileWriterWithMode(ctx context.Context, bucket string, rootPath st
 		}
 	}
 
-	initialBuffer := cache.NewSequentialBuffer(logId, segmentId, startEntryId, writer.maxBufferEntries, writer.logNs)
-	writer.buffer.Store(initialBuffer)
-
 	if err != nil {
 		logger.Ctx(ctx).Warn("failed to open file",
 			zap.String("filePath", filePath),
@@ -317,10 +314,14 @@ func NewStagedFileWriterWithMode(ctx context.Context, bucket string, rootPath st
 
 	writer.file = file
 
-	logger.Ctx(ctx).Debug("buffer initialized",
-		zap.Int64("startEntryId", startEntryId),
-		zap.Int64("maxBufferEntries", writer.maxBufferEntries),
-		zap.String("bufferInstance", fmt.Sprintf("%p", initialBuffer)))
+	if !writer.finalized.Load() {
+		initialBuffer := cache.NewSequentialBuffer(logId, segmentId, startEntryId, writer.maxBufferEntries, writer.logNs)
+		writer.buffer.Store(initialBuffer)
+		logger.Ctx(ctx).Debug("buffer initialized",
+			zap.Int64("startEntryId", startEntryId),
+			zap.Int64("maxBufferEntries", writer.maxBufferEntries),
+			zap.String("bufferInstance", fmt.Sprintf("%p", initialBuffer)))
+	}
 
 	metrics.WpFileWriters.WithLabelValues(metrics.NodeID, writer.logNs, writer.logIdStr).Inc()
 
@@ -391,7 +392,6 @@ func newCompactedStagedFileWriter(ctx context.Context, bucket string, rootPath s
 	}
 	w.recoveredFooter = footer
 	w.lastEntryID.Store(footer.LAC)
-	w.buffer.Store(cache.NewSequentialBuffer(logId, segmentId, footer.LAC+1, w.maxBufferEntries, w.logNs))
 
 	logger.Ctx(ctx).Info("opened compacted (fileless) staged writer for tombstoned segment",
 		zap.Int64("logId", logId), zap.Int64("segmentId", segmentId), zap.Int64("lac", footer.LAC))
@@ -1273,6 +1273,7 @@ func (w *StagedFileWriter) Finalize(ctx context.Context, lac int64) (_ int64, re
 	w.recoveredFooter = footer
 	w.finalized.Store(true)
 	w.finalizing.Store(false)
+	cache.ReleaseFinalizedBuffer(ctx, &w.buffer)
 	return w.lastEntryID.Load(), nil
 }
 

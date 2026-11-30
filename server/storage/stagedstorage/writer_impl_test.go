@@ -598,18 +598,21 @@ func TestStagedFileWriter_Finalize(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	// Sync to flush
-	err = writer.Sync(context.Background())
+	// ID 5 never arrives, so ID 6 cannot be included in the final flush.
+	tail := channel.NewLocalResultChannel("out-of-order")
+	_, err = writer.WriteDataAsync(context.Background(), 6, []byte("tail"), tail)
 	require.NoError(t, err)
-
-	// Wait for async flush
-	time.Sleep(100 * time.Millisecond)
 
 	// Finalize
 	lastId, err := writer.Finalize(context.Background(), 4)
 	assert.NoError(t, err)
-	assert.GreaterOrEqual(t, lastId, int64(0))
+	require.EqualValues(t, 4, lastId)
 	assert.True(t, writer.finalized.Load())
+	require.Nil(t, writer.buffer.Load())
+	result, ok := tail.TryReadResult()
+	require.True(t, ok)
+	require.ErrorIs(t, result.Err, werr.ErrFileWriterFinalized)
+	require.EqualValues(t, -1, result.SyncedId)
 
 	writer.Close(context.Background())
 }
@@ -2393,6 +2396,7 @@ func TestCompactedWriter_TombstoneOpen_NoResurrection(t *testing.T) {
 	writer, err := NewStagedFileWriterWithMode(context.Background(), "test-bucket", "test-root", dir, logId, segId, mockStorage, cfg, false)
 	require.NoError(t, err)
 	require.True(t, writer.compacted.Load(), "tombstoned segment must open as the compacted writer")
+	require.Nil(t, writer.buffer.Load())
 
 	// Appends are rejected and no local file may appear.
 	_, err = writer.WriteDataAsync(context.Background(), 5, []byte("zombie"), nil)
