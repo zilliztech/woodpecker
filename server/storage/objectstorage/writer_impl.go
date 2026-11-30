@@ -1159,13 +1159,6 @@ func (f *MinioFileWriter) rollBufferUnsafe(ctx context.Context) (*cache.Sequenti
 	// get current buffer
 	currentBuffer := f.buffer.Load()
 
-	// check if there are any entries to be written
-	entryCount := len(currentBuffer.Entries)
-	if entryCount == 0 {
-		// idle path: nothing buffered since the last flush — return silently
-		// instead of logging on every periodic sync (issue #189).
-		return currentBuffer, make([]*cache.BufferEntry, 0), -1, nil
-	}
 	expectedNextEntryId := currentBuffer.ExpectedNextEntryId.Load()
 	// get flush point to flush
 	if expectedNextEntryId-currentBuffer.FirstEntryId == 0 {
