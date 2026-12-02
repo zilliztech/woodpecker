@@ -22,6 +22,7 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -343,6 +344,52 @@ func TestLocalFileWriter_WriteAndFinalize(t *testing.T) {
 	assert.Equal(t, lastId, lastId2)
 
 	writer.Close(context.Background())
+}
+
+func TestLocalFileWriter_CancelledFinalizeRetainsBufferUntilRetry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	writer, err := NewLocalFileWriter(ctx, dir, 1, 0, localWriterTestConfig(t, dir))
+	require.NoError(t, err)
+	defer writer.Close(context.Background())
+
+	// Hold the first flush in flight. The worker cannot acknowledge the drain marker.
+	writer.flushMu.Lock()
+	unblock := sync.OnceFunc(writer.flushMu.Unlock)
+	defer unblock()
+	head := channel.NewLocalResultChannel("in flight")
+	tail := channel.NewLocalResultChannel("behind gap")
+	_, err = writer.WriteDataAsync(ctx, 0, []byte("head"), head)
+	require.NoError(t, err)
+	_, err = writer.WriteDataAsync(ctx, 2, []byte("tail"), tail)
+	require.NoError(t, err)
+	require.NoError(t, writer.Sync(ctx))
+	require.Eventually(t, func() bool { return len(writer.flushTaskChan) == 0 }, time.Second, time.Millisecond)
+
+	attempt, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan error, 1)
+	go func() {
+		_, err := writer.Finalize(attempt, 0)
+		done <- err
+	}()
+	require.Eventually(t, func() bool { return len(writer.flushTaskChan) == 1 }, time.Second, time.Millisecond)
+	stop()
+	require.ErrorIs(t, <-done, context.Canceled)
+	require.NotNil(t, writer.buffer.Load())
+	_, err = writer.WriteDataAsync(ctx, 1, []byte("late"), nil)
+	require.ErrorIs(t, err, werr.ErrFileWriterFinalizing)
+	_, ready := tail.TryReadResult()
+	require.False(t, ready)
+
+	unblock()
+	last, err := writer.Finalize(ctx, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 0, last)
+	ack, ok := head.TryReadResult()
+	require.True(t, ok)
+	require.NoError(t, ack.Err)
 }
 
 func TestLocalFileWriter_Compact(t *testing.T) {
