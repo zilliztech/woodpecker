@@ -52,6 +52,7 @@ func TestStagedFileWriter_RecoverFinalizedEmptySegment_ThenFence(t *testing.T) {
 	require.NoError(t, err, "recovery of a finalized empty segment")
 	defer rw.Close(ctx)
 	assert.True(t, rw.finalized.Load(), "recovered as finalized")
+	require.Nil(t, rw.buffer.Load())
 	assert.Empty(t, rw.blockIndexes)
 
 	fenced, err := rw.Fence(ctx)

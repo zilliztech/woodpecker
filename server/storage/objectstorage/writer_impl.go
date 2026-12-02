@@ -188,19 +188,7 @@ func NewMinioFileWriterWithMode(ctx context.Context, bucket string, baseDir stri
 				zap.Error(err))
 			return nil, err
 		}
-		lastEntryID := segmentFileWriter.GetLastEntryId(ctx)
-		if lastEntryID != -1 {
-			newBuffer := cache.NewSequentialBuffer(logId, segId, lastEntryID+1, maxBufferEntries, segmentFileWriter.logNs)
-			segmentFileWriter.buffer.Store(newBuffer)
-		} else {
-			// If no existing data found, start from entry ID 0
-			newBuffer := cache.NewSequentialBuffer(logId, segId, 0, maxBufferEntries, segmentFileWriter.logNs)
-			segmentFileWriter.buffer.Store(newBuffer)
-		}
 	} else {
-		newBuffer := cache.NewSequentialBuffer(logId, segId, 0, maxBufferEntries, segmentFileWriter.logNs)
-		segmentFileWriter.buffer.Store(newBuffer)
-
 		// Create segment file writer lock object
 		if err := segmentFileWriter.createSegmentLock(ctx); err != nil {
 			logger.Ctx(ctx).Warn("Failed to create segment lock",
@@ -208,6 +196,11 @@ func NewMinioFileWriterWithMode(ctx context.Context, bucket string, baseDir stri
 				zap.Error(err))
 			return nil, err // Return nil to indicate creation failure
 		}
+	}
+
+	if !segmentFileWriter.finalized.Load() {
+		startEntryID := segmentFileWriter.lastEntryID.Load() + 1
+		segmentFileWriter.buffer.Store(cache.NewSequentialBuffer(logId, segId, startEntryID, maxBufferEntries, segmentFileWriter.logNs))
 	}
 
 	go segmentFileWriter.run()
@@ -369,6 +362,7 @@ func (f *MinioFileWriter) recoverFromFooter(ctx context.Context, footerBlockKey 
 	}
 
 	f.finalized.Store(true)
+	cache.ReleaseFinalizedBuffer(ctx, &f.buffer)
 	logger.Ctx(ctx).Info("successfully parsed footer and index records",
 		zap.String("segmentFileKey", f.segmentFileKey),
 		zap.Int("indexRecordCount", len(f.blockIndexes)),
@@ -769,12 +763,14 @@ func (f *MinioFileWriter) WriteDataAsync(ctx context.Context, entryId int64, dat
 		return -1, werr.ErrEmptyPayload
 	}
 
+	// Pin the buffer before checking admission: Finalize can detach it immediately
+	// after the check. The write itself rechecks admission under mu below.
+	currentBuffer := f.buffer.Load()
 	if id, err := f.checkWritableForWriteDataAsync(ctx, entryId, len(data)); err != nil {
 		return id, err
 	}
 
 	// trigger sync by max buffer entries num
-	currentBuffer := f.buffer.Load()
 	pendingAppendId := currentBuffer.ExpectedNextEntryId.Load() + 1
 	if pendingAppendId >= currentBuffer.FirstEntryId+currentBuffer.MaxEntries {
 		logger.Ctx(ctx).Debug("buffer full, trigger flush",
@@ -1158,6 +1154,9 @@ func (f *MinioFileWriter) rollBufferUnsafe(ctx context.Context) (*cache.Sequenti
 
 	// get current buffer
 	currentBuffer := f.buffer.Load()
+	if currentBuffer == nil {
+		return nil, nil, -1, nil
+	}
 
 	// check if there are any entries to be written
 	entryCount := len(currentBuffer.Entries)
@@ -1529,9 +1528,10 @@ func (f *MinioFileWriter) awaitAllFlushTasks(ctx context.Context) (retErr error)
 
 func (f *MinioFileWriter) quickSyncFailUnsafe(ctx context.Context, resultErr error) error {
 	logger.Ctx(ctx).Warn("Sync failed: segment storage not writable, failing all pending requests", zap.String("segmentFileKey", f.segmentFileKey))
-	currentBuffer := f.buffer.Load()
-	currentBuffer.NotifyAllPendingEntries(ctx, -1, resultErr)
-	currentBuffer.Reset(ctx)
+	if currentBuffer := f.buffer.Load(); currentBuffer != nil {
+		currentBuffer.NotifyAllPendingEntries(ctx, -1, resultErr)
+		currentBuffer.Reset(ctx)
+	}
 	return resultErr
 }
 
@@ -1608,12 +1608,15 @@ func (f *MinioFileWriter) Finalize(ctx context.Context, lac int64 /*not used, ca
 	}
 	metrics.WpObjectStorageStoredBytes.WithLabelValues(metrics.NodeID, f.logNs, f.logIdStr).Add(float64(len(footerBlockRawData)))
 	metrics.WpObjectStorageStoredObjects.WithLabelValues(metrics.NodeID, f.logNs, f.logIdStr).Inc()
+	f.mu.Lock()
 	f.footerRecord = footer
+	f.finalized.Store(true)
+	f.finalizing.Store(false)
+	f.mu.Unlock()
+	cache.ReleaseFinalizedBuffer(ctx, &f.buffer)
 	logger.Ctx(ctx).Info("successfully finalized segment",
 		zap.String("segmentFileKey", f.segmentFileKey),
 		zap.String("footerBlockKey", footerBlockKey))
-	f.finalized.Store(true)
-	f.finalizing.Store(false)
 	return f.GetLastEntryId(ctx), nil
 }
 
