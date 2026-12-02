@@ -20,6 +20,7 @@ package cache
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -49,7 +50,7 @@ type SequentialBuffer struct {
 	logIdStr  string // for metrics only
 	logNs     string // for metrics only
 
-	Entries                 []*BufferEntry // entries with data and notification channels
+	Entries                 []*BufferEntry // indexed by entry ID offset, through the highest buffered entry
 	MaxEntries              int64          // max amount of entries
 	DataSize                atomic.Int64   // total data bytes size of entries
 	SequentialReadyDataSize atomic.Int64   // The size of contiguous entries from the beginning, indicating the size of entries that can be flushed
@@ -64,7 +65,6 @@ func NewSequentialBuffer(logId int64, segmentId int64, startEntryId int64, maxEn
 		segmentId:    segmentId,
 		logIdStr:     strconv.FormatInt(logId, 10),
 		logNs:        operatingNamespace,
-		Entries:      make([]*BufferEntry, maxEntries),
 		MaxEntries:   maxEntries,
 		FirstEntryId: startEntryId,
 	}
@@ -73,30 +73,21 @@ func NewSequentialBuffer(logId int64, segmentId int64, startEntryId int64, maxEn
 }
 
 func NewSequentialBufferWithData(logId int64, segmentId int64, startEntryId int64, maxEntries int64, restData []*BufferEntry, operatingNamespace string) *SequentialBuffer {
-	entries := make([]*BufferEntry, maxEntries)
-	// copy restData refs
-	if len(restData) > 0 {
-		copyLen := len(restData)
-		copy(entries, restData[:copyLen])
+	b := NewSequentialBuffer(logId, segmentId, startEntryId, maxEntries, operatingNamespace)
+	restData = restData[:min(int64(len(restData)), maxEntries)]
+	for len(restData) > 0 && restData[len(restData)-1] == nil {
+		restData = restData[:len(restData)-1]
 	}
-	b := &SequentialBuffer{
-		logId:        logId,
-		segmentId:    segmentId,
-		logIdStr:     strconv.FormatInt(logId, 10),
-		logNs:        operatingNamespace,
-		Entries:      entries,
-		MaxEntries:   maxEntries,
-		FirstEntryId: startEntryId,
-	}
+	b.Entries = slices.Clone(restData)
 	// Calculate DataSize, SequentialReadyDataSize, and ExpectedNextEntryId from pre-existing data
 	var dataSize int64
 	var seqSize int64
 	nextEntryId := startEntryId
-	for i := int64(0); i < int64(len(restData)) && i < maxEntries; i++ {
-		if restData[i] != nil {
-			dataSize += int64(len(restData[i].Data))
-			if startEntryId+i == nextEntryId {
-				seqSize += int64(len(restData[i].Data))
+	for i, entry := range b.Entries {
+		if entry != nil {
+			dataSize += int64(len(entry.Data))
+			if startEntryId+int64(i) == nextEntryId {
+				seqSize += int64(len(entry.Data))
 				nextEntryId++
 			}
 		}
@@ -123,6 +114,13 @@ func (b *SequentialBuffer) WriteEntryWithNotify(entryId int64, value []byte, not
 	}
 
 	relatedIdx := entryId - b.FirstEntryId
+	if relatedIdx >= int64(len(b.Entries)) {
+		// Reserve up to 512 bytes of pointer slots on the first small write (64-bit).
+		const initialSlots = 64
+		needed := relatedIdx + 1
+		growTo := min(b.MaxEntries, max(initialSlots, needed))
+		b.Entries = slices.Grow(b.Entries, int(growTo)-len(b.Entries))[:needed]
+	}
 	b.Entries[relatedIdx] = &BufferEntry{
 		EntryId:     entryId,
 		Data:        value,
@@ -132,7 +130,7 @@ func (b *SequentialBuffer) WriteEntryWithNotify(entryId int64, value []byte, not
 	b.DataSize.Add(int64(len(value)))
 
 	// increase the ExpectedNextEntryId if necessary
-	for addedId := entryId; addedId < b.FirstEntryId+b.MaxEntries; addedId++ {
+	for addedId := entryId; addedId < b.FirstEntryId+int64(len(b.Entries)); addedId++ {
 		if b.Entries[addedId-b.FirstEntryId] != nil && addedId == b.ExpectedNextEntryId.Load() {
 			b.ExpectedNextEntryId.Add(1)
 			bufferEntry := b.Entries[addedId-b.FirstEntryId]
@@ -160,12 +158,11 @@ func (b *SequentialBuffer) ReadEntry(entryId int64) (*BufferEntry, error) {
 	}
 
 	relatedIdx := entryId - b.FirstEntryId
-	entry := b.Entries[relatedIdx]
-	if entry == nil {
+	if relatedIdx >= int64(len(b.Entries)) || b.Entries[relatedIdx] == nil {
 		return nil, werr.ErrEntryNotFound.WithCauseErrMsg(fmt.Sprintf("entry not found for entryId: %d", entryId))
 	}
 
-	return entry, nil
+	return b.Entries[relatedIdx], nil
 }
 
 func (b *SequentialBuffer) GetFirstEntryId() int64 {
@@ -186,11 +183,8 @@ func (b *SequentialBuffer) NotifyEntriesInRange(ctx context.Context, startEntryI
 	notifiedCount := 0
 	var notifiedEntryIds []int64
 
-	for entryId := startEntryId; entryId < endEntryId; entryId++ {
-		if entryId < b.FirstEntryId || entryId >= b.FirstEntryId+b.MaxEntries {
-			continue
-		}
-
+	stop := min(endEntryId, b.FirstEntryId+int64(len(b.Entries)))
+	for entryId := max(startEntryId, b.FirstEntryId); entryId < stop; entryId++ {
 		relatedIdx := entryId - b.FirstEntryId
 		entry := b.Entries[relatedIdx]
 		if entry != nil && entry.NotifyChan != nil {
@@ -270,7 +264,8 @@ func (b *SequentialBuffer) NotifyAllPendingEntries(ctx context.Context, result i
 				Err:      resultErr,
 			})
 			if sendErr != nil {
-				logger.Ctx(ctx).Warn("Send result to channel failed",
+				logger.Ctx(ctx).Warn(
+					"Send result to channel failed",
 					zap.Int64("entryId", entry.EntryId),
 					zap.Int64("notifyValue", notifyValue),
 					zap.Error(sendErr),
@@ -297,14 +292,15 @@ func (b *SequentialBuffer) ReadEntriesToLast(fromEntryId int64) ([]*BufferEntry,
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if len(b.Entries) == 0 {
+	if b.MaxEntries == 0 {
 		return nil, werr.ErrLogWriterBufferEmpty
 	}
 
 	// the valid range [firstEntryId, firstEntryId + maxEntries)
 	if fromEntryId < b.FirstEntryId || fromEntryId > b.FirstEntryId+b.MaxEntries {
 		return nil, werr.ErrFileWriterInvalidEntryId.WithCauseErrMsg(
-			fmt.Sprintf("fromId:%d not in [%d,%d)", fromEntryId, b.FirstEntryId, b.FirstEntryId+b.MaxEntries))
+			fmt.Sprintf("fromId:%d not in [%d,%d)", fromEntryId, b.FirstEntryId, b.FirstEntryId+b.MaxEntries),
+		)
 	}
 
 	if fromEntryId == b.FirstEntryId+b.MaxEntries {
@@ -325,19 +321,20 @@ func (b *SequentialBuffer) ReadEntriesRange(startEntryId int64, endEntryId int64
 func (b *SequentialBuffer) readEntriesRangeUnsafe(startEntryId int64, endEntryId int64) ([]*BufferEntry, error) {
 	if startEntryId >= b.FirstEntryId+b.MaxEntries || startEntryId < b.FirstEntryId {
 		return nil, werr.ErrFileWriterInvalidEntryId.WithCauseErrMsg(
-			fmt.Sprintf("startEntryId:%d not in [%d,%d)", startEntryId, b.FirstEntryId, b.FirstEntryId+b.MaxEntries))
+			fmt.Sprintf("startEntryId:%d not in [%d,%d)", startEntryId, b.FirstEntryId, b.FirstEntryId+b.MaxEntries),
+		)
 	}
 
 	if endEntryId > b.FirstEntryId+b.MaxEntries || endEntryId <= startEntryId {
 		return nil, werr.ErrFileWriterInvalidEntryId.WithCauseErrMsg(
-			fmt.Sprintf("endEntryId:%d not in [%d,%d)", endEntryId, startEntryId, b.FirstEntryId+b.MaxEntries))
+			fmt.Sprintf("endEntryId:%d not in [%d,%d)", endEntryId, startEntryId, b.FirstEntryId+b.MaxEntries),
+		)
 	}
 
 	// Extract the entries from the buffer
 	ret := make([]*BufferEntry, endEntryId-startEntryId)
-	for i := startEntryId; i < endEntryId; i++ {
-		relatedIdx := i - b.FirstEntryId
-		ret[i-startEntryId] = b.Entries[relatedIdx] // This can be nil
+	if offset := startEntryId - b.FirstEntryId; offset < int64(len(b.Entries)) {
+		copy(ret, b.Entries[offset:])
 	}
 	return ret, nil
 }
@@ -350,7 +347,7 @@ func (b *SequentialBuffer) Reset(ctx context.Context) {
 	// Notify all pending entries with error before reset
 	b.notifyAllPendingEntriesUnsafe(ctx, -1, fmt.Errorf("clear"))
 
-	b.Entries = make([]*BufferEntry, b.MaxEntries)
+	b.Entries = nil
 	b.DataSize.Store(0)
 	b.SequentialReadyDataSize.Store(0)
 	b.ExpectedNextEntryId.Store(b.FirstEntryId)

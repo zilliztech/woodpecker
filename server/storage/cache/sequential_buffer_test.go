@@ -123,12 +123,21 @@ func TestWriteEntry_BelowFirstEntryId(t *testing.T) {
 
 // TestNewSequentialBuffer tests the creation of a new SequentialBuffer.
 func TestNewSequentialBuffer(t *testing.T) {
-	buffer := NewSequentialBuffer(1, 0, 1, 5, "")
+	buffer := NewSequentialBuffer(1, 0, 1, 10000, "")
 	assert.NotNil(t, buffer)
 	assert.Equal(t, int64(1), buffer.FirstEntryId)
 	assert.Equal(t, int64(1), buffer.ExpectedNextEntryId.Load())
-	assert.Len(t, buffer.Entries, 5) // test entry slots
-	assert.Equal(t, int64(5), buffer.MaxEntries)
+	assert.Zero(t, cap(buffer.Entries))
+	assert.Equal(t, int64(10000), buffer.MaxEntries)
+
+	_, err := buffer.WriteEntryWithNotify(1, []byte("first"), nil)
+	assert.NoError(t, err)
+	assert.Less(t, int64(cap(buffer.Entries)), buffer.MaxEntries)
+	_, err = buffer.WriteEntryWithNotify(10000, []byte("last"), nil)
+	assert.NoError(t, err)
+	assert.Len(t, buffer.Entries, 10000)
+	_, err = buffer.WriteEntryWithNotify(10001, []byte("overflow"), nil)
+	assert.ErrorIs(t, err, werr.ErrFileWriterBufferFull)
 }
 
 // TestNewSequentialBufferWithData tests the creation of a new SequentialBuffer with initial data.
@@ -162,6 +171,7 @@ func TestNewSequentialBufferWithData(t *testing.T) {
 		{EntryId: 3, Data: []byte("data3"), NotifyChan: nil},
 		nil,
 		{EntryId: 5, Data: []byte("data5"), NotifyChan: nil},
+		nil,
 	}
 	buffer2 := NewSequentialBufferWithData(1, 0, 2, 5, data2, "")
 	assert.NotNil(t, buffer2)
@@ -169,7 +179,7 @@ func TestNewSequentialBufferWithData(t *testing.T) {
 	assert.Equal(t, int64(2), buffer2.ExpectedNextEntryId.Load()) // first entry is nil, so no contiguous sequence
 	assert.Equal(t, int64(10), buffer2.DataSize.Load())           // "data3" + "data5" = 10
 	assert.Equal(t, int64(0), buffer2.SequentialReadyDataSize.Load())
-	assert.Len(t, buffer2.Entries, 5)
+	assert.Len(t, buffer2.Entries, 4)
 	// Check entries
 	assert.Nil(t, buffer2.Entries[0])
 	assert.NotNil(t, buffer2.Entries[1])
@@ -179,7 +189,8 @@ func TestNewSequentialBufferWithData(t *testing.T) {
 	assert.NotNil(t, buffer2.Entries[3])
 	assert.Equal(t, int64(5), buffer2.Entries[3].EntryId)
 	assert.Equal(t, []byte("data5"), buffer2.Entries[3].Data)
-	assert.Nil(t, buffer2.Entries[4])
+	_, err := buffer2.ReadEntry(6)
+	assert.ErrorIs(t, err, werr.ErrEntryNotFound)
 }
 
 // TestWriteEntry tests the WriteEntry method.
@@ -439,15 +450,10 @@ func TestReset(t *testing.T) {
 
 	buffer.Reset(context.TODO())
 
-	assert.Len(t, buffer.Entries, 5)
+	assert.Zero(t, cap(buffer.Entries))
 	assert.Equal(t, int64(0), buffer.DataSize.Load())
 	assert.Equal(t, int64(1), buffer.FirstEntryId)
 	assert.Equal(t, int64(1), buffer.ExpectedNextEntryId.Load())
-
-	// Check that all entries are nil after reset
-	for _, entry := range buffer.Entries {
-		assert.Nil(t, entry)
-	}
 
 	// Check that notification channels received error signal
 	result1, read1Err := rc1.ReadResult(context.TODO())
