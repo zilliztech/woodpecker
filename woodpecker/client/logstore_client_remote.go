@@ -169,11 +169,9 @@ func (l *logStoreClientRemote) AppendEntry(ctx context.Context, bucketName strin
 				result.SyncedId = response.GetEntryId()
 			} else {
 				result.SyncedId = response.GetEntryId()
-				if response.GetStatus() == nil {
+				result.Err = werr.Error(response.GetStatus())
+				if result.Err == nil {
 					result.Err = werr.ErrUnknownError
-				} else {
-					result.Err = werr.ErrFileWriterSyncFailed.WithCauseErrMsg(
-						fmt.Sprintf("write entry failed, err code:%d", response.GetStatus().GetCode()))
 				}
 			}
 			if sendErr := syncedResultCh.SendResult(context.Background(), result); sendErr != nil &&

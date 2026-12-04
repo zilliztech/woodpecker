@@ -826,7 +826,7 @@ func TestRemoteClient_AppendEntry_Buffered_FailureResultToMailbox(t *testing.T) 
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.Equal(t, int64(5), result.SyncedId)
-	assert.True(t, werr.ErrFileWriterSyncFailed.Is(result.Err))
+	assert.True(t, werr.ErrSegmentFenced.Is(result.Err))
 }
 
 func TestRemoteClient_AppendEntry_Failed_WithStatus(t *testing.T) {
