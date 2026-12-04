@@ -38,7 +38,10 @@ bringup() {
   preload_image "$ETCD_IMG"
   preload_image "$MINIO_IMG"
   wp_deploy_operator; wp_build_wp_image
-  wp_deploy_deps; wp_create_cr; wp_wait_healthy
+  wp_deploy_deps
+  # The workload rolls segments at 1000 bytes. Bound each writer's buffer to fit the 512 MiB server pods.
+  wp_create_cr 2000
+  wp_wait_healthy
   wp_launch_client_pod; wp_write_client_config "$REPLICAS"
 }
 

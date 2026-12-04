@@ -147,7 +147,7 @@ func NewLogStore(ctx context.Context, cfg *config.Configuration, storageClient s
 		ctx:           ctx,
 		cancel:        cancel,
 		storageClient: storageClient,
-		syncScheduler: stagedstorage.NewSyncScheduler(cfg.Woodpecker.Logstore.SyncScheduler.MaxWorkers),
+		syncScheduler: stagedstorage.NewSyncSchedulerWithClosingWorkers(cfg.Woodpecker.Logstore.SyncScheduler.MaxWorkers, cfg.Woodpecker.Logstore.SyncScheduler.MaxClosingWorkers),
 		compactionAdmission: processor.NewMemoryAdmissionFromPolicy(
 			ctx, &cfg.Woodpecker.Logstore.SegmentCompactionPolicy),
 		segmentProcessors: make(map[string]map[int64]processor.SegmentProcessor),
@@ -191,12 +191,21 @@ func (l *logStore) Start() error {
 	logger.Ctx(l.ctx).Info("Starting LogStore service",
 		zap.String("address", l.address))
 
-	metrics.WpLogStoreRunningTotal.WithLabelValues(metrics.NodeID).Inc()
-
+	storage := l.cfg.Woodpecker.Storage
+	if storage.IsStorageLocal() || storage.IsStorageService() {
+		root, err := os.OpenRoot(storage.RootPath)
+		if err != nil {
+			return fmt.Errorf("open provisioned woodpecker.storage.rootPath %q: %w", storage.RootPath, err)
+		}
+		if err := root.Close(); err != nil {
+			return err
+		}
+	}
 	if err := l.rebuildDeletingSetsFromMarkers(); err != nil {
 		return err
 	}
 
+	metrics.WpLogStoreRunningTotal.WithLabelValues(metrics.NodeID).Inc()
 	l.maintenance.Start()
 	l.stopped.Store(false)
 	logger.Ctx(l.ctx).Info("LogStore service started successfully",
@@ -211,7 +220,9 @@ func (l *logStore) Stop() error {
 
 	l.cancel()
 
-	if !l.stopped.CompareAndSwap(false, true) {
+	if l.stopped.CompareAndSwap(false, true) {
+		metrics.WpLogStoreRunningTotal.WithLabelValues(metrics.NodeID).Dec()
+	} else {
 		logger.Ctx(l.ctx).Debug("LogStore service is already stopped")
 	}
 
@@ -243,7 +254,6 @@ func (l *logStore) Stop() error {
 
 	metrics.WpLogStoreActiveLogs.Reset()
 	metrics.WpLogStoreActiveSegments.Reset()
-	metrics.WpLogStoreRunningTotal.WithLabelValues(metrics.NodeID).Dec()
 
 	logger.Ctx(l.ctx).Info("LogStore service stopped successfully",
 		zap.String("address", l.address),
@@ -722,7 +732,7 @@ func (l *logStore) NotifySegmentCompacted(ctx context.Context, bucketName, rootP
 			zap.Int64("logId", logId), zap.Int64("segId", segmentId))
 		return werr.ErrSegmentNotFound.WithCauseErrMsg("compacted footer not found in object storage; segment is not durably compacted")
 	}
-	markCreated, err := writeCompactedMarkCreated(ctx, dir)
+	markCreated, err := writeCompactedMarkCreated(ctx, l.cfg.Woodpecker.Storage.RootPath, dir)
 	if err != nil {
 		return err
 	}
@@ -1185,6 +1195,10 @@ func (l *logStore) performBackgroundCleanup(maxIdleTime time.Duration) {
 		metrics.WpSyncSchedulerRunning.WithLabelValues(metrics.NodeID).Set(float64(l.syncScheduler.Running()))
 		metrics.WpSyncSchedulerWaiting.WithLabelValues(metrics.NodeID).Set(float64(l.syncScheduler.Waiting()))
 		metrics.WpSyncSchedulerCapacity.WithLabelValues(metrics.NodeID).Set(float64(l.syncScheduler.Capacity()))
+		running, waiting, capacity := l.syncScheduler.ClosingStats()
+		metrics.WpSyncSchedulerClosingRunning.WithLabelValues(metrics.NodeID).Set(float64(running))
+		metrics.WpSyncSchedulerClosingWaiting.WithLabelValues(metrics.NodeID).Set(float64(waiting))
+		metrics.WpSyncSchedulerClosingCapacity.WithLabelValues(metrics.NodeID).Set(float64(capacity))
 	}
 
 	if l.compactionAdmission != nil {

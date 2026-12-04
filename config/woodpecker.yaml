@@ -129,7 +129,7 @@ woodpecker:
       maxBytes: 256000000 # Maximum size of write buffer in bytes
       maxFlushRetries: 5 # Maximum number of retries for sync operations
       retryInterval: 1000 # Maximum interval between two retries in milliseconds
-      maxFlushSize: 2000000 # Maximum size of a block in bytes to flush, default is 2MB, which is the best practice for cloud storage
+      maxFlushSize: 2000000 # Trigger a flush when buffered data reaches 2 MB (2,000,000 bytes).
       maxFlushThreads: 32 # Maximum number of threads to flush data
       # Optional recovery acceleration for embedded MinIO-compatible object storage
       # (storage.type: minio/default); local and service/staged writers ignore this.
@@ -145,6 +145,8 @@ woodpecker:
       # Tune from the volume's IOPS budget: workers ~= target IOPS x fsync latency. Past the point
       # where the device saturates, more workers buy queueing rather than throughput.
       maxWorkers: 32
+      # Additional workers per node reserved for flushes during Fence, Finalize and Close.
+      maxClosingWorkers: 16
     segmentCompactionPolicy:
       maxBytes: 2000000 # Maximum size of a merged block in bytes after compact, default is 2M
       maxParallelUploads: 4 # Maximum number of parallel upload threads for compaction, default is 4
@@ -204,7 +206,9 @@ woodpecker:
     # The default value is "default", which configures Woodpecker to use MinIO-compatible storage.
     # Valid values: [default, minio, local, service]
     type: minio
-    rootPath: /var/lib/woodpecker # Root path to the log data files.
+    # Provision a durable local directory or mount the data volume here before startup.
+    # Local and service storage require an existing root. Directory fsync includes this root.
+    rootPath: /var/lib/woodpecker
   # Configuration of Woodpecker runtime subsystems.
   runtime:
     # In-flight operation registry backing `wp ops stats` and the operation metrics.
