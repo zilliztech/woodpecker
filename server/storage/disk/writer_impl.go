@@ -317,6 +317,12 @@ func (w *LocalFileWriter) run() {
 			if flushTask.entries == nil {
 				logger.Ctx(context.TODO()).Debug("received termination signal, marking all upload tasks as done",
 					zap.String("segmentFilePath", w.segmentFilePath))
+				// The last in-flight flush can fail after the caller's final Sync.
+				if !w.storageWritable.Load() {
+					w.mu.Lock()
+					w.failBufferedAppends(w.runCtx)
+					w.mu.Unlock()
+				}
 				w.allUploadingTaskDone.Store(true)
 				metrics.WpFileWriters.WithLabelValues(metrics.NodeID, w.logNs, w.logIdStr).Dec()
 				return
@@ -361,6 +367,7 @@ func (w *LocalFileWriter) Sync(ctx context.Context) error {
 	defer w.mu.Unlock()
 
 	if !w.storageWritable.Load() {
+		w.failBufferedAppends(ctx)
 		return nil
 	}
 
@@ -386,6 +393,14 @@ func (w *LocalFileWriter) Sync(ctx context.Context) error {
 	metrics.WpFileOperationLatency.WithLabelValues(metrics.NodeID, w.logNs, w.logIdStr, "sync", "success").Observe(float64(time.Since(startTime).Milliseconds()))
 
 	return nil
+}
+
+// failBufferedAppends settles entries that can no longer be submitted. The caller holds w.mu.
+// Queued blocks are owned and acknowledged by the flush worker.
+func (w *LocalFileWriter) failBufferedAppends(ctx context.Context) {
+	if pending := w.buffer.Swap(nil); pending != nil {
+		pending.NotifyAllPendingEntries(context.WithoutCancel(ctx), -1, werr.ErrStorageNotWritable)
+	}
 }
 
 // rollBufferAndSubmitFlushTaskUnsafe rolls the current buffer and flushes it to disk (must be called with mu held)
