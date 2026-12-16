@@ -1765,3 +1765,27 @@ func TestQuorumDiscovery_DynamicBufferPools_NextSelectionUsesNewSeeds(t *testing
 	require.NoError(t, err)
 	assert.Len(t, result.Nodes, 3)
 }
+
+func TestQuorumDiscovery_PinnedBufferPoolsApplyToOneSelection(t *testing.T) {
+	cfg := &config.QuorumConfig{
+		BufferPools:    config.NewDynamic([]config.QuorumBufferPool{{Seeds: []string{"b"}}}),
+		SelectStrategy: config.QuorumSelectStrategy{Strategy: config.NewDynamic("random"), AffinityMode: config.NewDynamic("soft")},
+	}
+	pool := mocks_logstore_client.NewLogStoreClientPool(t)
+	d, err := NewQuorumDiscovery(t.Context(), cfg, pool)
+	require.NoError(t, err)
+	for _, seed := range []string{"a", "b"} {
+		peer := mocks_logstore_client.NewLogStoreClient(t)
+		pool.EXPECT().GetLogStoreClient(mock.Anything, seed).Return(peer, nil).Once()
+		peer.EXPECT().SelectNodes(mock.Anything, proto.StrategyType_RANDOM, proto.AffinityMode_SOFT, mock.Anything).Return([]*proto.NodeMeta{
+			{Endpoint: seed + "1"}, {Endpoint: seed + "2"}, {Endpoint: seed + "3"},
+		}, nil).Once()
+	}
+	ctx := WithBufferPools(t.Context(), []config.QuorumBufferPool{{Seeds: []string{"a"}}})
+	first, err := d.SelectQuorum(ctx)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"a1", "a2", "a3"}, first.Nodes)
+	second, err := d.SelectQuorum(t.Context())
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"b1", "b2", "b3"}, second.Nodes)
+}

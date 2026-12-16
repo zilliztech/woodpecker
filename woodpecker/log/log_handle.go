@@ -79,10 +79,8 @@ type LogHandle interface {
 	// GetCurrentWritableSegmentHandle returns the current writable segment handle for the log.
 	// TODO Test only
 	GetCurrentWritableSegmentHandle(ctx context.Context) segment.SegmentHandle
-	// RollWritableSegmentIfDue seals the open writable segment when the rolling policy
-	// says it is due. Run from the auditor so a log that has stopped receiving writes
-	// still rolls on time; without it the segment stays Active forever and the node
-	// holding its data can never drain. Never creates a segment.
+	// RollWritableSegmentIfDue checks the interval and service seed changes
+	// from the writer auditor. It never opens a log's first segment.
 	RollWritableSegmentIfDue(ctx context.Context, writerInvalidationNotifier func(ctx context.Context, reason string)) error
 }
 
@@ -101,6 +99,7 @@ type logHandleImpl struct {
 	SegmentHandles map[int64]segment.SegmentHandle
 	// active writable segment handle index
 	WritableSegmentId int64
+	writablePools     []config.QuorumBufferPool // immutable discovery input of the current segment, guarded by the log lock
 	Metadata          meta.MetadataProvider
 	ClientPool        client.LogStoreClientPool
 
@@ -532,7 +531,7 @@ func (l *logHandleImpl) GetOrCreateWritableSegmentHandle(ctx context.Context, wr
 	// Check if the writable segment handle needs to be rolling close and create a new one
 	if rollNeeded, rollReason := l.shouldRollingCloseAndCreateWritableSegmentHandle(ctx, writeableSegmentHandle); rollNeeded {
 		op = "get_or_create_writable_segment_roll"
-		return l.rollWritableSegmentUnsafe(ctx, writeableSegmentHandle, rollReason, logIdStr, writerInvalidationNotifier)
+		return l.rollWritableSegmentUnsafe(ctx, writeableSegmentHandle, rollReason, nil, writerInvalidationNotifier)
 	}
 
 	// return existing writable segment handle
@@ -547,7 +546,7 @@ func (l *logHandleImpl) GetOrCreateWritableSegmentHandle(ctx context.Context, wr
 // The caller must hold l.Lock(). Both abort paths below mean another writer has taken the
 // log over, and each invalidates this writer rather than creating a segment on top of
 // someone else's.
-func (l *logHandleImpl) rollWritableSegmentUnsafe(ctx context.Context, writeableSegmentHandle segment.SegmentHandle, rollReason string, logIdStr string, writerInvalidationNotifier func(ctx context.Context, reason string)) (segment.SegmentHandle, error) {
+func (l *logHandleImpl) rollWritableSegmentUnsafe(ctx context.Context, writeableSegmentHandle segment.SegmentHandle, rollReason string, successor *writableQuorum, writerInvalidationNotifier func(ctx context.Context, reason string)) (segment.SegmentHandle, error) {
 	logger.Ctx(ctx).Debug("start to close segment",
 		zap.String("logName", l.Name),
 		zap.Int64("logId", l.GetId()),
@@ -579,14 +578,14 @@ func (l *logHandleImpl) rollWritableSegmentUnsafe(ctx context.Context, writeable
 	// just went away, and selecting it again would fail the new segment
 	// the same way.
 	selectCtx := ctx
-	if src, ok := writeableSegmentHandle.(unreachableReplicaSource); ok {
+	if src, ok := writeableSegmentHandle.(unreachableReplicaSource); ok && successor == nil {
 		if unreachable := src.UnreachableReplicas(); len(unreachable) > 0 {
 			logger.Ctx(ctx).Info("rolling away from unreachable replicas",
 				zap.String("logName", l.Name), zap.Int64("oldSegmentId", nextSegmentId-1), zap.Strings("unreachable", unreachable))
 			selectCtx = quorum.WithExcludedEndpoints(ctx, unreachable)
 		}
 	}
-	newSegmentHandle, err := l.createAndCacheWritableSegmentHandleWithID(selectCtx, nextSegmentId, writerInvalidationNotifier)
+	newSegmentHandle, err := l.createAndCacheWritableSegmentHandleWithID(selectCtx, nextSegmentId, successor, writerInvalidationNotifier)
 	if err != nil {
 		if werr.ErrMetadataSegmentAlreadyExists.Is(err) {
 			logger.Ctx(ctx).Warn("aborting segment rolling: next segment has been claimed by another writer",
@@ -603,7 +602,7 @@ func (l *logHandleImpl) rollWritableSegmentUnsafe(ctx context.Context, writeable
 	// 3. return new segmentHandle
 	// Counted here rather than at the decision above: a roll can still be aborted by
 	// another writer taking over the log, and those must not show up as rolls.
-	metrics.WpSegmentRolledTotal.WithLabelValues(l.logNs, logIdStr, rollReason).Inc()
+	metrics.WpSegmentRolledTotal.WithLabelValues(l.logNs, strconv.FormatInt(l.Id, 10), rollReason).Inc()
 	logger.Ctx(ctx).Info("segment rolling completed successfully",
 		zap.String("logName", l.Name),
 		zap.Int64("oldSegmentId", writeableSegmentHandle.GetId(ctx)),
@@ -611,73 +610,61 @@ func (l *logHandleImpl) rollWritableSegmentUnsafe(ctx context.Context, writeable
 	return newSegmentHandle, nil
 }
 
-// RollWritableSegmentIfDue evaluates the rolling policy against the segment currently open
-// for writing and seals it when the policy says so.
-//
-// The append path is the only thing that evaluates the policy today, so a log that stops
-// receiving writes keeps its Active segment open indefinitely -- and the node holding that
-// segment's data can never report has_local_data == false, so it can never drain. Running
-// the same check from the auditor closes that gap at the cost of one extra segment per idle
-// period: the successor is empty, and the policy's own non-empty guard stops it rolling again.
-//
-// It never creates a segment. With nothing open there is nothing to roll, and a log that is
-// not being written should not acquire a segment merely because something asked about it.
+// RollWritableSegmentIfDue also handles a seed change on an empty successor.
+// Its next append should use the new cluster. An unchanged configuration can
+// never roll an empty segment, even when the interval has elapsed.
 func (l *logHandleImpl) RollWritableSegmentIfDue(ctx context.Context, writerInvalidationNotifier func(ctx context.Context, reason string)) error {
 	ctx, sp := logger.NewIntentCtxWithParent(ctx, LogHandleScopeName, "RollWritableSegmentIfDue")
 	defer sp.End()
 
-	// The interval is checked before taking the lock, because on almost every tick of almost
-	// every log it has not elapsed and there is nothing to do. That lock is held across segment
-	// creation and across a roll's completion wait, so acquiring it just to answer "not yet"
-	// would put the auditor in the way of writes for no reason.
-	// Read per tick rather than captured once, so a setting that becomes dynamic takes effect
-	// without rebuilding anything. Configuration validation rejects a non-positive interval at
-	// load (configuration.go:669), so there is nothing to guard against here.
 	intervalMs := int64(l.cfg.Woodpecker.Client.SegmentRollingPolicy.MaxInterval.Seconds() * 1000)
-	if !segment.IntervalElapsed(l.lastRolloverTimeMs.Load(), intervalMs) {
+	checked, pools := l.changedSeedPools(ctx)
+	var successor *writableQuorum
+	if checked != nil {
+		// Ordinary discovery retries indefinitely. Keep admission open and
+		// bound this attempt even if the interval expires during a switch.
+		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if src, ok := checked.(unreachableReplicaSource); ok {
+			checkCtx = quorum.WithExcludedEndpoints(checkCtx, src.UnreachableReplicas())
+		}
+		var err error
+		successor, err = l.selectWritableQuorum(checkCtx, pools)
+		if err != nil || checkCtx.Err() != nil || len(successor.info.GetNodes()) == 0 {
+			logger.Ctx(ctx).Debug("deferring seed change until a quorum is available",
+				zap.Int64("logId", l.Id), zap.Error(err))
+			return nil
+		}
+	} else if !segment.IntervalElapsed(l.lastRolloverTimeMs.Load(), intervalMs) {
 		return nil
 	}
 
 	l.Lock()
 	defer l.Unlock()
-
-	// Re-read under the lock: a write may have rolled the segment in the meantime, which moves
-	// lastRolloverTimeMs and leaves nothing here to do.
-	if !segment.IntervalElapsed(l.lastRolloverTimeMs.Load(), intervalMs) {
+	current := l.SegmentHandles[l.WritableSegmentId]
+	if current == nil || ctx.Err() != nil || current.IsForceRollingReady(ctx) {
 		return nil
 	}
-	writeableSegmentHandle, writableExists := l.SegmentHandles[l.WritableSegmentId]
-	if !writableExists {
-		return nil
-	}
-
-	// The full policy is deliberately not consulted. It exists for the write path, where size and
-	// block count decide whether the append about to happen needs a new segment, and it returns on
-	// its first hit -- so an oversize segment always answers "size" and its interval branch is
-	// unreachable. The auditor's job is the one trigger no write can deliver: time passing on a
-	// log that has stopped being written to.
-	if writeableSegmentHandle.IsForceRollingReady(ctx) {
-		// A roll is already under way; the segment's completion manager finishes it once the
-		// queue drains, and starting another restarts what is in flight.
-		return nil
-	}
-	if writeableSegmentHandle.GetSize(ctx) <= 0 {
-		// Nothing was written into it, so there is nothing to seal. This also bounds the cost:
-		// the successor of an idle roll is empty, so without this every interval would seal an
-		// empty segment and open another.
+	reason := segment.RollReasonInterval
+	if successor != nil {
+		// A concurrent append may have rolled the segment, or the operator
+		// may have reverted or superseded the switch during discovery.
+		if current != checked || !sameSeedPools(successor.pools, l.cfg.Woodpecker.Client.Quorum.BufferPools.Get()) {
+			return nil
+		}
+		reason = segment.RollReasonSeedChange
+	} else if !segment.IntervalElapsed(l.lastRolloverTimeMs.Load(), intervalMs) || current.GetSize(ctx) <= 0 {
 		return nil
 	}
 
-	segmentAgeMs := time.Now().UnixMilli() - l.lastRolloverTimeMs.Load()
-	logger.Ctx(ctx).Info("rolling a writable segment whose interval has elapsed",
+	logger.Ctx(ctx).Info("auditor rolling writable segment",
 		zap.String("logName", l.Name),
 		zap.Int64("logId", l.Id),
-		zap.Int64("segmentId", writeableSegmentHandle.GetId(ctx)),
-		// Age since the segment was created, which is what lastRolloverTimeMs records: it is set
-		// from the successor's CreateTime and never moved by an append.
-		zap.Int64("segmentAgeMs", segmentAgeMs),
+		zap.Int64("segmentId", current.GetId(ctx)),
+		zap.String("reason", reason),
+		zap.Int64("segmentAgeMs", time.Now().UnixMilli()-l.lastRolloverTimeMs.Load()),
 		zap.Int64("intervalMs", intervalMs))
-	_, err := l.rollWritableSegmentUnsafe(ctx, writeableSegmentHandle, segment.RollReasonInterval, strconv.FormatInt(l.Id, 10), writerInvalidationNotifier)
+	_, err := l.rollWritableSegmentUnsafe(ctx, current, reason, successor, writerInvalidationNotifier)
 	return err
 }
 
@@ -742,11 +729,22 @@ func (l *logHandleImpl) GetExistsReadonlySegmentHandle(ctx context.Context, segm
 }
 
 func (l *logHandleImpl) createAndCacheWritableSegmentHandle(ctx context.Context, writerInvalidationNotifier func(ctx context.Context, reason string)) (segment.SegmentHandle, error) {
-	return l.createAndCacheWritableSegmentHandleWithID(ctx, l.LastSegmentId.Load()+1, writerInvalidationNotifier)
+	return l.createAndCacheWritableSegmentHandleWithID(ctx, l.LastSegmentId.Load()+1, nil, writerInvalidationNotifier)
 }
 
-func (l *logHandleImpl) createAndCacheWritableSegmentHandleWithID(ctx context.Context, segmentID int64, writerInvalidationNotifier func(ctx context.Context, reason string)) (segment.SegmentHandle, error) {
-	newSegMeta, err := l.createNewSegmentMetaWithID(ctx, segmentID)
+func (l *logHandleImpl) createAndCacheWritableSegmentHandleWithID(ctx context.Context, segmentID int64, selected *writableQuorum, writerInvalidationNotifier func(ctx context.Context, reason string)) (segment.SegmentHandle, error) {
+	var err error
+	if selected == nil {
+		var pools []config.QuorumBufferPool
+		if l.cfg.Woodpecker.Storage.IsStorageService() {
+			pools = l.cfg.Woodpecker.Client.Quorum.BufferPools.Get()
+		}
+		selected, err = l.selectWritableQuorum(ctx, pools)
+		if err != nil {
+			return nil, err
+		}
+	}
+	newSegMeta, err := l.storeNewSegmentMeta(ctx, segmentID, selected.info)
 	if err != nil {
 		return nil, err
 	}
@@ -757,6 +755,7 @@ func (l *logHandleImpl) createAndCacheWritableSegmentHandleWithID(ctx context.Co
 	newSegHandle.SetWriterInvalidationNotifier(ctx, writerInvalidationNotifier)
 	l.SegmentHandles[newSegMeta.Metadata.SegNo] = newSegHandle
 	l.WritableSegmentId = newSegMeta.Metadata.SegNo
+	l.writablePools = selected.pools
 	l.lastRolloverTimeMs.Store(newSegMeta.Metadata.CreateTime)
 	logger.Ctx(ctx).Info("new writable segment created", zap.String("logName", l.Name), zap.Int64("segmentId", newSegMeta.Metadata.SegNo))
 	return newSegHandle, nil
@@ -776,14 +775,6 @@ func (l *logHandleImpl) shouldRollingCloseAndCreateWritableSegmentHandle(ctx con
 	blocksCount := segmentHandle.GetBlocksCount(ctx)
 	last := l.lastRolloverTimeMs.Load()
 	return l.rollingPolicy.ShouldRollover(ctx, size, blocksCount, last)
-}
-
-func (l *logHandleImpl) createNewSegmentMetaWithID(ctx context.Context, segmentNo int64) (*meta.SegmentMeta, error) {
-	quorumInfo, selectQuorumErr := l.selectQuorumFunc(ctx)
-	if selectQuorumErr != nil {
-		return nil, selectQuorumErr
-	}
-	return l.storeNewSegmentMeta(ctx, segmentNo, quorumInfo)
 }
 
 func (l *logHandleImpl) storeNewSegmentMeta(ctx context.Context, segmentNo int64, quorumInfo *proto.QuorumInfo) (*meta.SegmentMeta, error) {
@@ -1241,6 +1232,7 @@ func (l *logHandleImpl) Close(ctx context.Context) error {
 	// Clear the segment handles map to prevent memory leaks
 	l.SegmentHandles = make(map[int64]segment.SegmentHandle)
 	l.WritableSegmentId = -1
+	l.writablePools = nil
 
 	return lastError
 }

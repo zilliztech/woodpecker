@@ -1009,8 +1009,15 @@ func (s *segmentHandleImpl) doCloseWritingAndUpdateMetaIfNecessaryUnsafe(ctx con
 	}
 
 	if lastFlushedEntryId == -1 {
-		// Segment metadata is updated immediately with an exact last flushed entry ID; otherwise, it is updated asynchronously by the auditor.
-		return nil
+		// A seed switch can roll a successor before its first append. Once a
+		// quorum has finalized that empty tail, readers need a Completed
+		// boundary to cross it. Keep the old behavior for close, failed
+		// appends and embedded writers.
+		emptyServiceRoll := s.rollingState.Load() && s.cfg != nil && s.cfg.Woodpecker.Storage.IsStorageService() &&
+			s.appender != nil && s.appender.lastPushed.Load() == -1
+		if !emptyServiceRoll {
+			return nil
+		}
 	}
 
 	start := time.Now()

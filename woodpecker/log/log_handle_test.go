@@ -2304,9 +2304,9 @@ func TestLogHandle_GetNextSegmentId_Error(t *testing.T) {
 	assert.Error(t, err)
 }
 
-// === createNewSegmentMeta tests ===
+// === Writable segment creation tests ===
 
-func TestLogHandle_CreateNewSegmentMeta_QuorumError(t *testing.T) {
+func TestLogHandle_CreateWritableSegment_QuorumError(t *testing.T) {
 	mockMeta := mocks_meta.NewMetadataProvider(t)
 	cfg := &config.Configuration{
 		Woodpecker: config.WoodpeckerConfig{
@@ -2328,7 +2328,7 @@ func TestLogHandle_CreateNewSegmentMeta_QuorumError(t *testing.T) {
 	defer logHandle.stopBackgroundCleanup()
 
 	ctx := context.Background()
-	_, err := logHandle.createNewSegmentMetaWithID(ctx, 0)
+	_, err := logHandle.createAndCacheWritableSegmentHandle(ctx, nil)
 	assert.Error(t, err)
 }
 
@@ -2402,13 +2402,13 @@ func TestLogHandle_BackgroundCleanupLoop_TickerTriggered(t *testing.T) {
 	}, 35*time.Second, 1*time.Second, "Background cleanup ticker should have removed idle segment handle")
 }
 
-func TestLogHandle_CreateNewSegmentMeta_StoreError(t *testing.T) {
+func TestLogHandle_CreateWritableSegment_StoreError(t *testing.T) {
 	logHandle, mockMeta := createMockLogHandle(t)
 	ctx := context.Background()
 
 	mockMeta.EXPECT().StoreSegmentMetadata(mock.Anything, "test-log", mock.Anything, mock.Anything).Return(werr.ErrInternalError)
 
-	_, err := logHandle.createNewSegmentMetaWithID(ctx, 0)
+	_, err := logHandle.createAndCacheWritableSegmentHandle(ctx, nil)
 	assert.Error(t, err)
 }
 

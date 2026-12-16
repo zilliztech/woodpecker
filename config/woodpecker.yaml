@@ -80,6 +80,9 @@ woodpecker:
     quorum:
       selectNodesTimeout: 2000 # Milliseconds allowed for one SelectNodes call to a seed. New segments are created on the append path, so a seed that does not answer would stall appends; when this expires the next seed is asked. Default 2000.
       # Quorum Buffer Pools: Define groups of nodes for different purposes
+      # In service mode the writer auditor checks the dynamic BufferPools source.
+      # A changed seed set triggers an early roll after successful discovery.
+      # Reordering seeds within one pool does not cause a roll.
       quorumBufferPools:
         - name: default-region-pool # Name of the default region pool
           seeds: [ ] # List of node addresses that can be used for quorum operations

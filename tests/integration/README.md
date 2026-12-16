@@ -131,6 +131,26 @@ entry 4 and the two healthy replicas report tails 4 and -1. Recovery must
 preserve all acknowledged entries through compaction and read-back (#320).
 Run without `t.Parallel`: timing uses a temporary process-wide trace recorder.
 
+### Switching service clusters through dynamic seeds
+
+With etcd and MinIO configured in `config/woodpecker.yaml`, run this command
+from the repository root.
+
+```bash
+go test -race -count=1 -v -timeout=4m \
+  -run '^TestServiceUpgrade_DynamicSeedSwitch$' ./tests/integration
+```
+
+Two healthy three-node clusters share the client's metadata and object store.
+The writer appends once on A, switches its dynamic seed source to B and stays
+idle. With a 600 s roll interval and a 10 s auditor, the test allows 35 s for
+the first handoff. The next append must start at entry 0 on B. A fresh reader
+checks both entries after A's segment seals.
+
+The test then drives individual audit passes to switch back to A and away
+again before writing to its empty segment. The reader must cross that empty
+segment. The `seed_change` counter must advance once per effective switch.
+
 ### Embedded MinIO without conditional writes: rollover regression
 
 `integration-test-embed-minio-without-conditionwrite.yaml` runs this suite on
