@@ -20,6 +20,7 @@ import (
 	"context"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +29,9 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/types/known/emptypb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/zilliztech/woodpecker/common/werr"
 	"github.com/zilliztech/woodpecker/proto"
@@ -491,3 +495,96 @@ func TestRemotePool_GetLogStoreClient_DropsBrokenCacheHit(t *testing.T) {
 // outcome is an extra connection build, which is what the surrounding
 // code already does on the non-race path. We accept these ~20% as
 // defensive code that is not practically reachable from tests.
+
+type drainTestServer struct {
+	calls    atomic.Int64
+	draining atomic.Bool
+	block    chan struct{}
+}
+
+func (s *drainTestServer) IsDraining(ctx context.Context, _ *emptypb.Empty) (*wrapperspb.BoolValue, error) {
+	s.calls.Add(1)
+	if s.block != nil {
+		select {
+		case <-s.block:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return wrapperspb.Bool(s.draining.Load()), nil
+}
+
+func attachDrainTestServer(t *testing.T, p *logStoreClientPool, name string, srv *drainTestServer) {
+	t.Helper()
+	listener := bufconn.Listen(1024 * 1024)
+	server := grpc.NewServer()
+	if srv != nil {
+		proto.RegisterNodeLifecycleServer(server, srv)
+	}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+	conn, err := grpc.NewClient("passthrough:///"+name,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		}))
+	require.NoError(t, err)
+	p.connections[name] = conn
+}
+
+func TestDrainingEndpointsSharedAcrossLogs(t *testing.T) {
+	ctx := t.Context()
+	p := NewLogStoreClientPool(1024, 1024).(*logStoreClientPool)
+	defer p.Close(ctx)
+	a := &drainTestServer{block: make(chan struct{})}
+	a.draining.Store(true)
+	b := &drainTestServer{}
+	attachDrainTestServer(t, p, "a", a)
+	attachDrainTestServer(t, p, "b", b)
+	attachDrainTestServer(t, p, "legacy", nil)
+	nodes := []string{"a", "b", "legacy"}
+	const writers = 100
+	results := make(chan []string, writers)
+	for range writers {
+		go func() { results <- p.DrainingEndpoints(ctx, nodes, time.Minute) }()
+	}
+	require.Eventually(t, func() bool { return a.calls.Load() == 1 && b.calls.Load() == 1 }, time.Second, time.Millisecond)
+	close(a.block)
+	for range writers {
+		require.Equal(t, []string{"a"}, <-results)
+	}
+	require.EqualValues(t, 1, a.calls.Load())
+	require.EqualValues(t, 1, b.calls.Load())
+
+	// A cancelled decommission must become visible on refresh.
+	a.draining.Store(false)
+	p.drainChecks["a"].expires = time.Now().Add(-time.Second)
+	require.Empty(t, p.DrainingEndpoints(ctx, nodes, time.Minute))
+	require.EqualValues(t, 2, a.calls.Load())
+	require.EqualValues(t, 1, b.calls.Load())
+	// A replacement behind the same address must not inherit its predecessor's result.
+	p.Clear(ctx, "a")
+	require.NotContains(t, p.drainChecks, "a")
+	replacement := &drainTestServer{}
+	replacement.draining.Store(true)
+	attachDrainTestServer(t, p, "a", replacement)
+	require.Equal(t, []string{"a"}, p.DrainingEndpoints(ctx, nodes, time.Minute))
+	require.NoError(t, p.Close(ctx))
+	require.Empty(t, p.DrainingEndpoints(ctx, nodes, time.Minute))
+}
+
+func TestDrainingEndpointsTimeoutIsNotRetirement(t *testing.T) {
+	p := NewLogStoreClientPool(1024, 1024).(*logStoreClientPool)
+	defer p.Close(t.Context())
+	blocked := &drainTestServer{block: make(chan struct{})}
+	draining := &drainTestServer{}
+	draining.draining.Store(true)
+	attachDrainTestServer(t, p, "slow", blocked)
+	attachDrainTestServer(t, p, "a", draining)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	require.Equal(t, []string{"a"}, p.DrainingEndpoints(ctx, []string{"slow", "a"}, time.Minute))
+	require.NoError(t, ctx.Err())
+	require.EqualValues(t, 1, blocked.calls.Load())
+	require.Contains(t, p.connections, "slow", "a maintenance timeout must not evict a write connection")
+}

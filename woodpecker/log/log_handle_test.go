@@ -39,6 +39,7 @@ import (
 	"github.com/zilliztech/woodpecker/mocks/mocks_woodpecker/mocks_logstore_client"
 	"github.com/zilliztech/woodpecker/mocks/mocks_woodpecker/mocks_segment_handle"
 	"github.com/zilliztech/woodpecker/proto"
+	"github.com/zilliztech/woodpecker/woodpecker/quorum"
 	"github.com/zilliztech/woodpecker/woodpecker/segment"
 )
 
@@ -2304,9 +2305,9 @@ func TestLogHandle_GetNextSegmentId_Error(t *testing.T) {
 	assert.Error(t, err)
 }
 
-// === createNewSegmentMeta tests ===
+// === Writable segment creation tests ===
 
-func TestLogHandle_CreateNewSegmentMeta_QuorumError(t *testing.T) {
+func TestLogHandle_CreateWritableSegment_QuorumError(t *testing.T) {
 	mockMeta := mocks_meta.NewMetadataProvider(t)
 	cfg := &config.Configuration{
 		Woodpecker: config.WoodpeckerConfig{
@@ -2328,7 +2329,7 @@ func TestLogHandle_CreateNewSegmentMeta_QuorumError(t *testing.T) {
 	defer logHandle.stopBackgroundCleanup()
 
 	ctx := context.Background()
-	_, err := logHandle.createNewSegmentMetaWithID(ctx, 0)
+	_, err := logHandle.createAndCacheWritableSegmentHandle(ctx, nil)
 	assert.Error(t, err)
 }
 
@@ -2402,13 +2403,13 @@ func TestLogHandle_BackgroundCleanupLoop_TickerTriggered(t *testing.T) {
 	}, 35*time.Second, 1*time.Second, "Background cleanup ticker should have removed idle segment handle")
 }
 
-func TestLogHandle_CreateNewSegmentMeta_StoreError(t *testing.T) {
+func TestLogHandle_CreateWritableSegment_StoreError(t *testing.T) {
 	logHandle, mockMeta := createMockLogHandle(t)
 	ctx := context.Background()
 
 	mockMeta.EXPECT().StoreSegmentMetadata(mock.Anything, "test-log", mock.Anything, mock.Anything).Return(werr.ErrInternalError)
 
-	_, err := logHandle.createNewSegmentMetaWithID(ctx, 0)
+	_, err := logHandle.createAndCacheWritableSegmentHandle(ctx, nil)
 	assert.Error(t, err)
 }
 
@@ -2914,4 +2915,205 @@ func TestLogHandle_RollWritableSegmentIfDue_WaitsUntilTheIntervalElapses(t *test
 
 	assert.NoError(t, err)
 	assert.Equal(t, int64(1), logHandle.WritableSegmentId)
+}
+
+// The optional drain check is shared by all handles using a remote pool.
+type drainTestPool struct {
+	*mocks_logstore_client.LogStoreClientPool
+	check func(context.Context, []string) []string
+}
+
+func (p drainTestPool) DrainingEndpoints(ctx context.Context, nodes []string, _ time.Duration) []string {
+	return p.check(ctx, nodes)
+}
+
+func newDrainTestLog(t *testing.T) (*logHandleImpl, *mocks_segment_handle.SegmentHandle) {
+	t.Helper()
+	h, _ := createMockLogHandle(t)
+	h.cfg.Woodpecker.Storage.Type = "service"
+	h.cfg.Woodpecker.Client.Auditor.MaxInterval = config.NewDurationSecondsFromInt(10)
+	h.cfg.Woodpecker.Client.SegmentRollingPolicy.MaxInterval = config.NewDurationSecondsFromInt(600)
+	h.ClientPool = drainTestPool{check: func(_ context.Context, nodes []string) []string {
+		require.Equal(t, []string{"a", "b", "c"}, nodes)
+		return []string{"a"}
+	}}
+	old := mocks_segment_handle.NewSegmentHandle(t)
+	h.SegmentHandles[1] = old
+	h.WritableSegmentId = 1
+	h.lastRolloverTimeMs.Store(time.Now().UnixMilli())
+	old.EXPECT().GetId(mock.Anything).Return(int64(1)).Maybe()
+	old.EXPECT().GetQuorumInfo(mock.Anything).Return(&proto.QuorumInfo{Nodes: []string{"a", "b", "c"}}, nil).Maybe()
+	return h, old
+}
+
+// Exercise the actual auditor ticker, append, discovery and completion managers.
+// Only the metadata store and node RPCs are fakes.
+func TestLogHandle_DrainingReplicaRollsBeforeInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		h, md := createMockLogHandle(t)
+		h.cfg.Woodpecker.Storage.Type = "service"
+		h.cfg.Woodpecker.Client.Auditor.MaxInterval = config.NewDurationSecondsFromInt(10)
+		h.cfg.Woodpecker.Client.SegmentRollingPolicy.MaxInterval = config.NewDurationSecondsFromInt(600)
+		h.rollingPolicy = segment.NewDefaultRollingPolicy(600000, 1<<20, 1000)
+		pool := mocks_logstore_client.NewLogStoreClientPool(t)
+		h.ClientPool = drainTestPool{pool, func(ctx context.Context, nodes []string) []string {
+			assert.Equal(t, []string{"a", "b", "c"}, nodes)
+			if assert.True(t, h.TryLock(), "probe must not hold the append lock") {
+				h.Unlock()
+			}
+			return []string{"a"}
+		}}
+		seed := mocks_logstore_client.NewLogStoreClient(t)
+		pool.EXPECT().GetLogStoreClient(mock.Anything, "seed").Return(seed, nil)
+		seed.EXPECT().SelectNodes(mock.Anything, mock.Anything, mock.Anything, mock.MatchedBy(func(filters []*proto.NodeFilter) bool {
+			return len(filters[0].ExcludeEndpoints) == 0
+		})).Return([]*proto.NodeMeta{{Endpoint: "a"}, {Endpoint: "b"}, {Endpoint: "c"}}, nil).Once()
+		seed.EXPECT().SelectNodes(mock.Anything, mock.Anything, mock.Anything, mock.MatchedBy(func(filters []*proto.NodeFilter) bool {
+			return len(filters[0].ExcludeEndpoints) == 1 && filters[0].ExcludeEndpoints[0] == "a"
+		})).Return([]*proto.NodeMeta{{Endpoint: "b"}, {Endpoint: "c"}, {Endpoint: "d"}}, nil).Once()
+		discovery, err := quorum.NewQuorumDiscovery(ctx, &config.QuorumConfig{
+			BufferPools: config.NewDynamic([]config.QuorumBufferPool{{Name: "pool", Seeds: []string{"seed"}}}),
+		}, h.ClientPool)
+		require.NoError(t, err)
+		h.selectQuorumFunc = discovery.SelectQuorum
+		md.EXPECT().StoreSegmentMetadata(mock.Anything, h.Name, h.Id, mock.Anything).Return(nil).Twice()
+		md.EXPECT().UpdateSegmentMetadata(mock.Anything, h.Name, h.Id, mock.Anything, proto.SegmentState_Active).Return(nil).Twice()
+		md.EXPECT().GetLogMeta(mock.Anything, h.Name).Return(&meta.LogMeta{Metadata: &proto.LogMeta{TruncatedSegmentId: -1}}, nil)
+		md.EXPECT().GetAllSegmentMetadata(mock.Anything, h.Name).Return(nil, nil)
+		md.EXPECT().ListSegmentCleanupStatus(mock.Anything, h.Id).Return(nil, nil)
+		md.EXPECT().ListSegmentCompactedNotifyStatus(mock.Anything, h.Id).Return(nil, nil)
+		for _, node := range []string{"a", "b", "c", "d"} {
+			replica := mocks_logstore_client.NewLogStoreClient(t)
+			pool.EXPECT().GetLogStoreClient(mock.Anything, node).Return(replica, nil)
+			replica.EXPECT().IsRemoteClient().Return(false).Maybe()
+			replica.EXPECT().AppendEntry(mock.Anything, mock.Anything, mock.Anything, h.Id, mock.Anything, mock.Anything).
+				RunAndReturn(func(ctx context.Context, _, _ string, _ int64, e *proto.LogEntry, ack channel.ResultChannel) (int64, error) {
+					return e.EntryId, ack.SendResult(ctx, &channel.AppendResult{SyncedId: e.EntryId})
+				})
+			replica.EXPECT().UpdateLastAddConfirmed(mock.Anything, mock.Anything, mock.Anything, h.Id, mock.Anything, mock.Anything).Return(nil).Maybe()
+			for id, absent := range []string{"d", "a"} {
+				if node == absent {
+					continue
+				}
+				replica.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, h.Id, int64(id)).Return(int64(0), nil).Once()
+				replica.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, h.Id, int64(id), int64(0)).Return(int64(0), nil).Once()
+			}
+		}
+		counter := metrics.WpSegmentRolledTotal.WithLabelValues(h.logNs, "1", "decommission")
+		before := testutil.ToFloat64(counter)
+		writer := NewInternalLogWriter(ctx, h, h.cfg)
+		defer writer.Close(ctx)
+		first := writer.Write(ctx, &WriteMessage{Payload: []byte("old")})
+		require.NoError(t, first.Err)
+		old := h.GetCurrentWritableSegmentHandle(ctx)
+		// Allow the one-time startup jitter and one tick. No second append.
+		time.Sleep(20 * time.Second)
+		synctest.Wait()
+		next := h.GetCurrentWritableSegmentHandle(ctx)
+		require.Equal(t, int64(1), next.GetId(ctx))
+		require.Equal(t, []string{"b", "c", "d"}, next.GetMetadata(ctx).Metadata.Quorum.Nodes)
+		require.Equal(t, proto.SegmentState_Completed, old.GetMetadata(ctx).Metadata.State)
+		require.Equal(t, int64(0), old.GetMetadata(ctx).Metadata.LastEntryId)
+		time.Sleep(20 * time.Second)
+		synctest.Wait()
+		require.Equal(t, before+1, testutil.ToFloat64(counter))
+		second := writer.Write(ctx, &WriteMessage{Payload: []byte("new")})
+		require.NoError(t, second.Err)
+		require.Equal(t, int64(1), second.LogMessageId.SegmentId)
+		require.NoError(t, writer.Close(ctx))
+	})
+}
+
+func TestLogHandle_DrainRollKeepsCurrentSegmentWithoutReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		nodes []string
+		err   error
+	}{
+		{"insufficient capacity", nil, werr.ErrServiceInsufficientQuorum},
+		{"soft exclusion fell back", []string{"a", "b", "c"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, old := newDrainTestLog(t)
+			old.EXPECT().IsForceRollingReady(mock.Anything).Return(false)
+			old.EXPECT().GetSize(mock.Anything).Return(int64(42))
+			attempts := 0
+			h.selectQuorumFunc = func(ctx context.Context) (*proto.QuorumInfo, error) {
+				attempts++
+				_, bounded := ctx.Deadline()
+				require.True(t, bounded)
+				require.True(t, h.TryLock(), "selection must not hold the append lock")
+				h.Unlock()
+				return &proto.QuorumInfo{Nodes: tc.nodes}, tc.err
+			}
+			require.NoError(t, h.RollWritableSegmentIfDue(t.Context(), nil))
+			require.Equal(t, 1, attempts)
+			require.Same(t, old, h.GetCurrentWritableSegmentHandle(t.Context()))
+			old.AssertNotCalled(t, "SetRollingReady", mock.Anything)
+		})
+	}
+}
+
+func TestLogHandle_DrainRollDiscardsStalePlacement(t *testing.T) {
+	for _, changed := range []string{"writer closed", "append rolled", "force roll started"} {
+		t.Run(changed, func(t *testing.T) {
+			h, old := newDrainTestLog(t)
+			old.EXPECT().IsForceRollingReady(mock.Anything).Return(false).Once()
+			old.EXPECT().GetSize(mock.Anything).Return(int64(1)).Once()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			h.selectQuorumFunc = func(context.Context) (*proto.QuorumInfo, error) {
+				switch changed {
+				case "writer closed":
+					cancel()
+				case "append rolled":
+					h.Lock()
+					h.WritableSegmentId = 2
+					h.SegmentHandles[2] = mocks_segment_handle.NewSegmentHandle(t)
+					h.Unlock()
+				case "force roll started":
+					old.EXPECT().IsForceRollingReady(mock.Anything).Return(true).Once()
+				}
+				return &proto.QuorumInfo{Nodes: []string{"b", "c", "d"}}, nil
+			}
+			require.NoError(t, h.RollWritableSegmentIfDue(ctx, nil))
+			old.AssertNotCalled(t, "SetRollingReady", mock.Anything)
+		})
+	}
+}
+
+func TestLogHandle_DrainRollSkipsUnaffectedSegments(t *testing.T) {
+	for _, tc := range []string{"local", "empty", "already rolling", "no drain signal", "busy log"} {
+		t.Run(tc, func(t *testing.T) {
+			h, old := newDrainTestLog(t)
+			checks := 0
+			h.ClientPool = drainTestPool{check: func(context.Context, []string) []string {
+				checks++
+				return nil
+			}}
+			switch tc {
+			case "local":
+				h.cfg.Woodpecker.Storage.Type = "local"
+			case "empty":
+				old.EXPECT().IsForceRollingReady(mock.Anything).Return(false)
+				old.EXPECT().GetSize(mock.Anything).Return(int64(0))
+			case "already rolling":
+				old.EXPECT().IsForceRollingReady(mock.Anything).Return(true)
+			case "no drain signal":
+				old.EXPECT().IsForceRollingReady(mock.Anything).Return(false)
+				old.EXPECT().GetSize(mock.Anything).Return(int64(42))
+			case "busy log":
+				h.Lock()
+				defer h.Unlock()
+			}
+			require.NoError(t, h.RollWritableSegmentIfDue(t.Context(), nil))
+			if tc == "no drain signal" {
+				require.Equal(t, 1, checks)
+			} else {
+				require.Zero(t, checks)
+			}
+			require.Equal(t, int64(1), h.WritableSegmentId)
+		})
+	}
 }

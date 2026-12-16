@@ -1,0 +1,14 @@
+syntax = "proto3";
+
+package woodpecker.proto.logstore;
+option go_package = "github.com/zilliztech/woodpecker/proto";
+
+import "google/protobuf/empty.proto";
+import "google/protobuf/wrappers.proto";
+
+// Kept separate from LogStore so existing LogStore implementations remain
+// source compatible. Served on the same gRPC connection as the data plane.
+service NodeLifecycle {
+  // True only for a node that is decommissioning or decommissioned.
+  rpc IsDraining(google.protobuf.Empty) returns (google.protobuf.BoolValue);
+}

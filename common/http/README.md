@@ -554,6 +554,29 @@ curl -X POST http://localhost:9091/admin/node/decommission
 - Immediately rejects new `AddEntry` (write) gRPC requests with `ErrLogStoreShutdown`
 - Existing reads, segment completions, compactions, and other operations continue normally
 
+#### How an open writer helps a node drain
+
+In service mode, each writer's auditor checks the replicas of its non-empty
+writable segment through `NodeLifecycle.IsDraining` on the existing gRPC port.
+A positive reply can trigger an early roll even if the log receives no further
+writes. The client shares probes by endpoint for half an audit interval, up to
+five seconds. A recent cancellation can therefore cause one unnecessary roll.
+Older servers and failed probes provide no retirement signal. The existing
+rolling policy continues to apply.
+
+The writer first looks for a replacement quorum that excludes the draining
+replicas. If placement fails or returns a retiring replica, the writer defers
+the early roll. The old segment completes on its original quorum. A successful
+handoff increments `woodpecker_client_segment_rolled_total{reason="decommission"}`.
+An idle successor stays empty until the next write.
+
+With the default 10-second audit interval and 600-second segment interval,
+a live writer with spare capacity can begin rolling on the first audit that
+observes retirement. Startup jitter, cached status and ongoing maintenance
+can delay detection. A stopped writer cannot help. Completion, compaction,
+notification and other WAL files can still delay termination. Keep polling
+the progress endpoint until `safe_to_terminate` is true.
+
 ### GET /admin/node/decommission/progress
 
 Track remaining tasks on a decommissioning node. Poll this endpoint to determine when it is safe to terminate the pod.
