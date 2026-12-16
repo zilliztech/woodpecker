@@ -25,10 +25,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/zilliztech/woodpecker/common/config"
 	"github.com/zilliztech/woodpecker/common/etcd"
+	"github.com/zilliztech/woodpecker/common/metrics"
+	"github.com/zilliztech/woodpecker/proto"
 	"github.com/zilliztech/woodpecker/server"
 	"github.com/zilliztech/woodpecker/tests/utils"
 	"github.com/zilliztech/woodpecker/woodpecker"
@@ -307,6 +310,121 @@ func TestServiceUpgrade_DecommissionWithActiveData(t *testing.T) {
 	require.True(t, progress.HasLocalData, "node should still have local data")
 	require.False(t, progress.SafeToTerminate, "should not be safe to terminate with local data")
 	t.Logf("Node %d progress (with data): %+v", targetNodeIndex, progress)
+}
+
+// TestServiceUpgrade_DecommissionRollsIdleSegment leaves the writer open after a
+// single append. Only the auditor can initiate the early handoff. Closing the
+// writer, truncating or appending again would mask a missed retirement signal.
+func TestServiceUpgrade_DecommissionRollsIdleSegment(t *testing.T) {
+	cfg, err := config.NewConfiguration("../../config/woodpecker.yaml")
+	require.NoError(t, err)
+	cfg.Woodpecker.Client.SegmentRollingPolicy.MaxInterval = config.NewDurationSecondsFromInt(600)
+	cfg.Woodpecker.Client.Auditor.MaxInterval = config.NewDurationSecondsFromInt(10)
+
+	// Three replicas and one spare for the replacement quorum.
+	cluster, cfg, _, seeds := utils.StartMiniClusterWithCfg(t, 4, t.TempDir(), cfg)
+	defer cluster.StopMultiNodeCluster(t)
+	cfg.Woodpecker.Client.Quorum.SetBufferPoolSeeds(0, seeds)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+	etcdCli, err := etcd.GetRemoteEtcdClient(cfg.Etcd.GetEndpoints())
+	require.NoError(t, err)
+	defer etcdCli.Close()
+	wpClient, err := woodpecker.NewClient(ctx, cfg, etcdCli, false)
+	require.NoError(t, err)
+	defer wpClient.Close(context.Background())
+
+	name := fmt.Sprintf("test-idle-decommission-%d", time.Now().UnixNano())
+	require.NoError(t, wpClient.CreateLog(ctx, name))
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 20*time.Second)
+		defer stop()
+		if _, err := wpClient.DeleteLogSync(cleanup, name); err != nil {
+			t.Logf("cleanup of %s failed: %v", name, err)
+		}
+	}()
+	handle, err := wpClient.OpenLog(ctx, name)
+	require.NoError(t, err)
+	writer, err := handle.OpenLogWriter(ctx)
+	require.NoError(t, err)
+	defer writer.Close(context.Background())
+
+	payload := []byte("one entry before decommission")
+	result := writer.Write(ctx, &log.WriteMessage{Payload: payload})
+	require.NoError(t, result.Err)
+	require.NotNil(t, result.LogMessageId)
+	id := result.LogMessageId.SegmentId
+	require.Equal(t, int64(0), result.LogMessageId.EntryId)
+	segments, err := handle.GetSegments(ctx)
+	require.NoError(t, err)
+	require.Len(t, segments, 1)
+	require.Contains(t, segments, id)
+	old := segments[id].Metadata
+	require.Equal(t, proto.SegmentState_Active, old.State)
+	require.Len(t, old.GetQuorum().GetNodes(), 3)
+
+	// Pick a real replica with a non-empty WAL so an already empty node cannot pass.
+	address := old.Quorum.Nodes[0]
+	index := compactedCleanupNodeIndexByAddress(t, cluster, address)
+	target := cluster.Servers[index]
+	requireCompactedCleanupEventually(t, 10*time.Second, 100*time.Millisecond, func() (bool, string) {
+		return compactedCleanupDataLogPresent(cluster, cfg, index, handle.GetId(), id)
+	})
+	progress := target.GetDecommissionProgress()
+	require.True(t, progress.HasLocalData)
+	require.False(t, progress.SafeToTerminate)
+
+	ns, logID := metrics.BuildLogLabels(cfg.Minio.BucketName, cfg.Minio.RootPath, handle.GetId())
+	rolls := metrics.WpSegmentRolledTotal.WithLabelValues(ns, logID, "decommission")
+	before := testutil.ToFloat64(rolls)
+	start := time.Now()
+	require.NoError(t, target.Decommission())
+
+	// Allow startup jitter, a polling interval and one retry, well below 600s.
+	requireCompactedCleanupEventually(t, 35*time.Second, 100*time.Millisecond, func() (bool, string) {
+		current := handle.GetCurrentWritableSegmentHandle(ctx)
+		if current == nil {
+			return false, "no writable segment"
+		}
+		got := current.GetId(ctx)
+		return got == id+1, fmt.Sprintf("writable segment=%d, expected=%d", got, id+1)
+	})
+	require.Equal(t, before+1, testutil.ToFloat64(rolls))
+	t.Logf("decommission of %s triggered idle handoff after %s", address, time.Since(start))
+
+	// Rolling alone does not make a node safe. Wait for normal compaction,
+	// notification and the server's own drain monitor without forcing cleanup.
+	requireCompactedCleanupSegmentState(t, ctx, handle, id, proto.SegmentState_Sealed, 45*time.Second)
+	t.Logf("segment %d sealed after %s", id, time.Since(start))
+	requireCompactedCleanupEventually(t, 45*time.Second, 250*time.Millisecond, func() (bool, string) {
+		p := target.GetDecommissionProgress()
+		return p.State == string(server.NodeStateDecommissioned) && p.SafeToTerminate && !p.HasLocalData, fmt.Sprintf("progress=%+v", p)
+	})
+	t.Logf("node %s safe to terminate after %s", address, time.Since(start))
+
+	segments, err = handle.GetSegments(ctx)
+	require.NoError(t, err)
+	require.Len(t, segments, 2)
+	require.Contains(t, segments, id)
+	require.Contains(t, segments, id+1)
+	require.Equal(t, result.LogMessageId.EntryId, segments[id].Metadata.LastEntryId)
+	require.Equal(t, old.Quorum.Nodes, segments[id].Metadata.GetQuorum().GetNodes())
+	next := segments[id+1].Metadata
+	require.Equal(t, proto.SegmentState_Active, next.State)
+	require.Len(t, next.GetQuorum().GetNodes(), 3)
+	require.NotContains(t, next.Quorum.Nodes, address)
+
+	fresh, err := wpClient.OpenLog(ctx, name)
+	require.NoError(t, err)
+	defer fresh.Close(context.Background())
+	reader, err := fresh.OpenLogReader(ctx, result.LogMessageId, "after-idle-drain")
+	require.NoError(t, err)
+	defer reader.Close(context.Background())
+	msg, err := reader.ReadNext(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, msg)
+	require.Equal(t, result.LogMessageId, msg.Id)
+	require.Equal(t, payload, msg.Payload)
 }
 
 // TestServiceUpgrade_DecommissionCompleteAfterDataCleanup verifies the full decommission
