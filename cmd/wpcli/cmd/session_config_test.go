@@ -331,6 +331,36 @@ func TestSessionShellConnectUsesSharedMetadataResolver(t *testing.T) {
 		return nil
 	}
 	require.NoError(t, shellExecute(t, s, "meta", "log", "list"))
+	require.NoError(t, shellExecute(t, s, "diagnose", "--scenario=all", "--log-name=log", "--segment=0"))
+}
+
+func TestSessionShellDiagnoseWithoutLog(t *testing.T) {
+	server := diagnoseTestServer(t, "")
+	defer server.Close()
+	s, out := newTestShell(t)
+	s.sessionConfig = true
+	s.service.Endpoint = server.URL
+	s.service.NodeAdminURLs = map[string]string{"node-1": server.URL}
+	require.NoError(t, shellExecute(t, s, "connect", "tenant", "--etcd=127.0.0.1:1", "--meta-prefix=tenant/wp"))
+	shellRealChild(t, s)
+
+	for _, tc := range []struct {
+		mode string
+		args []string
+	}{
+		{"snapshot", []string{"--mode", "snapshot"}},
+		{"live_window", []string{"--window=20ms", "--interval=10ms"}},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			out.Reset()
+			args := append([]string{"diagnose", "--scenario", "all", "-o=json"}, tc.args...)
+			require.NoError(t, shellExecute(t, s, args...), out.String())
+			var report diagnosis.Report
+			require.NoError(t, json.Unmarshal(out.Bytes(), &report))
+			require.Equal(t, tc.mode, report.Mode)
+			require.Equal(t, "completed", report.Status)
+		})
+	}
 }
 
 func TestSessionK8sAndNativeDiagnosis(t *testing.T) {
