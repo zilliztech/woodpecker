@@ -98,12 +98,24 @@ tests/chaos_mesh/
                               #   module — no separate go.mod
 ```
 
-`manifests/` and `workload/` are currently empty (`.gitkeep` placeholders); they will
-be populated by subsequent tasks.
-
 The workload binary runs **inside** the `wp-client-test` pod (it needs in-cluster DNS
 for the quorum seeds); chaos is applied and removed from the **host** via
 `kubectl apply/delete` — no client-go dependency, no in-pod RBAC.
+
+## Diagnosing a failed scenario
+
+The smoke check waits for the controller rollout. If Kubernetes reports that it
+could not call an admission webhook, the harness makes up to four attempts,
+three seconds apart. For timed blips this retry applies only to a server-side
+dry run before the 60-second window. A failed injection or removal during the
+window fails the scenario.
+
+Inspect `artifacts/<scenario>/` in the nightly artifact. Compare each
+`server-*-status.json` (restart count and last termination reason) with its
+`server-*-previous.log` and `events.txt`. Check `chaos-mesh.txt` for controller
+pods and endpoints, `node.txt` for pressure conditions and `kubelet-stats.json`
+for a snapshot of node and pod resource usage at collection time. The suite
+keeps the original failure even if it cannot collect some diagnostics.
 
 ## Run results — 2026-06-05 (local minikube, docker runtime, 3-node, ~6 GiB)
 

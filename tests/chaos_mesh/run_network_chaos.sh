@@ -60,30 +60,55 @@ push_workload() {
   log "workload binary delivered to $CLIENT_POD:$WORKLOAD_BIN_IN_POD"
 }
 
+# A controller can restart between scenarios. Retry only an explicit webhook
+# call failure, where admission failed before Kubernetes persisted the fault.
+apply_network_chaos() {
+  local manifest=$1 attempt output
+  shift
+  for attempt in 1 2 3 4; do
+    if output=$(kubectl apply --request-timeout=10s -f "$manifest" "$@" 2>&1); then
+      echo "$output"
+      return 0
+    fi
+    echo "$output" >&2
+    if [[ "$output" != *"failed calling webhook"* || "$attempt" == 4 ]]; then
+      return 1
+    fi
+    warn "Chaos Mesh webhook unavailable, retrying admission in 3s (attempt $attempt/4)"
+    sleep 3
+  done
+}
+
 # Spec Layer 2 / Risk #1: prove injection is NOT a silent no-op before trusting any result.
 injection_smoke_check() {
+  kubectl -n chaos-mesh rollout status deployment/chaos-controller-manager --timeout=180s \
+    || { collect_artifacts smoke-check; fail "Chaos Mesh controller unavailable"; }
   local ip; ip=$(kubectl get pod ${CR_NAME}-server-0 -o jsonpath='{.status.podIP}')
   local probe="S=\$(date +%s%N); (exec 3<>/dev/tcp/$ip/18080) 2>/dev/null; echo \$(( (\$(date +%s%N)-S)/1000000 ))"
   local before; before=$(kubectl exec "$CLIENT_POD" -- bash -c "$probe")
-  kubectl apply -f "$SCRIPT_DIR/manifests/client-server-delay.yaml"
+  apply_network_chaos "$SCRIPT_DIR/manifests/client-server-delay.yaml" \
+    || { collect_artifacts smoke-check; fail "smoke-check admission failed"; }
   kubectl wait --for=condition=AllInjected networkchaos/client-server-delay -n "$NAMESPACE" --timeout=60s \
-    || { kubectl describe networkchaos client-server-delay -n "$NAMESPACE"; fail "chaos never reached AllInjected"; }
+    || { collect_artifacts smoke-check; kubectl describe networkchaos client-server-delay -n "$NAMESPACE"; fail "chaos never reached AllInjected"; }
   local after; after=$(kubectl exec "$CLIENT_POD" -- bash -c "$probe")
   kubectl delete -f "$SCRIPT_DIR/manifests/client-server-delay.yaml" --ignore-not-found
   log "smoke-check connect ms: before=$before after=$after"
   if [ "$after" -lt $(( before + 200 )) ]; then
+    collect_artifacts smoke-check
     kubectl logs -n chaos-mesh -l app.kubernetes.io/component=chaos-daemon --tail=200 || true
     fail "INJECTION SMOKE-CHECK FAILED (before=${before}ms after=${after}ms) — likely runtime/socket mismatch; chaos is a silent no-op. Aborting before false-green."
   fi
   log "Injection smoke-check PASSED (${before}ms -> ${after}ms)"
 }
 
-run_phase() {  # $1 = phase ; $2 = optional extra workload flags (e.g. "-window 60")
+run_phase() {  # phase followed by optional workload flags
+  local phase=$1
+  shift
   # Run the prebuilt test binary (compiled flags take the -test. prefix; the workload's own
   # flags -config-file/-phase/-record-file/-window do not).
   kubectl exec -i "$CLIENT_POD" -- "$WORKLOAD_BIN_IN_POD" \
     -test.v -test.count=1 -test.timeout=16m -test.run=TestNetworkChaosWorkload \
-    -config-file /tmp/test-config.yaml -phase "$1" -record-file "$RECORD_FILE" ${2:-}
+    -config-file /tmp/test-config.yaml -phase "$phase" -record-file "$RECORD_FILE" "$@"
 }
 
 # I6: total server container restarts (host-side; client pod is itself under chaos).
@@ -109,8 +134,21 @@ restart_sum() {
 }
 
 collect_artifacts() {  # mirror integration-test-chaos.yaml log collection
-  local scen="$1" out="$SCRIPT_DIR/artifacts/$1"; mkdir -p "$out"
-  for i in $(seq 0 $((REPLICAS-1))); do kubectl logs "${CR_NAME}-server-$i" >"$out/server-$i.log" 2>&1 || true; done
+  local out="$SCRIPT_DIR/artifacts/$1" i pod
+  mkdir -p "$out"
+  # The kubelet summary includes node and pod CPU, memory and filesystem usage
+  # even when the minikube metrics-server addon is disabled.
+  kubectl get --raw "/api/v1/nodes/$CLUSTER_NAME/proxy/stats/summary" --request-timeout=10s \
+    >"$out/kubelet-stats.json" 2>"$out/kubelet-stats.err" || true
+  kubectl describe node "$CLUSTER_NAME" --request-timeout=10s >"$out/node.txt" 2>&1 || true
+  kubectl -n chaos-mesh get pods,endpointslices -o wide --request-timeout=10s >"$out/chaos-mesh.txt" 2>&1 || true
+  for ((i=0; i<REPLICAS; i++)); do
+    pod="${CR_NAME}-server-$i"
+    kubectl get pod "$pod" -o jsonpath='{.status.containerStatuses}' --request-timeout=10s \
+      >"$out/server-$i-status.json" 2>"$out/server-$i-status.err" || true
+    kubectl logs "$pod" --previous --request-timeout=10s >"$out/server-$i-previous.log" 2>&1 || true
+    kubectl logs "$pod" >"$out/server-$i.log" 2>&1 || true
+  done
   kubectl get networkchaos -A -o yaml            >"$out/networkchaos.yaml" 2>&1 || true
   kubectl get events -A --sort-by=.lastTimestamp >"$out/events.txt" 2>&1 || true
   kubectl get pods -o wide                        >"$out/pods.txt" 2>&1 || true
@@ -122,13 +160,13 @@ collect_artifacts() {  # mirror integration-test-chaos.yaml log collection
 
 run_steady() {  # $1 = manifest basename
   local m="$SCRIPT_DIR/manifests/$1.yaml" rc0
-  rc0=$(restart_sum) || { warn "SCENARIO $1 SKIPPED: no baseline restart count"; return 1; }
+  rc0=$(restart_sum) || { collect_artifacts "$1"; warn "SCENARIO $1 SKIPPED: no baseline restart count"; return 1; }
   run_phase warmup || { collect_artifacts "$1"; return 1; }
-  kubectl apply -f "$m" || { collect_artifacts "$1"; return 1; }
+  apply_network_chaos "$m" || { collect_artifacts "$1"; return 1; }
   kubectl wait --for=condition=AllInjected "networkchaos/$1" -n "$NAMESPACE" --timeout=60s \
       || { collect_artifacts "$1"; kubectl delete -f "$m" --ignore-not-found; return 1; }
   run_phase under-chaos || { collect_artifacts "$1"; kubectl delete -f "$m" --ignore-not-found; return 1; }
-  kubectl delete -f "$m" --ignore-not-found
+  kubectl delete -f "$m" --ignore-not-found || { collect_artifacts "$1"; return 1; }
   run_phase recovery || { collect_artifacts "$1"; return 1; }
   run_phase verify   || { collect_artifacts "$1"; return 1; }
   local rc1; rc1=$(restart_sum) || { collect_artifacts "$1"; return 1; }
@@ -138,12 +176,28 @@ run_steady() {  # $1 = manifest basename
 
 run_blip() {  # $1 = manifest basename (N3/N5)
   local m="$SCRIPT_DIR/manifests/$1.yaml" rc0
-  rc0=$(restart_sum) || { warn "SCENARIO $1 SKIPPED: no baseline restart count"; return 1; }
+  rc0=$(restart_sum) || { collect_artifacts "$1"; warn "SCENARIO $1 SKIPPED: no baseline restart count"; return 1; }
   run_phase warmup || { collect_artifacts "$1"; return 1; }
-  ( run_phase under-chaos "-window 60" ) & local wl=$!
-  for _ in $(seq 1 6); do kubectl apply -f "$m" || warn "blip apply failed for $1"; sleep 5; kubectl delete -f "$m" --ignore-not-found; sleep 5; done
+  # Probe admission before starting the timed workload. Retrying inside the
+  # window would change the six 5s-on, 5s-off cycles.
+  apply_network_chaos "$m" --dry-run=server || { collect_artifacts "$1"; return 1; }
+  local wl failed=0
+  run_phase under-chaos -window 60 & wl=$!
+  for _ in $(seq 1 6); do
+    kubectl apply -f "$m" || { failed=1; break; }
+    sleep 5
+    kubectl delete -f "$m" --ignore-not-found || { failed=1; break; }
+    sleep 5
+  done
+  if [ "$failed" -ne 0 ]; then
+    collect_artifacts "$1"
+    kubectl delete -f "$m" --ignore-not-found || true
+    wait "$wl" || true
+    return 1
+  fi
   wait "$wl" || { collect_artifacts "$1"; return 1; }
-  run_phase recovery && run_phase verify || { collect_artifacts "$1"; return 1; }
+  run_phase recovery || { collect_artifacts "$1"; return 1; }
+  run_phase verify   || { collect_artifacts "$1"; return 1; }
   local rc1; rc1=$(restart_sum) || { collect_artifacts "$1"; return 1; }
   [ "$rc1" -eq "$rc0" ] || { collect_artifacts "$1"; warn "I6 VIOLATION: server restarted during $1 ($rc0 -> $rc1)"; return 1; }
   log "SCENARIO $1 PASSED"
@@ -156,9 +210,11 @@ main() {
     run_steady "$s" || rc=1
   done
   for s in server-minio-blip server-etcd-blip; do run_blip "$s" || rc=1; done
-  [ "$rc" -eq 0 ] && log "ALL SCENARIOS PASSED" || warn "SOME SCENARIOS FAILED (see artifacts/)"
+  if [ "$rc" -eq 0 ]; then log "ALL SCENARIOS PASSED"; else warn "SOME SCENARIOS FAILED (see artifacts/)"; fi
   exit $rc
 }
 
-trap 'rc=$?; [ -n "${KEEP:-}" ] || { helm uninstall chaos-mesh -n chaos-mesh 2>/dev/null || true; minikube delete -p "$CLUSTER_NAME" 2>/dev/null || true; }; exit $rc' EXIT
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  trap 'rc=$?; [ -n "${KEEP:-}" ] || { helm uninstall chaos-mesh -n chaos-mesh 2>/dev/null || true; minikube delete -p "$CLUSTER_NAME" 2>/dev/null || true; }; exit $rc' EXIT
+  main "$@"
+fi
