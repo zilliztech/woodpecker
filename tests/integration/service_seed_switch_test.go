@@ -158,3 +158,17 @@ func TestServiceUpgrade_DynamicSeedSwitch(t *testing.T) {
 	require.Equal(t, third.LogMessageId, got.Id)
 	require.Equal(t, "after empty switch", string(got.Payload))
 }
+
+func TestServiceUpgrade_SeedSwitchFencedSegment(t *testing.T) {
+	cfg, err := config.NewConfiguration("../../config/woodpecker.yaml")
+	require.NoError(t, err)
+	cfg.Woodpecker.Client.Auditor.MaxInterval = config.NewDurationSecondsFromInt(600)
+	cluster, cfg, _, seeds := utils.StartMiniClusterWithCfg(t, 3, t.TempDir(), cfg)
+	defer cluster.StopMultiNodeCluster(t)
+	var seed atomic.Value
+	seed.Store(seeds[0])
+	cfg.Woodpecker.Client.Quorum.BufferPools.WithSource(func() ([]config.QuorumBufferPool, bool) {
+		return []config.QuorumBufferPool{{Name: "wp", Seeds: []string{seed.Load().(string)}}}, true
+	})
+	requireServiceRollOwnership(t, cfg, func(string) { seed.Store(seeds[1]) })
+}
