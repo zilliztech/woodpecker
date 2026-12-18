@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/zilliztech/woodpecker/common/config"
 	"github.com/zilliztech/woodpecker/common/etcd"
@@ -239,20 +240,12 @@ func TestReadTheWrittenDataSequentially(t *testing.T) {
 				assert.NoError(t, closeReaderErr)
 			}
 
-			// Test read from latest
+			// With the writer closed, Latest should skip all existing messages.
 			{
 				latest := log.LatestLogMessageID()
 				logReader, openReaderErr := logHandle.OpenLogReader(context.Background(), &latest, "client-latest-reader")
-				assert.NoError(t, openReaderErr)
-				readOne := false
-				go func() {
-					_, err := logReader.ReadNext(context.Background())
-					if err == nil {
-						readOne = true
-					}
-				}()
-				time.Sleep(2 * time.Second)
-				assert.False(t, readOne)
+				require.NoError(t, openReaderErr)
+				assertReadBlocksAtTail(t, logReader, 2*time.Second)
 				closeReaderErr := logReader.Close(context.Background())
 				assert.NoError(t, closeReaderErr)
 			}
@@ -637,6 +630,17 @@ func testMultiAppendSync(t *testing.T, client woodpecker.Client, logName string,
 	return successIds
 }
 
+func assertReadBlocksAtTail(t *testing.T, reader log.LogReader, timeout time.Duration) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	msg, err := reader.ReadNext(ctx)
+	assert.Nil(t, msg)
+	assert.ErrorIs(t, ctx.Err(), context.DeadlineExceeded, "ReadNext returned before the deadline")
+	assert.True(t, werr.IsTimeoutError(err), "expected ReadNext to time out, got %v", err)
+}
+
 func TestTailReadBlockingBehavior(t *testing.T) {
 	tmpDir := t.TempDir()
 	rootPath := filepath.Join(tmpDir, "TestTailReadBlockingBehavior")
@@ -797,16 +801,7 @@ func TestTailReadBlockingBehavior(t *testing.T) {
 				t.Fatalf("Timeout waiting for messages to be read")
 			}
 
-			// Verify that the timeout goroutine completes, confirming blocking behavior
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			newMessage, newErr := logReader.ReadNext(ctx)
-			cancel()
-			assert.Error(t, newErr)
-			if newErr != nil && !werr.IsTimeoutError(newErr) {
-				t.Logf("ReadNext returned unexpected error: %v", newErr)
-			}
-			assert.Truef(t, werr.IsTimeoutError(newErr), "Expected timeout error, got: %v", newErr.Error())
-			assert.Nil(t, newMessage)
+			assertReadBlocksAtTail(t, logReader, 5*time.Second)
 
 			// Verify the messages we read match what we wrote
 			assert.Equal(t, totalMessages, len(readMessages))
@@ -909,55 +904,38 @@ func TestTailReadBlockingAfterWriting(t *testing.T) {
 
 			// CreateLog if not exists
 			logName := "TestTailReadBlockingAfterWriting_" + t.Name() + "_" + time.Now().Format("20060102150405")
-			err = client.CreateLog(context.Background(), logName)
-			assert.NoError(t, err)
+			require.NoError(t, client.CreateLog(ctx, logName))
+			logHandle, err := client.OpenLog(ctx, logName)
+			require.NoError(t, err)
+			logWriter, err := logHandle.OpenLogWriter(ctx)
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, logWriter.Close(ctx)) }()
 
-			// Open the log
-			logHandle, err := client.OpenLog(context.Background(), logName)
-			assert.NoError(t, err)
-
-			totalMessages := 20
-			// Now open a writer and write messages at intervals
-			logWriter, err := logHandle.OpenLogWriter(context.Background())
-			assert.NoError(t, err)
-
-			// Write messages in batches with delays
-			batchSize := 5
-			numBatches := totalMessages / batchSize
-			for batch := 0; batch < numBatches; batch++ {
-				// Write a batch of messages
-				for i := 0; i < batchSize; i++ {
-					idx := batch*batchSize + i
-					result := logWriter.Write(context.Background(), &log.WriteMessage{
-						Payload: []byte(fmt.Sprintf("message %d", idx)),
-						Properties: map[string]string{
-							"k1": fmt.Sprintf("%d", batch),
-							"k2": fmt.Sprintf("%d", i),
-						},
-					})
-
-					assert.NoError(t, result.Err)
-					t.Logf("Written message %d: %v\n", idx, result.LogMessageId)
-				}
+			const totalMessages = 20
+			written := make([]*log.LogMessageId, totalMessages)
+			for i := range written {
+				result := logWriter.Write(ctx, &log.WriteMessage{Payload: []byte(fmt.Sprintf("message %d", i))})
+				require.NoError(t, result.Err)
+				require.NotNil(t, result.LogMessageId)
+				written[i] = result.LogMessageId
 			}
 
-			// Verify that tail read timeout
-			latest := log.LatestLogMessageID()
-			logReader, err := logHandle.OpenLogReader(context.Background(), &latest, "client-latest-reader-async")
-			assert.NoError(t, err)
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			newMessage, newErr := logReader.ReadNext(ctx)
-			cancel()
-			assert.Error(t, newErr)
-			assert.True(t, werr.IsTimeoutError(newErr), "Expected timeout error, got: %v", newErr.Error())
-			assert.Nil(t, newMessage)
+			// A replica can lag the last acknowledged write. Read through the known
+			// IDs before checking that the next read blocks on the still-open log.
+			logReader, err := logHandle.OpenLogReader(ctx, written[0], "client-tail-reader")
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, logReader.Close(ctx)) }()
 
-			// Clean up
-			err = logReader.Close(context.Background())
-			assert.NoError(t, err)
-			err = logWriter.Close(context.Background())
-			assert.NoError(t, err)
-			fmt.Println("Test completed successfully")
+			readCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			for i, id := range written {
+				msg, err := logReader.ReadNext(readCtx)
+				require.NoError(t, err, "reading message %d", i)
+				require.NotNil(t, msg)
+				require.Equal(t, id, msg.Id, "message %d", i)
+				require.Equal(t, fmt.Sprintf("message %d", i), string(msg.Payload))
+			}
+			assertReadBlocksAtTail(t, logReader, 5*time.Second)
 		})
 	}
 }
