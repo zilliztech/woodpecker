@@ -1533,6 +1533,39 @@ func TestServer_MonitorAndJoinSeeds_AllSeedsPresent(t *testing.T) {
 	}
 }
 
+func TestServer_MonitorAndJoinSeeds_SameHostDifferentPorts(t *testing.T) {
+	newNode := func(id string) *membership.ServerNode {
+		t.Helper()
+		node, err := membership.NewServerNode(&membership.ServerConfig{
+			NodeID:        id,
+			AdvertiseAddr: "127.0.0.1",
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = node.Shutdown() })
+		return node
+	}
+
+	// Keep the seeds isolated so gossip through one cannot hide a missed join to the other.
+	a, b := newNode("seed-a"), newNode("seed-b")
+	seeds := []string{
+		a.GetMemberlist().LocalNode().Address(),
+		b.GetMemberlist().LocalNode().Address(),
+	}
+	joining := newNode("joining")
+	s := createTestServer(t.Context(), joining.GetServerCfg())
+	s.serverNode = joining
+	s.gossipWG.Go(func() { s.monitorAndJoinSeeds(s.ctx, seeds) })
+	defer func() {
+		s.cancel()
+		s.gossipWG.Wait()
+	}()
+
+	require.Eventually(t, func() bool {
+		return a.GetDiscovery().GetAllServers()["joining"] != nil &&
+			b.GetDiscovery().GetAllServers()["joining"] != nil
+	}, 10*time.Second, 50*time.Millisecond, "both seeds should discover the joining node")
+}
+
 func TestServer_MonitorAndJoinSeeds_MissingSeeds(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -1592,7 +1625,7 @@ func TestServer_MonitorAndJoinSeeds_InvalidSeedFormat(t *testing.T) {
 	s := createTestServer(ctx, &membership.ServerConfig{NodeID: "test-monitor-invalid"})
 	s.serverNode = node
 
-	// Seeds with invalid format (no port) - SplitHostPort will fail, so seedHostnames will be empty
+	// Seeds without a port are skipped.
 	seeds := []string{"no-port-seed"}
 
 	done := make(chan struct{})
