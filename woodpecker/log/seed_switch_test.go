@@ -199,3 +199,39 @@ func TestAuditRollRetryUsesCurrentSeeds(t *testing.T) {
 	require.Equal(t, q.BufferPools.Get(), h.writablePools)
 	require.NoError(t, h.RollWritableSegmentIfDue(ctx, nil))
 }
+
+func TestSeedSwitchAfterAmbiguousCreate(t *testing.T) {
+	h, md := newIdleAuditLog(t)
+	ctx := t.Context()
+	pools := &h.cfg.Woodpecker.Client.Quorum.BufferPools
+	original := []config.QuorumBufferPool{{Seeds: []string{"first"}}}
+	pools.Set(original)
+	var committed *proto.SegmentMetadata
+	md.EXPECT().StoreSegmentMetadata(mock.Anything, h.Name, h.Id, mock.Anything).
+		Run(func(_ context.Context, _ string, _ int64, seg *meta.SegmentMeta) {
+			committed = seg.Metadata.CloneVT()
+		}).Return(werr.ErrMetadataCreateSegment).Once()
+	require.ErrorIs(t, h.RollWritableSegmentIfDue(ctx, nil), werr.ErrMetadataCreateSegment)
+
+	// The retry selects from another cluster, but the store reports the
+	// original create was already committed. The second switch is still due.
+	pools.Set([]config.QuorumBufferPool{{Seeds: []string{"second"}}})
+	h.selectQuorumFunc = func(context.Context) (*proto.QuorumInfo, error) {
+		return &proto.QuorumInfo{Nodes: []string{"other"}, Es: 1, Wq: 1, Aq: 1}, nil
+	}
+	md.EXPECT().StoreSegmentMetadata(mock.Anything, h.Name, h.Id, mock.Anything).
+		Run(func(_ context.Context, _ string, _ int64, seg *meta.SegmentMeta) {
+			seg.Metadata = committed
+			seg.Revision = 44
+		}).Return(nil).Once()
+	require.NoError(t, h.RollWritableSegmentIfDue(ctx, nil))
+	require.Equal(t, original, h.writablePools)
+	require.Equal(t, int64(44), h.writableRevision)
+	checked := false
+	h.selectQuorumFunc = func(context.Context) (*proto.QuorumInfo, error) {
+		checked = true
+		return nil, werr.ErrServiceInsufficientQuorum
+	}
+	require.NoError(t, h.RollWritableSegmentIfDue(ctx, nil))
+	require.True(t, checked)
+}

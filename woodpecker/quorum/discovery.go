@@ -164,28 +164,18 @@ func WithBufferPools(ctx context.Context, pools []config.QuorumBufferPool) conte
 	return context.WithValue(ctx, bufferPoolsKey{}, pools)
 }
 
-type auditSeedTimeoutKey struct{}
+type auditSeedBudgetKey struct{}
 
-// WithAuditSeedBudget reserves time for fallback within the auditor's
-// deadline. Cross-region soft placement may visit every pool twice,
-// first for its share of the quorum and then to fill remaining slots.
+// WithAuditSeedBudget limits seed attempts only for background discovery.
+// A soft cross-region selection can still make progress in another pool.
 func WithAuditSeedBudget(ctx context.Context, pools []config.QuorumBufferPool) context.Context {
-	deadline, ok := ctx.Deadline()
-	if !ok {
+	if _, ok := ctx.Deadline(); !ok {
 		return ctx
 	}
-	attempts := 0
-	for _, pool := range pools {
-		attempts += len(pool.Seeds)
-	}
-	if attempts < 2 {
-		return ctx
-	}
-	if len(pools) > 1 {
-		attempts *= 2
-	}
-	return context.WithValue(ctx, auditSeedTimeoutKey{}, time.Until(deadline)/time.Duration(attempts))
+	return context.WithValue(ctx, auditSeedBudgetKey{}, len(pools))
 }
+
+const minAuditSeedTimeout = 500 * time.Millisecond
 
 func (d *quorumDiscovery) SelectQuorum(ctx context.Context) (*proto.QuorumInfo, error) {
 	logger.Ctx(ctx).Info("Active discovery: Starting quorum node selection",
@@ -567,14 +557,42 @@ func (d *quorumDiscovery) fillRemainingNodes(ctx context.Context, pools []config
 // This ensures that a single dead seed doesn't block the request when other seeds are healthy.
 func (d *quorumDiscovery) requestNodesFromPool(ctx context.Context, pool config.QuorumBufferPool, filter *proto.NodeFilter, expectedAtLeast int) (*proto.QuorumInfo, error) {
 	// Shuffle seeds to avoid always hitting the same one
-	seeds := make([]string, len(pool.Seeds))
-	copy(seeds, pool.Seeds)
+	seeds := slices.Clone(pool.Seeds)
+	poolCount, audit := ctx.Value(auditSeedBudgetKey{}).(int)
+	if audit {
+		slices.Sort(seeds)
+		seeds = slices.Compact(seeds)
+		// Reserve time for another region or a top-up only when the
+		// strategy supports it. A dead pool must not exhaust the audit.
+		if poolCount > 1 && d.cfg.SelectStrategy.Strategy.Get() == "cross-region" &&
+			d.affinityMode() == proto.AffinityMode_SOFT {
+			deadline, _ := ctx.Deadline()
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, max(minAuditSeedTimeout, time.Until(deadline)/2))
+			defer cancel()
+		}
+	}
 	rand.Shuffle(len(seeds), func(i, j int) { seeds[i], seeds[j] = seeds[j], seeds[i] })
 	seeds = seedsExcludedLast(seeds, filter.GetExcludeEndpoints())
 
 	var lastErr, insufficientErr error
-	for _, seed := range seeds {
-		result, err := d.requestNodesFromSeed(ctx, seed, filter, expectedAtLeast)
+	for i, seed := range seeds {
+		callCtx := ctx
+		var cancel context.CancelFunc
+		if audit {
+			if ctx.Err() != nil {
+				lastErr = ctx.Err()
+				break
+			}
+			// Reuse time saved by fast failures. The parent deadline always wins.
+			deadline, _ := ctx.Deadline()
+			share := time.Until(deadline) / time.Duration(len(seeds)-i)
+			callCtx, cancel = context.WithTimeout(ctx, max(minAuditSeedTimeout, share))
+		}
+		result, err := d.requestNodesFromSeed(callCtx, seed, filter, expectedAtLeast)
+		if cancel != nil {
+			cancel()
+		}
 		if err == nil {
 			return result, nil
 		}
@@ -597,11 +615,6 @@ func (d *quorumDiscovery) requestNodesFromPool(ctx context.Context, pool config.
 }
 
 func (d *quorumDiscovery) requestNodesFromSeed(ctx context.Context, seed string, filter *proto.NodeFilter, expectedAtLeast int) (*proto.QuorumInfo, error) {
-	if timeout, ok := ctx.Value(auditSeedTimeoutKey{}).(time.Duration); ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
 	logger.Ctx(ctx).Debug("Requesting nodes from seed via gRPC",
 		zap.String("seed", seed),
 		zap.Int32("nodeCount", filter.Limit),
