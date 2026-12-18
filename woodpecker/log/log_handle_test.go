@@ -654,6 +654,36 @@ func TestLogHandle_GetOrCreateWritableSegmentHandle_CreateFirstSegment(t *testin
 	mockMeta.AssertExpectations(t)
 }
 
+// Retrying an ambiguous create must preserve its identity even when
+// discovery returns a different quorum. A different writer cannot share it.
+func TestSegmentCreateRetryIdentity(t *testing.T) {
+	ctx := t.Context()
+	one, md := createMockLogHandle(t)
+	two, other := createMockLogHandle(t)
+	q := &proto.QuorumInfo{Nodes: []string{"a"}}
+	var token string
+	md.EXPECT().StoreSegmentMetadata(mock.Anything, one.Name, one.Id, mock.Anything).
+		Run(func(_ context.Context, _ string, _ int64, s *meta.SegmentMeta) {
+			token = s.Metadata.CreationToken
+		}).Return(werr.ErrMetadataCreateSegment.WithCauseErr(context.DeadlineExceeded)).Once()
+	_, err := one.storeNewSegmentMeta(ctx, 0, q)
+	require.ErrorIs(t, err, werr.ErrMetadataCreateSegment)
+	require.NotEmpty(t, token)
+
+	other.EXPECT().StoreSegmentMetadata(mock.Anything, two.Name, two.Id, mock.Anything).Return(nil).Once()
+	competitor, err := two.storeNewSegmentMeta(ctx, 0, q)
+	require.NoError(t, err)
+	require.NotEqual(t, token, competitor.Metadata.CreationToken)
+
+	md.EXPECT().StoreSegmentMetadata(mock.Anything, one.Name, one.Id, mock.Anything).Return(nil).Twice()
+	retry, err := one.storeNewSegmentMeta(ctx, 0, &proto.QuorumInfo{Nodes: []string{"b"}})
+	require.NoError(t, err)
+	require.Equal(t, token, retry.Metadata.CreationToken)
+	next, err := one.storeNewSegmentMeta(ctx, 1, q)
+	require.NoError(t, err)
+	require.NotEqual(t, token, next.Metadata.CreationToken)
+}
+
 func TestLogHandle_GetOrCreateWritableSegmentHandle_FirstSegmentAlreadyExists_LockLost(t *testing.T) {
 	logHandle, mockMeta := createMockLogHandle(t)
 	ctx := context.Background()

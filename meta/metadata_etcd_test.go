@@ -108,6 +108,7 @@ func TestAll(t *testing.T) {
 	t.Run("test check exists", testCheckExists)
 	t.Run("test store quorum info", testStoreQuorumInfo)
 	t.Run("test store segment meta", testStoreSegmentMeta)
+	t.Run("test segment create replay", testSegmentCreateReplay)
 	t.Run("test update segment meta", testUpdateSegmentMeta)
 	t.Run("test delete segment meta", testDeleteSegmentMeta)
 	t.Run("test segment metadata writes take no provider lock", testSegmentMetadataWritesTakeNoProviderLock)
@@ -3074,4 +3075,61 @@ func testListSegmentCleanupStatusNoCrossLog(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 1, "List(1) must return only log 1's cleanup records")
 	assert.Equal(t, int64(1), got[0].LogId)
+}
+
+// Simulate losing the response to a successful create. Concurrent attempts
+// with this token must observe the original record, never the retry's quorum.
+func testSegmentCreateReplay(t *testing.T) {
+	ctx := t.Context()
+	provider, _ := newLockingTestProvider(t)
+	const name = "segment-create-replay"
+	require.NoError(t, provider.CreateLog(ctx, name))
+	logMeta, err := provider.GetLogMeta(ctx, name)
+	require.NoError(t, err)
+	create := func(id int64, token, node string) (*SegmentMeta, error) {
+		s := &SegmentMeta{Metadata: &proto.SegmentMetadata{
+			SegNo: id, CreationToken: token, LastEntryId: -1,
+			Quorum: &proto.QuorumInfo{Nodes: []string{node}},
+		}}
+		return s, provider.StoreSegmentMetadata(ctx, name, logMeta.Metadata.LogId, s)
+	}
+	original, err := create(0, "first", "a")
+	require.NoError(t, err)
+	_, err = create(0, "another-writer", "a")
+	require.ErrorIs(t, err, werr.ErrMetadataSegmentAlreadyExists)
+	replay, err := create(0, "first", "b")
+	require.NoError(t, err)
+	require.Equal(t, original.Revision, replay.Revision)
+	require.True(t, pb.Equal(original.Metadata, replay.Metadata))
+	original.Metadata.State = proto.SegmentState_Completed
+	require.NoError(t, provider.UpdateSegmentMetadata(ctx, name, logMeta.Metadata.LogId, original, proto.SegmentState_Active))
+	_, err = create(0, "first", "a")
+	require.ErrorIs(t, err, werr.ErrMetadataSegmentAlreadyExists)
+	_, err = create(1, "", "legacy")
+	require.NoError(t, err)
+	_, err = create(1, "", "legacy")
+	require.ErrorIs(t, err, werr.ErrMetadataSegmentAlreadyExists)
+	// Two handles race for the same empty slot. Only the winner can replay it.
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for _, token := range []string{"writer-a", "writer-b"} {
+		go func() {
+			<-start
+			_, createErr := create(2, token, "a")
+			results <- createErr
+		}()
+	}
+	close(start)
+	first, second := <-results, <-results
+	if first != nil {
+		first, second = second, first
+	}
+	require.NoError(t, first)
+	require.ErrorIs(t, second, werr.ErrMetadataSegmentAlreadyExists)
+	winner, err := provider.GetSegmentMetadata(ctx, name, 2)
+	require.NoError(t, err)
+	replay, err = create(2, winner.Metadata.CreationToken, "b")
+	require.NoError(t, err)
+	require.Equal(t, winner.Revision, replay.Revision)
+	require.True(t, pb.Equal(winner.Metadata, replay.Metadata))
 }

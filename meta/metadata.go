@@ -86,6 +86,8 @@ type MetadataProvider interface {
 
 	// StoreSegmentMetadata stores the metadata for a specific segment.
 	// logId is used for metrics labeling. The new segment's state is read from segmentMeta.
+	// A replay of a tokenized create returns the original, unchanged Active
+	// record and its revision in segmentMeta, including the committed quorum.
 	StoreSegmentMetadata(ctx context.Context, logName string, logId int64, segmentMeta *SegmentMeta) error
 	// UpdateSegmentMetadata updates the metadata for a specific segment.
 	// logId is used for metrics labeling. oldState is the segment's state before this update;
