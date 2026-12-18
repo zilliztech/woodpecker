@@ -50,7 +50,8 @@ usage() {
 
 # Function to detect current architecture
 detect_arch() {
-    local machine=$(uname -m)
+    local machine
+    machine=$(uname -m)
     case $machine in
         x86_64|amd64)
             echo "amd64"
@@ -161,13 +162,11 @@ echo "   Cache: $([ -n "$NO_CACHE" ] && echo "disabled" || echo "enabled")"
 
 # Build single-architecture image
 echo "🏗️  Building single-architecture image for $ARCH..."
-BUILD_CMD="docker build --platform linux/$ARCH"
-
-# Add common options
-BUILD_CMD="$BUILD_CMD -f $DOCKERFILE -t $TAG $NO_CACHE ."
-
-echo "🔨 Executing: $BUILD_CMD"
-eval $BUILD_CMD
+docker_cmd=(docker)
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+    docker_cmd=(bash build/ci_docker.sh)
+fi
+"${docker_cmd[@]}" build --platform "linux/$ARCH" -f "$DOCKERFILE" -t "$TAG" ${NO_CACHE:+"$NO_CACHE"} .
 
 # Verify the build
 # Extract image name without tag for grep

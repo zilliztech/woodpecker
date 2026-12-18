@@ -54,7 +54,7 @@ jobs:
         id: baseline
         run: |
           IMG="ghcr.io/${{ github.repository }}/upgrade-base:v0.1.30"
-          if docker pull "$IMG"; then
+          if bash build/ci_docker.sh pull "$IMG"; then
             echo "image=${IMG}" >> "$GITHUB_OUTPUT"
           else
             echo "Baseline pull failed; building from the v0.1.30 worktree as a fallback..."
@@ -66,6 +66,7 @@ jobs:
       - name: Build current HEAD image
         run: |
           ./build/build_image.sh ubuntu22.04 auto -t woodpecker:current
+          bash build/ci_docker.sh compose -f deployments/docker-compose.yaml pull etcd minio jaeger
 
       - name: Install gotestsum
         run: go install gotest.tools/gotestsum@latest

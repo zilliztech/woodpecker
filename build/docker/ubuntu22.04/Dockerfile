@@ -42,7 +42,8 @@ RUN case ${TARGETPLATFORM} in \
     "linux/arm64") TINI_ARCH=arm64; TINI_SHA=07952557df20bfd2a95f9bef198b445e006171969499a1d361bd9e6f8e5e0e81 ;; \
     *) echo "Unsupported platform: ${TARGETPLATFORM}" && exit 1 ;; \
     esac && \
-    curl -L -o /tini https://github.com/krallin/tini/releases/download/v0.19.0/tini-${TINI_ARCH} && \
+    curl -fsSL --retry 3 --retry-connrefused --connect-timeout 10 --max-time 60 --retry-max-time 120 \
+        -o /tini https://github.com/krallin/tini/releases/download/v0.19.0/tini-${TINI_ARCH} && \
     echo "${TINI_SHA}  /tini" | sha256sum -c - && \
     chmod +x /tini
 
