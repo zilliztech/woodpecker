@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zilliztech/woodpecker/common/config"
+	"github.com/zilliztech/woodpecker/common/werr"
 	"github.com/zilliztech/woodpecker/meta"
 	"github.com/zilliztech/woodpecker/mocks/mocks_woodpecker/mocks_segment_handle"
 	"github.com/zilliztech/woodpecker/proto"
@@ -171,4 +172,30 @@ func TestLogHandle_SeedSwitchBusyAfterInterval(t *testing.T) {
 		<-done
 		t.Fatal("a busy audit must not fall through to interval rolling")
 	}
+}
+
+func TestAuditRollRetryUsesCurrentSeeds(t *testing.T) {
+	h, md := newIdleAuditLog(t)
+	ctx := t.Context()
+	h.writablePools = []config.QuorumBufferPool{{Seeds: []string{"original"}}}
+	q := &h.cfg.Woodpecker.Client.Quorum
+	q.BufferPools.Set([]config.QuorumBufferPool{{Seeds: []string{"new"}}})
+	md.EXPECT().StoreSegmentMetadata(mock.Anything, h.Name, h.Id, mock.Anything).Return(werr.ErrMetadataCreateSegment).Once()
+	require.ErrorIs(t, h.RollWritableSegmentIfDue(ctx, nil), werr.ErrMetadataCreateSegment)
+
+	// A second switch during rediscovery makes this attempt stale too.
+	h.selectQuorumFunc = func(context.Context) (*proto.QuorumInfo, error) {
+		q.BufferPools.Set([]config.QuorumBufferPool{{Seeds: []string{"latest"}}})
+		return &proto.QuorumInfo{Nodes: []string{"stale"}}, nil
+	}
+	require.NoError(t, h.RollWritableSegmentIfDue(ctx, nil))
+	require.Equal(t, int64(0), h.WritableSegmentId)
+	h.selectQuorumFunc = func(context.Context) (*proto.QuorumInfo, error) {
+		return &proto.QuorumInfo{Nodes: []string{"latest"}, Es: 1, Wq: 1, Aq: 1}, nil
+	}
+	md.EXPECT().StoreSegmentMetadata(mock.Anything, h.Name, h.Id, mock.Anything).Return(nil).Once()
+	require.NoError(t, h.RollWritableSegmentIfDue(ctx, nil))
+	require.Equal(t, int64(1), h.WritableSegmentId)
+	require.Equal(t, q.BufferPools.Get(), h.writablePools)
+	require.NoError(t, h.RollWritableSegmentIfDue(ctx, nil))
 }

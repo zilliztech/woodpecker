@@ -489,6 +489,7 @@ func TestCompletionManager_ServiceRollMetadataFailure(t *testing.T) {
 			if scenario == "revision conflict" || scenario == "exhausted" || scenario == "different boundary" {
 				require.Error(t, err)
 				require.True(t, invalidated)
+				require.Zero(t, seg.PublishedRollRevision())
 				require.Equal(t, proto.SegmentState_Active, seg.segmentMetaCache.Load().Metadata.State)
 				return
 			}
@@ -500,6 +501,7 @@ func TestCompletionManager_ServiceRollMetadataFailure(t *testing.T) {
 			}
 			if scenario != "retry" {
 				require.Equal(t, int64(2), seg.segmentMetaCache.Load().Revision)
+				require.Equal(t, int64(2), seg.PublishedRollRevision())
 			}
 			require.Equal(t, want, seg.segmentMetaCache.Load().Metadata.State)
 			require.Equal(t, int64(-1), seg.segmentMetaCache.Load().Metadata.LastEntryId)

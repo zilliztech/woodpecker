@@ -25,6 +25,7 @@ import (
 
 	"github.com/zilliztech/woodpecker/common/config"
 	"github.com/zilliztech/woodpecker/common/logger"
+	"github.com/zilliztech/woodpecker/common/werr"
 	"github.com/zilliztech/woodpecker/proto"
 	"github.com/zilliztech/woodpecker/woodpecker/quorum"
 	"github.com/zilliztech/woodpecker/woodpecker/segment"
@@ -68,9 +69,17 @@ func sameSeedPools(a, b []config.QuorumBufferPool) bool {
 	})
 }
 
+// Keep the trigger, never a previously selected quorum. Each retry must
+// reselect against the latest seeds and recheck ownership before creating.
+type auditRoll struct {
+	reason   string
+	draining []string
+}
+
 // rollFromAudit selects a service quorum before stopping admission. A slow
 // seed must not hold the log lock or block the rest of the audit indefinitely.
-func (l *logHandleImpl) rollFromAudit(ctx, checkCtx context.Context, current segment.SegmentHandle, reason string, pools []config.QuorumBufferPool, draining []string, notify func(context.Context, string)) error {
+func (l *logHandleImpl) rollFromAudit(ctx, checkCtx context.Context, current segment.SegmentHandle, trigger *auditRoll, pools []config.QuorumBufferPool, notify func(context.Context, string)) error {
+	reason, draining := trigger.reason, trigger.draining
 	var next *writableQuorum
 	if l.cfg.Woodpecker.Storage.IsStorageService() {
 		if checkCtx.Err() != nil {
@@ -84,7 +93,7 @@ func (l *logHandleImpl) rollFromAudit(ctx, checkCtx context.Context, current seg
 			checkCtx = quorum.WithExcludedEndpoints(checkCtx, excluded)
 		}
 		var err error
-		next, err = l.selectWritableQuorum(checkCtx, pools)
+		next, err = l.selectWritableQuorum(quorum.WithAuditSeedBudget(checkCtx, pools), pools)
 		if err != nil || checkCtx.Err() != nil || len(next.info.GetNodes()) == 0 {
 			logger.Ctx(ctx).Debug("deferring roll until a quorum is available", zap.Int64("logId", l.Id), zap.String("reason", reason), zap.Error(err))
 			return nil
@@ -103,7 +112,12 @@ func (l *logHandleImpl) rollFromAudit(ctx, checkCtx context.Context, current seg
 		return nil
 	}
 	defer l.Unlock()
-	if checkCtx.Err() != nil || l.SegmentHandles[l.WritableSegmentId] != current || current.IsForceRollingReady(ctx) {
+	if checkCtx.Err() != nil || l.SegmentHandles[l.WritableSegmentId] != current {
+		return nil
+	}
+	// Only the audit that stopped admission may resume its failed create.
+	// Ignore unrelated forced rolls and selections overtaken by another tick.
+	if l.pendingAuditRoll != trigger && current.IsForceRollingReady(ctx) {
 		return nil
 	}
 	if next != nil && !sameSeedPools(next.pools, l.cfg.Woodpecker.Client.Quorum.BufferPools.Get()) {
@@ -114,5 +128,10 @@ func (l *logHandleImpl) rollFromAudit(ctx, checkCtx context.Context, current seg
 		zap.String("reason", reason), zap.Int64("segmentAgeMs", time.Now().UnixMilli()-l.lastRolloverTimeMs.Load()),
 		zap.Int("intervalSeconds", l.cfg.Woodpecker.Client.SegmentRollingPolicy.MaxInterval.Seconds()))
 	_, err := l.rollWritableSegmentUnsafe(ctx, current, reason, next, notify)
+	if next != nil && werr.ErrMetadataCreateSegment.Is(err) {
+		l.pendingAuditRoll = trigger
+	} else {
+		l.pendingAuditRoll = nil
+	}
 	return err
 }

@@ -623,6 +623,43 @@ func TestQuorumDiscovery_SingleRegion_RandomPoolSelection(t *testing.T) {
 	}
 }
 
+// A short audit timeout must not leak into foreground discovery, even
+// when both selections use the same client pool and pinned seed list.
+func TestAuditSeedBudgetIsScoped(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	cfg := exclusionTestConfig("s1", "s2")
+	pools := cfg.BufferPools.Get()
+	pool := mocks_logstore_client.NewLogStoreClientPool(t)
+	seed := mocks_logstore_client.NewLogStoreClient(t)
+	pool.EXPECT().GetLogStoreClient(mock.Anything, mock.Anything).Return(seed, nil)
+	discovery, err := NewQuorumDiscovery(ctx, cfg, pool)
+	require.NoError(t, err)
+	var deadlines []time.Time
+	seed.EXPECT().SelectNodes(mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(call context.Context, _ proto.StrategyType, _ proto.AffinityMode, _ []*proto.NodeFilter) ([]*proto.NodeMeta, error) {
+			d, _ := call.Deadline()
+			deadlines = append(deadlines, d)
+			return metas("a", "b", "c"), nil
+		})
+	single := []config.QuorumBufferPool{{Seeds: []string{"only"}}}
+	for _, selection := range []context.Context{
+		WithBufferPools(WithAuditSeedBudget(ctx, pools), pools),
+		WithBufferPools(ctx, pools),
+		WithBufferPools(WithAuditSeedBudget(ctx, single), single),
+		WithBufferPools(WithAuditSeedBudget(context.Background(), pools), pools),
+	} {
+		_, err := discovery.SelectQuorum(selection)
+		require.NoError(t, err)
+	}
+	require.Len(t, deadlines, 4)
+	require.True(t, deadlines[0].Before(deadline))
+	require.Equal(t, deadline, deadlines[1])
+	require.Equal(t, deadline, deadlines[2])
+	require.True(t, deadlines[3].IsZero())
+}
+
 func TestQuorumDiscovery_SeedRotation_SkipsDeadSeed(t *testing.T) {
 	// Bug fix: previously a single random seed was picked per request.
 	// If that seed was dead, the request failed even though other seeds were healthy.
