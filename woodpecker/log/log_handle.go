@@ -99,6 +99,7 @@ type logHandleImpl struct {
 	SegmentHandles map[int64]segment.SegmentHandle
 	// active writable segment handle index
 	WritableSegmentId int64
+	writableRevision  int64                     // Active revision returned by our create, independent of metadata refreshes
 	writablePools     []config.QuorumBufferPool // immutable discovery input of the current segment, guarded by the log lock
 	Metadata          meta.MetadataProvider
 	ClientPool        client.LogStoreClientPool
@@ -474,6 +475,11 @@ type unreachableReplicaSource interface {
 	UnreachableReplicas() []string
 }
 
+// A rollPublisher reports this writer's commits independently of cache refreshes.
+type rollPublisher interface {
+	PublishedRollRevision() int64
+}
+
 func (l *logHandleImpl) GetOrCreateWritableSegmentHandle(ctx context.Context, writerInvalidationNotifier func(ctx context.Context, reason string)) (segHandle segment.SegmentHandle, retErr error) {
 	ctx, sp := logger.NewIntentCtxWithParent(ctx, LogHandleScopeName, "GetOrCreateWritableSegmentHandle")
 	defer sp.End()
@@ -543,9 +549,7 @@ func (l *logHandleImpl) GetOrCreateWritableSegmentHandle(ctx context.Context, wr
 // reaches it through GetOrCreateWritableSegmentHandle and the auditor through
 // RollWritableSegmentIfDue, so the two cannot drift apart.
 //
-// The caller must hold l.Lock(). Both abort paths below mean another writer has taken the
-// log over, and each invalidates this writer rather than creating a segment on top of
-// someone else's.
+// The caller must hold l.Lock(). Ownership is checked by the successor create.
 func (l *logHandleImpl) rollWritableSegmentUnsafe(ctx context.Context, writeableSegmentHandle segment.SegmentHandle, rollReason string, successor *writableQuorum, writerInvalidationNotifier func(ctx context.Context, reason string)) (segment.SegmentHandle, error) {
 	logger.Ctx(ctx).Debug("start to close segment",
 		zap.String("logName", l.Name),
@@ -555,19 +559,8 @@ func (l *logHandleImpl) rollWritableSegmentUnsafe(ctx context.Context, writeable
 	// the background after pending appends drain. Completion failures notify
 	// the writer directly; rolling does not wait for fencing or finalization.
 	logger.Ctx(ctx).Debug("mark segment rolling", zap.String("logName", l.Name), zap.Int64("segmentId", writeableSegmentHandle.GetId(ctx)))
-	rollErr := writeableSegmentHandle.SetRollingReady(ctx)
-
-	// If completion hit ErrMetadataRevisionInvalid, another writer has taken over
-	// the log. Do NOT create a new segment — the current writer must be invalidated
-	// instead. Returning ErrLogWriterLockLost lets the caller propagate the
-	// preemption signal to the application.
-	if rollErr != nil && werr.ErrMetadataRevisionInvalid.Is(rollErr) {
-		logger.Ctx(ctx).Warn("aborting segment rolling: log has been taken over by another writer",
-			zap.String("logName", l.Name),
-			zap.Int64("logId", l.GetId()),
-			zap.Int64("segmentId", writeableSegmentHandle.GetId(ctx)),
-			zap.Error(rollErr))
-		return nil, l.invalidateWriterAndReturnLockLost(ctx, writerInvalidationNotifier, "segment completion metadata revision invalid", rollErr)
+	if err := writeableSegmentHandle.SetRollingReady(ctx); err != nil {
+		return nil, err
 	}
 
 	// 2. create new segMeta(active)
@@ -587,8 +580,8 @@ func (l *logHandleImpl) rollWritableSegmentUnsafe(ctx context.Context, writeable
 	}
 	newSegmentHandle, err := l.createAndCacheWritableSegmentHandleWithID(selectCtx, nextSegmentId, successor, writerInvalidationNotifier)
 	if err != nil {
-		if werr.ErrMetadataSegmentAlreadyExists.Is(err) {
-			logger.Ctx(ctx).Warn("aborting segment rolling: next segment has been claimed by another writer",
+		if werr.ErrMetadataSegmentAlreadyExists.Is(err) || werr.ErrMetadataRevisionInvalid.Is(err) {
+			logger.Ctx(ctx).Warn("aborting segment rolling: predecessor changed or successor already claimed",
 				zap.String("logName", l.Name),
 				zap.Int64("logId", l.GetId()),
 				zap.Int64("oldSegmentId", writeableSegmentHandle.GetId(ctx)),
@@ -743,6 +736,7 @@ func (l *logHandleImpl) createAndCacheWritableSegmentHandleWithID(ctx context.Co
 	newSegHandle.SetWriterInvalidationNotifier(ctx, writerInvalidationNotifier)
 	l.SegmentHandles[newSegMeta.Metadata.SegNo] = newSegHandle
 	l.WritableSegmentId = newSegMeta.Metadata.SegNo
+	l.writableRevision = newSegMeta.Revision
 	l.writablePools = selected.pools
 	l.lastRolloverTimeMs.Store(newSegMeta.Metadata.CreateTime)
 	logger.Ctx(ctx).Info("new writable segment created", zap.String("logName", l.Name), zap.Int64("segmentId", newSegMeta.Metadata.SegNo))
@@ -779,13 +773,29 @@ func (l *logHandleImpl) storeNewSegmentMeta(ctx context.Context, segmentNo int64
 		Metadata: newSegmentMetadata,
 		Revision: 0,
 	}
-	// create segment metadata
-	err := l.Metadata.StoreSegmentMetadata(ctx, l.Name, l.Id, segMeta)
-	if err != nil {
-		return nil, err
+	// A new writer has already fenced its predecessors. Only a roll from
+	// our own writable segment must prove it still owns the previous slot.
+	previous := l.SegmentHandles[l.WritableSegmentId]
+	if previous != nil && l.cfg.Woodpecker.Storage.IsStorageService() {
+		segMeta.PredecessorRevision = l.writableRevision
 	}
-
-	return segMeta, nil
+	publisher, _ := previous.(rollPublisher)
+	for {
+		err := l.Metadata.StoreSegmentMetadata(ctx, l.Name, l.Id, segMeta)
+		if err == nil {
+			return segMeta, nil
+		}
+		if !werr.ErrMetadataRevisionInvalid.Is(err) || publisher == nil || segMeta.PredecessorRevision == 0 {
+			return nil, err
+		}
+		// Only our own Completed and Sealed commits can advance this
+		// revision, so each transition allows at most one more attempt.
+		rev := publisher.PublishedRollRevision()
+		if rev <= segMeta.PredecessorRevision {
+			return nil, err
+		}
+		segMeta.PredecessorRevision = rev
+	}
 }
 
 func (l *logHandleImpl) advanceLastSegmentIdFromSegments(segments map[int64]*meta.SegmentMeta) error {
@@ -1220,6 +1230,7 @@ func (l *logHandleImpl) Close(ctx context.Context) error {
 	// Clear the segment handles map to prevent memory leaks
 	l.SegmentHandles = make(map[int64]segment.SegmentHandle)
 	l.WritableSegmentId = -1
+	l.writableRevision = 0
 	l.writablePools = nil
 
 	return lastError

@@ -436,7 +436,7 @@ func TestCompletionManager_ConfirmedEmptyServiceRoll(t *testing.T) {
 }
 
 func TestCompletionManager_ServiceRollMetadataFailure(t *testing.T) {
-	for _, scenario := range []string{"retry", "lost response", "revision conflict", "exhausted"} {
+	for _, scenario := range []string{"retry", "lost response", "lost response and read", "truncated", "different boundary", "revision conflict", "exhausted"} {
 		t.Run(scenario, func(t *testing.T) {
 			seg, peer := newTestSegmentForCompletion(t)
 			seg.cfg.Woodpecker.Storage.Type = "service"
@@ -455,11 +455,21 @@ func TestCompletionManager_ServiceRollMetadataFailure(t *testing.T) {
 				update().Return(context.DeadlineExceeded).Once()
 				md.EXPECT().GetSegmentMetadata(mock.Anything, "testLog", int64(1)).Return(active, nil).Once()
 				update().Return(nil).Once()
-			case "lost response":
+			case "lost response", "lost response and read", "truncated", "different boundary":
 				committed := &meta.SegmentMeta{Revision: 2}
 				update().Run(func(_ context.Context, _ string, _ int64, m *meta.SegmentMeta, _ proto.SegmentState) {
 					committed.Metadata = m.Metadata.CloneVT()
+					if scenario == "truncated" || scenario == "different boundary" {
+						committed.Metadata.State = proto.SegmentState_Truncated
+					}
+					if scenario == "different boundary" {
+						committed.Metadata.LastEntryId++
+					}
 				}).Return(context.DeadlineExceeded).Once()
+				if scenario == "lost response and read" {
+					md.EXPECT().GetSegmentMetadata(mock.Anything, "testLog", int64(1)).Return(nil, context.DeadlineExceeded).Once()
+					update().Return(werr.ErrMetadataRevisionInvalid).Once()
+				}
 				md.EXPECT().GetSegmentMetadata(mock.Anything, "testLog", int64(1)).Return(committed, nil).Once()
 			case "revision conflict":
 				update().Return(werr.ErrMetadataRevisionInvalid).Once()
@@ -468,8 +478,15 @@ func TestCompletionManager_ServiceRollMetadataFailure(t *testing.T) {
 				md.EXPECT().GetSegmentMetadata(mock.Anything, "testLog", int64(1)).Return(active, nil).Times(3)
 			}
 			require.NoError(t, seg.SetRollingReady(t.Context()))
+			// An unexpected metadata call can stop the mock's worker before
+			// it signals completion. Bound the wait so a regression fails here.
+			select {
+			case <-seg.completionMgr.doneCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("roll completion did not finish")
+			}
 			err := seg.completionMgr.WaitForCompletion()
-			if scenario == "revision conflict" || scenario == "exhausted" {
+			if scenario == "revision conflict" || scenario == "exhausted" || scenario == "different boundary" {
 				require.Error(t, err)
 				require.True(t, invalidated)
 				require.Equal(t, proto.SegmentState_Active, seg.segmentMetaCache.Load().Metadata.State)
@@ -477,7 +494,14 @@ func TestCompletionManager_ServiceRollMetadataFailure(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.False(t, invalidated)
-			require.Equal(t, proto.SegmentState_Completed, seg.segmentMetaCache.Load().Metadata.State)
+			want := proto.SegmentState_Completed
+			if scenario == "truncated" {
+				want = proto.SegmentState_Truncated
+			}
+			if scenario != "retry" {
+				require.Equal(t, int64(2), seg.segmentMetaCache.Load().Revision)
+			}
+			require.Equal(t, want, seg.segmentMetaCache.Load().Metadata.State)
 			require.Equal(t, int64(-1), seg.segmentMetaCache.Load().Metadata.LastEntryId)
 		})
 	}

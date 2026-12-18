@@ -177,7 +177,10 @@ type segmentHandleImpl struct {
 	metadata         meta.MetadataProvider
 	ClientPool       client.LogStoreClientPool
 	segmentMetaCache atomic.Pointer[meta.SegmentMeta]
-	quorumInfo       *proto.QuorumInfo
+	// A roll can follow our own completion and its subsequent seal.
+	// Refreshing another writer's metadata never grants this permission.
+	publishedRevision int64 // guarded by the segment lock
+	quorumInfo        *proto.QuorumInfo
 
 	// Serializes lifecycle transitions and append publication against closing.
 	sync.RWMutex
@@ -1047,6 +1050,9 @@ func (s *segmentHandleImpl) doCloseWritingAndUpdateMetaIfNecessaryUnsafe(ctx con
 		metrics.WpSegmentHandleOperationLatency.WithLabelValues(s.logNs, logIdStr, "close", "error").Observe(float64(time.Since(start).Milliseconds()))
 	} else {
 		logger.Ctx(ctx).Info("segment closed", zap.String("logName", s.logName), zap.Int64("logId", s.logId), zap.Int64("segId", s.segmentId), zap.Int64("lastFlushedEntryId", lastFlushedEntryId), zap.Int64("lastAddConfirmed", s.confirmedLAC()), zap.Int64("completionTime", newSegmentMetadata.CompletionTime))
+		if serviceRoll {
+			s.publishedRevision = newSegMeta.Revision
+		}
 		s.segmentMetaCache.Store(newSegMeta)
 		metrics.WpSegmentHandleOperationsTotal.WithLabelValues(s.logNs, logIdStr, "close", "success").Inc()
 		metrics.WpSegmentHandleOperationLatency.WithLabelValues(s.logNs, logIdStr, "close", "success").Observe(float64(time.Since(start).Milliseconds()))
@@ -1054,21 +1060,46 @@ func (s *segmentHandleImpl) doCloseWritingAndUpdateMetaIfNecessaryUnsafe(ctx con
 	return err
 }
 
-// publishRolledSegment retries only the metadata CAS. Fence and Complete
-// have already fixed the boundary and stopped admission. A lost response
-// may hide a successful commit, so check the exact record before retrying.
+// PublishedRollRevision waits for an in-flight publication to finish.
+// Only successful commits by this handle advance the revision.
+func (s *segmentHandleImpl) PublishedRollRevision() int64 {
+	s.RLock()
+	defer s.RUnlock()
+	return s.publishedRevision
+}
+
+// publishRolledSegment retries only the metadata CAS. A lost response may
+// hide a successful commit, even if the first read-back also fails.
 func (s *segmentHandleImpl) publishRolledSegment(ctx context.Context, completed *meta.SegmentMeta) error {
+	ambiguous := false
 	return retry.Do(ctx, func() error {
 		err := s.metadata.UpdateSegmentMetadata(ctx, s.logName, s.logId, completed, proto.SegmentState_Active)
-		if err == nil || werr.ErrMetadataRevisionInvalid.Is(err) || ctx.Err() != nil {
+		if err == nil || ctx.Err() != nil {
 			return err
 		}
-		latest, readErr := s.metadata.GetSegmentMetadata(ctx, s.logName, s.segmentId)
-		if readErr == nil && latest.Metadata.EqualVT(completed.Metadata) {
-			completed.Revision = latest.Revision
-			return nil
+		if !ambiguous && werr.ErrMetadataRevisionInvalid.Is(err) {
+			return err
 		}
-		return err
+		ambiguous = true
+		latest, readErr := s.metadata.GetSegmentMetadata(ctx, s.logName, s.segmentId)
+		if readErr != nil {
+			return readErr
+		}
+		if latest.Revision == completed.Revision {
+			return err // unchanged Active record, retry the original CAS
+		}
+		// Truncation can advance the published record before the read-back.
+		// It changes only State. Require every other field to match.
+		expected := completed.Metadata
+		if latest.Metadata.State == proto.SegmentState_Truncated {
+			expected = expected.CloneVT()
+			expected.State = proto.SegmentState_Truncated
+		}
+		if !latest.Metadata.EqualVT(expected) {
+			return werr.ErrMetadataRevisionInvalid
+		}
+		*completed = *latest
+		return nil
 	}, retry.Attempts(3), retry.Sleep(100*time.Millisecond), retry.RetryErr(func(err error) bool {
 		return !werr.ErrMetadataRevisionInvalid.Is(err) && ctx.Err() == nil
 	}))
@@ -2104,7 +2135,14 @@ func (s *segmentHandleImpl) Compact(ctx context.Context) error {
 		Metadata: newSegmentMetadata,
 		Revision: currentSegmentMeta.Revision,
 	}
+	// A forced roll can finish and be compacted before the next append
+	// creates its successor. Only extend our own completion's revision.
+	s.Lock()
 	updateMetaErr := s.metadata.UpdateSegmentMetadata(ctx, s.logName, s.logId, newSegMeta, currentSegmentMeta.Metadata.State)
+	if updateMetaErr == nil && s.publishedRevision != 0 && s.publishedRevision == currentSegmentMeta.Revision {
+		s.publishedRevision = newSegMeta.Revision
+	}
+	s.Unlock()
 	if updateMetaErr != nil {
 		logger.Ctx(ctx).Warn("Failed to update segment metadata after compaction",
 			zap.String("logName", s.logName),

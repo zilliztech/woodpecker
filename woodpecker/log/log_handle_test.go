@@ -2413,53 +2413,31 @@ func TestLogHandle_CreateWritableSegment_StoreError(t *testing.T) {
 	assert.Error(t, err)
 }
 
-// TestLogHandle_GetOrCreateWritableSegmentHandle_RollingMetaRevisionInvalid_AbortsCreation
-// covers the preemption defense-in-depth: when the current writable segment is rolled
-// but the completion write fails with ErrMetadataRevisionInvalid (another writer has
-// bumped the segment meta), GetOrCreateWritableSegmentHandle MUST return
-// ErrLogWriterLockLost and MUST NOT create a new segment.
-//
-// Bug: prior behavior was to log a warning and proceed to createAndCacheWritableSegmentHandle,
-// allowing a preempted writer to claim a fresh segment and keep writing.
-func TestLogHandle_GetOrCreateWritableSegmentHandle_RollingMetaRevisionInvalid_AbortsCreation(t *testing.T) {
-	logHandle, mockMeta := createMockLogHandle(t)
-	ctx := context.Background()
+// SetRollingReady starts asynchronous completion. Preemption is detected
+// by the transaction creating the successor, even on an append-driven roll.
+func TestLogHandle_RollRejectsFencedPredecessor(t *testing.T) {
+	h, md := createMockLogHandle(t)
+	old := mocks_segment_handle.NewSegmentHandle(t)
+	h.SegmentHandles[1] = old
+	h.cfg.Woodpecker.Storage.Type = "service"
+	h.WritableSegmentId = 1
+	h.writableRevision = 42
+	h.LastSegmentId.Store(1)
+	old.EXPECT().IsForceRollingReady(mock.Anything).Return(true)
+	old.EXPECT().GetId(mock.Anything).Return(int64(1))
+	old.EXPECT().SetRollingReady(mock.Anything).Return(nil).Once()
+	md.EXPECT().StoreSegmentMetadata(mock.Anything, "test-log", mock.Anything, mock.MatchedBy(func(next *meta.SegmentMeta) bool {
+		return next.Metadata.SegNo == 2 && next.PredecessorRevision == 42
+	})).Return(werr.ErrMetadataRevisionInvalid).Once()
 
-	mockOldSegment := mocks_segment_handle.NewSegmentHandle(t)
-
-	logHandle.SegmentHandles[1] = mockOldSegment
-	logHandle.WritableSegmentId = 1
-
-	// Force the rolling path (force rolling ready == true).
-	mockOldSegment.EXPECT().IsForceRollingReady(mock.Anything).Return(true)
-	mockOldSegment.EXPECT().GetId(mock.Anything).Return(int64(1)).Maybe()
-
-	// SetRollingReady reports that segment completion hit ErrMetadataRevisionInvalid —
-	// the canonical "someone else has taken over" signal.
-	mockOldSegment.EXPECT().SetRollingReady(mock.Anything).Return(werr.ErrMetadataRevisionInvalid).Once()
-
-	// Critical: StoreSegmentMetadata for a new segment must NOT be called.
-	// (no mockMeta.EXPECT().StoreSegmentMetadata ... here)
 	notified := false
-	notifier := func(ctx context.Context, reason string) {
-		notified = true
-		assert.Contains(t, reason, "revision invalid")
-	}
-
-	newHandle, err := logHandle.GetOrCreateWritableSegmentHandle(ctx, notifier)
-
-	require.Error(t, err)
-	assert.Nil(t, newHandle)
-	assert.True(t, werr.ErrLogWriterLockLost.Is(err), "expected ErrLogWriterLockLost, got: %v", err)
-	assert.True(t, notified, "writer invalidation notifier must be called on lock lost")
-
-	// Writable segment id must NOT advance; no new handle was cached.
-	assert.Equal(t, int64(1), logHandle.WritableSegmentId)
-	_, created := logHandle.SegmentHandles[2]
-	assert.False(t, created, "no new segment should be created when the log has been taken over")
-
-	mockOldSegment.AssertExpectations(t)
-	mockMeta.AssertExpectations(t)
+	next, err := h.GetOrCreateWritableSegmentHandle(t.Context(), func(context.Context, string) { notified = true })
+	require.ErrorIs(t, err, werr.ErrLogWriterLockLost)
+	require.True(t, notified)
+	require.Nil(t, next)
+	require.Equal(t, int64(1), h.WritableSegmentId)
+	require.Equal(t, int64(1), h.LastSegmentId.Load())
+	require.NotContains(t, h.SegmentHandles, int64(2))
 }
 
 // TestLogHandle_GetOrCreateWritableSegmentHandle_RollingNextSegmentAlreadyExists_LockLost

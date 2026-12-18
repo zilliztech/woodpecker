@@ -312,6 +312,19 @@ func TestServiceUpgrade_DecommissionWithActiveData(t *testing.T) {
 	t.Logf("Node %d progress (with data): %+v", targetNodeIndex, progress)
 }
 
+func TestServiceUpgrade_DecommissionFencedSegment(t *testing.T) {
+	cfg, err := config.NewConfiguration("../../config/woodpecker.yaml")
+	require.NoError(t, err)
+	cfg.Woodpecker.Client.Auditor.MaxInterval = config.NewDurationSecondsFromInt(600)
+	cluster, cfg, _, seeds := utils.StartMiniClusterWithCfg(t, 4, t.TempDir(), cfg)
+	defer cluster.StopMultiNodeCluster(t)
+	cfg.Woodpecker.Client.Quorum.SetBufferPoolSeeds(0, seeds)
+	requireServiceRollOwnership(t, cfg, func(addr string) {
+		target := cluster.Servers[compactedCleanupNodeIndexByAddress(t, cluster, addr)]
+		require.NoError(t, target.Decommission())
+	})
+}
+
 // TestServiceUpgrade_DecommissionRollsIdleSegment leaves the writer open after a
 // single append. Only the auditor can initiate the early handoff. Closing the
 // writer, truncating or appending again would mask a missed retirement signal.
