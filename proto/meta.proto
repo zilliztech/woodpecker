@@ -45,6 +45,8 @@ message SegmentMetadata{
   int64 size = 7;
   int64 sealedTime = 8;
   QuorumInfo quorum = 9;
+  // Identifies retries of one create. Empty on segments written by older clients.
+  string creationToken = 10;
 }
 
 /**
