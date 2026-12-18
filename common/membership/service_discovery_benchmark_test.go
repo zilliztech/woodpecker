@@ -111,6 +111,24 @@ func BenchmarkSelectStrategiesO1(b *testing.B) {
 	}
 }
 
+// BenchmarkAllStrategiesFallbackMechanism measures selection with sparse matching nodes.
+func BenchmarkAllStrategiesFallbackMechanism(b *testing.B) {
+	filter := &proto.NodeFilter{
+		Tags:  map[string]string{"env": "critical"},
+		Limit: 1,
+	}
+	for _, strategy := range newFallbackStrategies() {
+		b.Run(strategy.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := strategy.fn(filter, proto.AffinityMode_SOFT); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkIndexMaintenance tests the performance of index maintenance
 func BenchmarkIndexMaintenance(b *testing.B) {
 	b.Run("UpdateServer", func(b *testing.B) {

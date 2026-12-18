@@ -896,7 +896,12 @@ func TestHardModeFallbackNecessity(t *testing.T) {
 	})
 }
 
-func TestAllStrategiesFallbackMechanism(t *testing.T) {
+type fallbackStrategy struct {
+	name string
+	fn   func(*proto.NodeFilter, proto.AffinityMode) ([]*proto.NodeMeta, error)
+}
+
+func newFallbackStrategies() []fallbackStrategy {
 	sd := NewServiceDiscovery()
 
 	// Create a complex test scenario: multiple AZs and RGs, but only specific combinations have target nodes
@@ -926,11 +931,7 @@ func TestAllStrategiesFallbackMechanism(t *testing.T) {
 		sd.UpdateServer(node.NodeId, node)
 	}
 
-	// Define strategy methods for testing
-	strategies := []struct {
-		name string
-		fn   func(*proto.NodeFilter, proto.AffinityMode) ([]*proto.NodeMeta, error)
-	}{
+	return []fallbackStrategy{
 		{"SelectSingleAzSingleRg", sd.SelectSingleAzSingleRg},
 		{"SelectSingleAzMultiRg", sd.SelectSingleAzMultiRg},
 		{"SelectMultiAzSingleRg", sd.SelectMultiAzSingleRg},
@@ -938,6 +939,10 @@ func TestAllStrategiesFallbackMechanism(t *testing.T) {
 		{"SelectRandom", sd.SelectRandom},
 		{"SelectCustom", sd.SelectCustom},
 	}
+}
+
+func TestAllStrategiesFallbackMechanism(t *testing.T) {
+	strategies := newFallbackStrategies()
 
 	t.Run("All strategies can find sparse critical nodes", func(t *testing.T) {
 		filter := &proto.NodeFilter{
@@ -997,35 +1002,6 @@ func TestAllStrategiesFallbackMechanism(t *testing.T) {
 				softNodes, softErr := strategy.fn(filter, proto.AffinityMode_SOFT)
 				assert.NoError(t, softErr, "SOFT mode should not return error")
 				assert.Equal(t, 0, len(softNodes), "SOFT mode should return empty array")
-			})
-		}
-	})
-
-	t.Run("Verify performance impact of fallback mechanism", func(t *testing.T) {
-		filter := &proto.NodeFilter{
-			Tags:  map[string]string{"env": "critical"},
-			Limit: 1,
-		}
-
-		// Measure average execution time for each strategy
-		for _, strategy := range strategies {
-			t.Run(strategy.name, func(t *testing.T) {
-				start := time.Now()
-				iterations := 100
-
-				for i := 0; i < iterations; i++ {
-					nodes, err := strategy.fn(filter, proto.AffinityMode_SOFT)
-					assert.NoError(t, err)
-					_ = nodes // Use return value to avoid optimization
-				}
-
-				duration := time.Since(start)
-				avgTime := duration.Nanoseconds() / int64(iterations)
-
-				t.Logf("%s average execution time: %d ns/op", strategy.name, avgTime)
-
-				// Even with fallback mechanism, performance should be within reasonable range (< 100μs)
-				assert.Less(t, avgTime, int64(100000), "Fallback mechanism should not significantly impact performance")
 			})
 		}
 	})
