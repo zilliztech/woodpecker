@@ -38,7 +38,7 @@ type writableQuorum struct {
 	pools []config.QuorumBufferPool
 }
 
-func (l *logHandleImpl) selectWritableQuorum(ctx context.Context, pools []config.QuorumBufferPool) (*writableQuorum, error) {
+func (l *logHandleImpl) selectWritableQuorum(ctx context.Context, pools []config.QuorumBufferPool, trigger *auditRoll) (*writableQuorum, error) {
 	if l.cfg.Woodpecker.Storage.IsStorageService() {
 		pools = slices.Clone(pools)
 		for i := range pools {
@@ -49,6 +49,15 @@ func (l *logHandleImpl) selectWritableQuorum(ctx context.Context, pools []config
 	info, err := l.selectQuorumFunc(ctx)
 	if err != nil {
 		return nil, err
+	}
+	// Discovery may relax soft exclusions on insufficient capacity. A
+	// decommission roll cannot do so, even if an append wins the retry.
+	if trigger != nil {
+		for _, node := range trigger.draining {
+			if slices.Contains(info.GetNodes(), node) {
+				return nil, werr.ErrServiceInsufficientQuorum.WithCauseErrMsg("selected quorum contains a draining replica")
+			}
+		}
 	}
 	return &writableQuorum{info: info, pools: pools}, nil
 }
@@ -78,10 +87,16 @@ type auditRoll struct {
 
 // rollFromAudit selects a service quorum before stopping admission. A slow
 // seed must not hold the log lock or block the rest of the audit indefinitely.
-func (l *logHandleImpl) rollFromAudit(ctx, checkCtx context.Context, current segment.SegmentHandle, trigger *auditRoll, pools []config.QuorumBufferPool, notify func(context.Context, string)) error {
+func (l *logHandleImpl) rollFromAudit(ctx context.Context, current segment.SegmentHandle, trigger *auditRoll, pools []config.QuorumBufferPool, notify func(context.Context, string)) error {
 	reason, draining := trigger.reason, trigger.draining
 	var next *writableQuorum
+	checkCtx := ctx
 	if l.cfg.Woodpecker.Storage.IsStorageService() {
+		// Discovery gets its own deadline. Keep the writer context for the
+		// metadata transaction even if replica health checks took a full tick.
+		var cancel context.CancelFunc
+		checkCtx, cancel = context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
 		if checkCtx.Err() != nil {
 			return nil
 		}
@@ -93,17 +108,10 @@ func (l *logHandleImpl) rollFromAudit(ctx, checkCtx context.Context, current seg
 			checkCtx = quorum.WithExcludedEndpoints(checkCtx, excluded)
 		}
 		var err error
-		next, err = l.selectWritableQuorum(quorum.WithAuditSeedBudget(checkCtx, pools), pools)
+		next, err = l.selectWritableQuorum(quorum.WithAuditSeedBudget(checkCtx, pools), pools, trigger)
 		if err != nil || checkCtx.Err() != nil || len(next.info.GetNodes()) == 0 {
 			logger.Ctx(ctx).Debug("deferring roll until a quorum is available", zap.Int64("logId", l.Id), zap.String("reason", reason), zap.Error(err))
 			return nil
-		}
-		// Placement may relax exclusions when capacity is tight. A known
-		// retiring replica must never trigger repeated rolls back onto itself.
-		for _, node := range draining {
-			if slices.Contains(next.info.GetNodes(), node) {
-				return nil
-			}
 		}
 	}
 	// An append may have started its own roll during selection. Leave

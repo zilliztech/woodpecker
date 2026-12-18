@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -642,8 +643,9 @@ func TestAuditSeedBudgetIsScoped(t *testing.T) {
 			d, _ := call.Deadline()
 			deadlines = append(deadlines, d)
 			return metas("a", "b", "c"), nil
-		})
-	single := []config.QuorumBufferPool{{Seeds: []string{"only"}}}
+		},
+	)
+	single := []config.QuorumBufferPool{{Seeds: []string{"only", "only"}}}
 	for _, selection := range []context.Context{
 		WithBufferPools(WithAuditSeedBudget(ctx, pools), pools),
 		WithBufferPools(ctx, pools),
@@ -658,6 +660,50 @@ func TestAuditSeedBudgetIsScoped(t *testing.T) {
 	require.Equal(t, deadline, deadlines[1])
 	require.Equal(t, deadline, deadlines[2])
 	require.True(t, deadlines[3].IsZero())
+}
+
+func TestAuditQuorumKeepsHealthyRemoteRegion(t *testing.T) {
+	for _, affinity := range []string{"hard", "soft"} {
+		t.Run(affinity, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				defer cancel()
+				cfg := exclusionTestConfig("local")
+				pools := []config.QuorumBufferPool{
+					{Name: "west", Seeds: []string{"w1", "w2", "w3"}},
+					{Name: "east", Seeds: []string{"e1", "e2", "e3"}},
+				}
+				cfg.BufferPools.Set(pools)
+				cfg.SelectStrategy.Strategy.Set("cross-region")
+				cfg.SelectStrategy.AffinityMode.Set(affinity)
+				clients := mocks_logstore_client.NewLogStoreClientPool(t)
+				for _, pool := range pools {
+					seed := mocks_logstore_client.NewLogStoreClient(t)
+					for _, address := range pool.Seeds {
+						clients.EXPECT().GetLogStoreClient(mock.Anything, address).Return(seed, nil).Maybe()
+					}
+					seed.EXPECT().SelectNodes(mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+						func(ctx context.Context, _ proto.StrategyType, _ proto.AffinityMode, _ []*proto.NodeFilter) ([]*proto.NodeMeta, error) {
+							if pool.Name == "west" {
+								return metas("a", "b"), nil
+							}
+							select {
+							case <-ctx.Done():
+								return nil, ctx.Err()
+							case <-time.After(200 * time.Millisecond):
+								return metas("c"), nil
+							}
+						},
+					)
+				}
+				discovery, err := NewQuorumDiscovery(ctx, cfg, clients)
+				require.NoError(t, err)
+				got, err := discovery.SelectQuorum(WithAuditSeedBudget(ctx, pools))
+				require.NoError(t, err)
+				require.ElementsMatch(t, []string{"a", "b", "c"}, got.Nodes)
+			})
+		})
+	}
 }
 
 func TestQuorumDiscovery_SeedRotation_SkipsDeadSeed(t *testing.T) {

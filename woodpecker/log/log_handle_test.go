@@ -3144,10 +3144,35 @@ func TestAuditRollRetryKeepsDrainingReplicaExcluded(t *testing.T) {
 
 	// A soft placement fallback can include the retiring replica again.
 	choice = retiring
+	_, err := h.GetOrCreateWritableSegmentHandle(ctx, nil)
+	require.ErrorIs(t, err, werr.ErrServiceInsufficientQuorum)
+	require.NotNil(t, h.pendingAuditRoll)
 	require.NoError(t, h.RollWritableSegmentIfDue(ctx, nil))
 	require.Equal(t, int64(0), h.WritableSegmentId)
 	choice = replacement
 	md.EXPECT().StoreSegmentMetadata(mock.Anything, h.Name, h.Id, mock.Anything).Return(nil).Once()
 	require.NoError(t, h.RollWritableSegmentIfDue(ctx, nil))
 	require.Equal(t, replacement.Nodes, h.GetCurrentWritableSegmentHandle(ctx).GetMetadata(ctx).Metadata.Quorum.Nodes)
+}
+
+func TestAuditDrainProbeHasSeparateDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, md := newIdleAuditLog(t)
+		old := h.SegmentHandles[0].(*mocks_segment_handle.SegmentHandle)
+		old.EXPECT().GetQuorumInfo(mock.Anything).Return(&proto.QuorumInfo{Nodes: []string{"a", "b", "c"}}, nil)
+		h.ClientPool = drainTestPool{h.ClientPool.(*mocks_logstore_client.LogStoreClientPool), func(ctx context.Context, _ []string) []string {
+			<-ctx.Done()
+			return nil
+		}}
+		// The elapsed interval still requires a roll after the probe times out.
+		h.selectQuorumFunc = func(ctx context.Context) (*proto.QuorumInfo, error) {
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			require.Equal(t, 2*time.Second, time.Until(deadline))
+			return &proto.QuorumInfo{Nodes: []string{"b", "c", "d"}, Es: 3, Wq: 3, Aq: 2}, nil
+		}
+		md.EXPECT().StoreSegmentMetadata(mock.Anything, h.Name, h.Id, mock.Anything).Return(nil).Once()
+		require.NoError(t, h.RollWritableSegmentIfDue(t.Context(), nil))
+		require.Equal(t, int64(1), h.WritableSegmentId)
+	})
 }

@@ -103,6 +103,7 @@ type logHandleImpl struct {
 	writableRevision  int64                     // Active revision returned by our create, independent of metadata refreshes
 	pendingAuditRoll  *auditRoll                // guarded by the log lock, cleared with the writable segment
 	writablePools     []config.QuorumBufferPool // immutable discovery input of the current segment, guarded by the log lock
+	unconfirmedPools  []config.QuorumBufferPool // placement of a create whose outcome is unknown
 	Metadata          meta.MetadataProvider
 	ClientPool        client.LogStoreClientPool
 
@@ -638,25 +639,17 @@ func (l *logHandleImpl) RollWritableSegmentIfDue(ctx context.Context, writerInva
 	ctx, sp := logger.NewIntentCtxWithParent(ctx, LogHandleScopeName, "RollWritableSegmentIfDue")
 	defer sp.End()
 
-	// Only service discovery needs a deadline. Use the writer context
-	// for the metadata transaction that commits the new segment.
-	probeCtx := ctx
-	if service {
-		var cancel context.CancelFunc
-		probeCtx, cancel = context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		if pending != nil {
-			return l.rollFromAudit(ctx, probeCtx, current, pending, l.cfg.Woodpecker.Client.Quorum.BufferPools.Get(), writerInvalidationNotifier)
-		}
+	if service && pending != nil {
+		return l.rollFromAudit(ctx, current, pending, l.cfg.Woodpecker.Client.Quorum.BufferPools.Get(), writerInvalidationNotifier)
 	}
 
 	// Read per tick rather than captured once, so a setting that becomes dynamic takes effect
 	// without rebuilding anything. Configuration validation rejects a non-positive interval at
 	// load (configuration.go:669), so there is nothing to guard against here.
 	intervalMs := int64(l.cfg.Woodpecker.Client.SegmentRollingPolicy.MaxInterval.Seconds() * 1000)
-	if draining := l.drainingReplicas(probeCtx, current); len(draining) > 0 {
+	if draining := l.drainingReplicas(ctx, current); len(draining) > 0 {
 		pools = l.cfg.Woodpecker.Client.Quorum.BufferPools.Get()
-		return l.rollFromAudit(ctx, probeCtx, current, &auditRoll{reason: segment.RollReasonDecommission, draining: draining}, pools, writerInvalidationNotifier)
+		return l.rollFromAudit(ctx, current, &auditRoll{reason: segment.RollReasonDecommission, draining: draining}, pools, writerInvalidationNotifier)
 	}
 	if !segment.IntervalElapsed(l.lastRolloverTimeMs.Load(), intervalMs) {
 		return nil
@@ -667,7 +660,7 @@ func (l *logHandleImpl) RollWritableSegmentIfDue(ctx context.Context, writerInva
 	if service {
 		pools = l.cfg.Woodpecker.Client.Quorum.BufferPools.Get()
 	}
-	return l.rollFromAudit(ctx, probeCtx, current, &auditRoll{reason: segment.RollReasonInterval}, pools, writerInvalidationNotifier)
+	return l.rollFromAudit(ctx, current, &auditRoll{reason: segment.RollReasonInterval}, pools, writerInvalidationNotifier)
 }
 
 // GetRecoverableSegmentHandle get exists segmentHandle for recover, only logWriter can use this method
@@ -741,13 +734,22 @@ func (l *logHandleImpl) createAndCacheWritableSegmentHandleWithID(ctx context.Co
 		if l.cfg.Woodpecker.Storage.IsStorageService() {
 			pools = l.cfg.Woodpecker.Client.Quorum.BufferPools.Get()
 		}
-		selected, err = l.selectWritableQuorum(ctx, pools)
+		selected, err = l.selectWritableQuorum(ctx, pools, l.pendingAuditRoll)
 		if err != nil {
 			return nil, err
 		}
 	}
 	newSegMeta, err := l.storeNewSegmentMeta(ctx, segmentID, selected.info)
 	if err != nil {
+		if werr.ErrMetadataCreateSegment.Is(err) {
+			if l.unconfirmedPools == nil {
+				l.unconfirmedPools = selected.pools
+			} else if !sameSeedPools(l.unconfirmedPools, selected.pools) {
+				// More than one candidate configuration. Recheck on the
+				// next audit if the store returns an earlier placement.
+				l.unconfirmedPools = []config.QuorumBufferPool{}
+			}
+		}
 		return nil, err
 	}
 	if err := l.advanceLastSegmentId(newSegMeta.Metadata.SegNo); err != nil {
@@ -759,6 +761,12 @@ func (l *logHandleImpl) createAndCacheWritableSegmentHandleWithID(ctx context.Co
 	l.WritableSegmentId = newSegMeta.Metadata.SegNo
 	l.writableRevision = newSegMeta.Revision
 	l.writablePools = selected.pools
+	// A replay may have recovered an earlier create. Do not attribute its
+	// quorum to a later seed switch that has yet to take effect.
+	if !selected.info.EqualVT(newSegMeta.Metadata.Quorum) {
+		l.writablePools = l.unconfirmedPools
+	}
+	l.unconfirmedPools = nil
 	l.pendingAuditRoll = nil
 	l.lastRolloverTimeMs.Store(newSegMeta.Metadata.CreateTime)
 	logger.Ctx(ctx).Info("new writable segment created", zap.String("logName", l.Name), zap.Int64("segmentId", newSegMeta.Metadata.SegNo))
@@ -795,6 +803,16 @@ func (l *logHandleImpl) storeNewSegmentMeta(ctx context.Context, segmentNo int64
 		Metadata: newSegmentMetadata,
 		Revision: 0,
 	}
+	// create segment metadata
+	err := l.storeSegmentWithPredecessor(ctx, segMeta)
+	if err != nil {
+		return nil, err
+	}
+
+	return segMeta, nil
+}
+
+func (l *logHandleImpl) storeSegmentWithPredecessor(ctx context.Context, segMeta *meta.SegmentMeta) error {
 	// A new writer has already fenced its predecessors. Only a roll from
 	// our own writable segment must prove it still owns the previous slot.
 	previous := l.SegmentHandles[l.WritableSegmentId]
@@ -804,17 +822,14 @@ func (l *logHandleImpl) storeNewSegmentMeta(ctx context.Context, segmentNo int64
 	publisher, _ := previous.(rollPublisher)
 	for {
 		err := l.Metadata.StoreSegmentMetadata(ctx, l.Name, l.Id, segMeta)
-		if err == nil {
-			return segMeta, nil
-		}
 		if !werr.ErrMetadataRevisionInvalid.Is(err) || publisher == nil || segMeta.PredecessorRevision == 0 {
-			return nil, err
+			return err
 		}
 		// Only our own Completed and Sealed commits can advance this
 		// revision, so each transition allows at most one more attempt.
 		rev := publisher.PublishedRollRevision()
 		if rev <= segMeta.PredecessorRevision {
-			return nil, err
+			return err
 		}
 		segMeta.PredecessorRevision = rev
 	}
@@ -1254,6 +1269,7 @@ func (l *logHandleImpl) Close(ctx context.Context) error {
 	l.WritableSegmentId = -1
 	l.writableRevision = 0
 	l.writablePools = nil
+	l.unconfirmedPools = nil
 	l.pendingAuditRoll = nil
 
 	return lastError

@@ -1071,9 +1071,8 @@ func (e *metadataProviderEtcd) StoreSegmentMetadata(ctx context.Context, logName
 	}
 	ctx1, cancel := e.getContextWithTimeout(ctx)
 	defer cancel()
-	logKey := e.keyBuilder.BuildLogKey(logName)
 	conditions := []clientv3.Cmp{
-		clientv3.Compare(clientv3.CreateRevision(logKey), "!=", 0),
+		clientv3.Compare(clientv3.CreateRevision(e.keyBuilder.BuildLogKey(logName)), "!=", 0),
 		clientv3.Compare(clientv3.CreateRevision(segmentKey), "=", 0),
 	}
 	if segmentMeta.PredecessorRevision != 0 {
@@ -1084,8 +1083,8 @@ func (e *metadataProviderEtcd) StoreSegmentMetadata(ctx context.Context, logName
 	txnResp, err := e.client.Txn(ctx1).If(conditions...).Then(
 		clientv3.OpPut(segmentKey, string(segmentMetadata)),
 	).Else(
-		clientv3.OpGet(logKey, clientv3.WithKeysOnly()),
-		clientv3.OpGet(segmentKey, clientv3.WithKeysOnly()),
+		clientv3.OpGet(e.keyBuilder.BuildLogKey(logName), clientv3.WithKeysOnly()),
+		clientv3.OpGet(segmentKey),
 	).Commit()
 	if err != nil {
 		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "store_segment_metadata", "error").Inc()

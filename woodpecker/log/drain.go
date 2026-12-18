@@ -34,6 +34,8 @@ func (l *logHandleImpl) drainingReplicas(ctx context.Context, current segment.Se
 	if !ok || !l.cfg.Woodpecker.Storage.IsStorageService() {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
 	q, err := current.GetQuorumInfo(ctx)
 	if err != nil {
 		return nil
