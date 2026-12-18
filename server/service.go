@@ -30,6 +30,8 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/emptypb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/zilliztech/woodpecker/common/channel"
 	"github.com/zilliztech/woodpecker/common/config"
@@ -244,6 +246,7 @@ func (s *Server) startGrpcLoop() {
 	}
 	s.grpcServer = grpc.NewServer(grpcOpts...)
 	proto.RegisterLogStoreServer(s.grpcServer, s)
+	proto.RegisterNodeLifecycleServer(s.grpcServer, s)
 	grpcMetricsOnce.Do(func() {
 		grpc_prometheus.EnableHandlingTimeHistogram()
 		grpc_prometheus.Register(s.grpcServer)
@@ -850,6 +853,12 @@ func (s *Server) GetMemberCount() int {
 		return 0
 	}
 	return node.GetMemberlist().NumMembers()
+}
+
+// IsDraining reports this replica's own lifecycle without consulting gossip or scanning the disk.
+func (s *Server) IsDraining(context.Context, *emptypb.Empty) (*wrapperspb.BoolValue, error) {
+	state := s.lifecycle.GetState()
+	return wrapperspb.Bool(state == NodeStateDecommissioning || state == NodeStateDecommissioned), nil
 }
 
 // GetNodeStatus returns the current node status for external management systems.
