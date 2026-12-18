@@ -28,10 +28,11 @@ import (
 // Reasons a segment rolls. Exported so callers can label the roll counter without
 // restating the policy's conditions and drifting from them.
 const (
-	RollReasonSize       = "size"
-	RollReasonBlocks     = "blocks"
-	RollReasonInterval   = "interval"
-	RollReasonForce      = "force"
+	RollReasonSize     = "size"
+	RollReasonBlocks   = "blocks"
+	RollReasonInterval = "interval"
+	RollReasonForce    = "force"
+
 	RollReasonSeedChange = "seed_change"
 )
 

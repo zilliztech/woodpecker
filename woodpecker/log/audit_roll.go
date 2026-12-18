@@ -19,8 +19,12 @@ package log
 import (
 	"context"
 	"slices"
+	"time"
+
+	"go.uber.org/zap"
 
 	"github.com/zilliztech/woodpecker/common/config"
+	"github.com/zilliztech/woodpecker/common/logger"
 	"github.com/zilliztech/woodpecker/proto"
 	"github.com/zilliztech/woodpecker/woodpecker/quorum"
 	"github.com/zilliztech/woodpecker/woodpecker/segment"
@@ -64,20 +68,51 @@ func sameSeedPools(a, b []config.QuorumBufferPool) bool {
 	})
 }
 
-// A busy writer can be checked on the next pass. Never wait for an append
-// or metadata write just to compare the current segment's discovery input.
-func (l *logHandleImpl) changedSeedPools(ctx context.Context) (segment.SegmentHandle, []config.QuorumBufferPool) {
-	if !l.cfg.Woodpecker.Storage.IsStorageService() || !l.TryRLock() {
-		return nil, nil
+// rollFromAudit selects a service quorum before stopping admission. A slow
+// seed must not hold the log lock or block the rest of the audit indefinitely.
+func (l *logHandleImpl) rollFromAudit(ctx, checkCtx context.Context, current segment.SegmentHandle, reason string, pools []config.QuorumBufferPool, draining []string, notify func(context.Context, string)) error {
+	var next *writableQuorum
+	if l.cfg.Woodpecker.Storage.IsStorageService() {
+		if checkCtx.Err() != nil {
+			return nil
+		}
+		excluded := draining
+		if src, ok := current.(unreachableReplicaSource); ok {
+			excluded = slices.Concat(excluded, src.UnreachableReplicas())
+		}
+		if len(excluded) > 0 {
+			checkCtx = quorum.WithExcludedEndpoints(checkCtx, excluded)
+		}
+		var err error
+		next, err = l.selectWritableQuorum(checkCtx, pools)
+		if err != nil || checkCtx.Err() != nil || len(next.info.GetNodes()) == 0 {
+			logger.Ctx(ctx).Debug("deferring roll until a quorum is available", zap.Int64("logId", l.Id), zap.String("reason", reason), zap.Error(err))
+			return nil
+		}
+		// Placement may relax exclusions when capacity is tight. A known
+		// retiring replica must never trigger repeated rolls back onto itself.
+		for _, node := range draining {
+			if slices.Contains(next.info.GetNodes(), node) {
+				return nil
+			}
+		}
 	}
-	current, previous := l.SegmentHandles[l.WritableSegmentId], l.writablePools
-	l.RUnlock()
-	if current == nil || ctx.Err() != nil {
-		return nil, nil
+	// An append may have started its own roll during selection. Leave
+	// a busy handle for the next tick instead of waiting behind discovery.
+	if !l.TryLock() {
+		return nil
 	}
-	pools := l.cfg.Woodpecker.Client.Quorum.BufferPools.Get()
-	if sameSeedPools(previous, pools) || current.IsForceRollingReady(ctx) {
-		return nil, nil
+	defer l.Unlock()
+	if checkCtx.Err() != nil || l.SegmentHandles[l.WritableSegmentId] != current || current.IsForceRollingReady(ctx) {
+		return nil
 	}
-	return current, pools
+	if next != nil && !sameSeedPools(next.pools, l.cfg.Woodpecker.Client.Quorum.BufferPools.Get()) {
+		return nil
+	}
+	logger.Ctx(ctx).Info("auditor rolling writable segment",
+		zap.String("logName", l.Name), zap.Int64("logId", l.Id), zap.Int64("segmentId", current.GetId(ctx)),
+		zap.String("reason", reason), zap.Int64("segmentAgeMs", time.Now().UnixMilli()-l.lastRolloverTimeMs.Load()),
+		zap.Int("intervalSeconds", l.cfg.Woodpecker.Client.SegmentRollingPolicy.MaxInterval.Seconds()))
+	_, err := l.rollWritableSegmentUnsafe(ctx, current, reason, next, notify)
+	return err
 }

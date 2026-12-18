@@ -57,6 +57,7 @@ func TestLogHandle_SeedSwitchSnapshot(t *testing.T) {
 	pools[0].Seeds[0] = "c"
 	require.Equal(t, "a", l.writablePools[0].Seeds[0])
 	pools[0].Seeds = []string{"b", "a", "a"}
+	l.lastRolloverTimeMs.Store(time.Now().Add(-time.Hour).UnixMilli())
 	require.NoError(t, l.RollWritableSegmentIfDue(ctx, nil))
 	require.Same(t, empty, l.GetCurrentWritableSegmentHandle(ctx))
 	require.Equal(t, 1, calls)
@@ -144,5 +145,30 @@ func TestLogHandle_SeedSwitchDiscardsStaleSelection(t *testing.T) {
 			require.NoError(t, l.RollWritableSegmentIfDue(ctx, nil))
 			require.True(t, selected)
 		})
+	}
+}
+
+func TestLogHandle_SeedSwitchBusyAfterInterval(t *testing.T) {
+	l, _ := createMockLogHandle(t)
+	l.cfg.Woodpecker.Storage.Type = "service"
+	l.cfg.Woodpecker.Client.Quorum.BufferPools.Set([]config.QuorumBufferPool{{Seeds: []string{"b"}}})
+	l.writablePools = []config.QuorumBufferPool{{Seeds: []string{"a"}}}
+	l.WritableSegmentId = 1
+	l.SegmentHandles[1] = mocks_segment_handle.NewSegmentHandle(t)
+	l.lastRolloverTimeMs.Store(time.Now().Add(-time.Hour).UnixMilli())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	l.Lock()
+	done := make(chan error, 1)
+	go func() { done <- l.RollWritableSegmentIfDue(ctx, nil) }()
+	select {
+	case err := <-done:
+		l.Unlock()
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		cancel()
+		l.Unlock()
+		<-done
+		t.Fatal("a busy audit must not fall through to interval rolling")
 	}
 }

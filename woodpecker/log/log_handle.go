@@ -79,8 +79,8 @@ type LogHandle interface {
 	// GetCurrentWritableSegmentHandle returns the current writable segment handle for the log.
 	// TODO Test only
 	GetCurrentWritableSegmentHandle(ctx context.Context) segment.SegmentHandle
-	// RollWritableSegmentIfDue checks the interval and service seed changes
-	// from the writer auditor. It never opens a log's first segment.
+	// RollWritableSegmentIfDue checks placement changes and the time limit.
+	// The writer auditor never opens a log's first segment.
 	RollWritableSegmentIfDue(ctx context.Context, writerInvalidationNotifier func(ctx context.Context, reason string)) error
 }
 
@@ -610,62 +610,52 @@ func (l *logHandleImpl) rollWritableSegmentUnsafe(ctx context.Context, writeable
 	return newSegmentHandle, nil
 }
 
-// RollWritableSegmentIfDue also handles a seed change on an empty successor.
-// Its next append should use the new cluster. An unchanged configuration can
-// never roll an empty segment, even when the interval has elapsed.
+// RollWritableSegmentIfDue checks the current segment only. An idle successor
+// may need a new placement, but age alone must never roll an empty segment.
 func (l *logHandleImpl) RollWritableSegmentIfDue(ctx context.Context, writerInvalidationNotifier func(ctx context.Context, reason string)) error {
-	ctx, sp := logger.NewIntentCtxWithParent(ctx, LogHandleScopeName, "RollWritableSegmentIfDue")
-	defer sp.End()
-
-	intervalMs := int64(l.cfg.Woodpecker.Client.SegmentRollingPolicy.MaxInterval.Seconds() * 1000)
-	checked, pools := l.changedSeedPools(ctx)
-	var successor *writableQuorum
-	if checked != nil {
-		// Ordinary discovery retries indefinitely. Keep admission open and
-		// bound this attempt even if the interval expires during a switch.
-		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		if src, ok := checked.(unreachableReplicaSource); ok {
-			checkCtx = quorum.WithExcludedEndpoints(checkCtx, src.UnreachableReplicas())
-		}
-		var err error
-		successor, err = l.selectWritableQuorum(checkCtx, pools)
-		if err != nil || checkCtx.Err() != nil || len(successor.info.GetNodes()) == 0 {
-			logger.Ctx(ctx).Debug("deferring seed change until a quorum is available",
-				zap.Int64("logId", l.Id), zap.Error(err))
-			return nil
-		}
-	} else if !segment.IntervalElapsed(l.lastRolloverTimeMs.Load(), intervalMs) {
+	service := l.cfg.Woodpecker.Storage.IsStorageService()
+	if !l.TryRLock() {
 		return nil
 	}
-
-	l.Lock()
-	defer l.Unlock()
 	current := l.SegmentHandles[l.WritableSegmentId]
+	pools := l.writablePools
+	l.RUnlock()
 	if current == nil || ctx.Err() != nil || current.IsForceRollingReady(ctx) {
 		return nil
 	}
-	reason := segment.RollReasonInterval
-	if successor != nil {
-		// A concurrent append may have rolled the segment, or the operator
-		// may have reverted or superseded the switch during discovery.
-		if current != checked || !sameSeedPools(successor.pools, l.cfg.Woodpecker.Client.Quorum.BufferPools.Get()) {
-			return nil
-		}
-		reason = segment.RollReasonSeedChange
-	} else if !segment.IntervalElapsed(l.lastRolloverTimeMs.Load(), intervalMs) || current.GetSize(ctx) <= 0 {
-		return nil
+
+	ctx, sp := logger.NewIntentCtxWithParent(ctx, LogHandleScopeName, "RollWritableSegmentIfDue")
+	defer sp.End()
+
+	// Only service discovery needs a deadline. Use the writer context
+	// for the metadata transaction that commits the new segment.
+	probeCtx := ctx
+	if service {
+		var cancel context.CancelFunc
+		probeCtx, cancel = context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
 	}
 
-	logger.Ctx(ctx).Info("auditor rolling writable segment",
-		zap.String("logName", l.Name),
-		zap.Int64("logId", l.Id),
-		zap.Int64("segmentId", current.GetId(ctx)),
-		zap.String("reason", reason),
-		zap.Int64("segmentAgeMs", time.Now().UnixMilli()-l.lastRolloverTimeMs.Load()),
-		zap.Int64("intervalMs", intervalMs))
-	_, err := l.rollWritableSegmentUnsafe(ctx, current, reason, successor, writerInvalidationNotifier)
-	return err
+	// Read per tick rather than captured once, so a setting that becomes dynamic takes effect
+	// without rebuilding anything. Configuration validation rejects a non-positive interval at
+	// load (configuration.go:669), so there is nothing to guard against here.
+	if service {
+		latest := l.cfg.Woodpecker.Client.Quorum.BufferPools.Get()
+		if !sameSeedPools(pools, latest) {
+			return l.rollFromAudit(ctx, probeCtx, current, segment.RollReasonSeedChange, latest, nil, writerInvalidationNotifier)
+		}
+	}
+	intervalMs := int64(l.cfg.Woodpecker.Client.SegmentRollingPolicy.MaxInterval.Seconds() * 1000)
+	if !segment.IntervalElapsed(l.lastRolloverTimeMs.Load(), intervalMs) {
+		return nil
+	}
+	if current.GetSize(ctx) <= 0 {
+		return nil
+	}
+	if service {
+		pools = l.cfg.Woodpecker.Client.Quorum.BufferPools.Get()
+	}
+	return l.rollFromAudit(ctx, probeCtx, current, segment.RollReasonInterval, pools, nil, writerInvalidationNotifier)
 }
 
 // GetRecoverableSegmentHandle get exists segmentHandle for recover, only logWriter can use this method
