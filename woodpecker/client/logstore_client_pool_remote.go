@@ -198,7 +198,12 @@ func isConnectionBroken(cnx *grpc.ClientConn) bool {
 func (p *logStoreClientPool) getConnectionFromPoolUnsafe(target string) (grpc.ClientConnInterface, error) {
 	cnx, ok := p.connections[target]
 	if ok {
-		return cnx, nil
+		// A lifecycle probe may have cached a connection before a data
+		// client existed. Validate it on the first data call as well.
+		if p.clients[target] != nil || !isConnectionBroken(cnx) {
+			return cnx, nil
+		}
+		p.clearUnsafe(target)
 	}
 
 	cnx, err := p.newConnection(target)
@@ -336,7 +341,9 @@ func (p *logStoreClientPool) DrainingEndpoints(ctx context.Context, nodes []stri
 		case <-ctx.Done():
 			return nil
 		case <-check.ready:
-			if check.draining && time.Now().Before(check.expires) {
+			// checkDrain validates the TTL when the pass joins the probe.
+			// Waiting for a slow peer must not expire this pass's result.
+			if check.draining {
 				draining = append(draining, nodes[i])
 			}
 		}
@@ -361,7 +368,8 @@ func (p *logStoreClientPool) checkDrain(ctx context.Context, node string, ttl ti
 	p.drainChecks[node] = check
 	go func() {
 		defer close(check.ready)
-		probeCtx, cancel := context.WithTimeout(ctx, min(time.Second, ttl))
+		// One writer may close while other logs still need this result.
+		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(time.Second, ttl))
 		defer cancel()
 		// A failed probe (including Unimplemented on an older server) is
 		// inconclusive. Cache the miss and leave the data connection alone.

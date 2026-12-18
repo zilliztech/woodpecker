@@ -402,3 +402,83 @@ func TestCompletionManager_ForceCompleteOnReadonly(t *testing.T) {
 	err := segmentHandle.ForceCompleteAndClose(context.Background())
 	assert.NoError(t, err)
 }
+
+func TestCompletionManager_ConfirmedEmptyServiceRoll(t *testing.T) {
+	for _, tc := range []struct {
+		name, storage string
+		roll, pushed  bool
+		want          proto.SegmentState
+	}{
+		{"service roll", "service", true, false, proto.SegmentState_Completed},
+		{"plain close", "service", false, false, proto.SegmentState_Active},
+		{"unconfirmed append", "service", true, true, proto.SegmentState_Active},
+		{"embedded roll", "local", true, false, proto.SegmentState_Active},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seg, peer := newTestSegmentForCompletion(t)
+			seg.cfg.Woodpecker.Storage.Type = tc.storage
+			if tc.pushed {
+				seg.appender.lastPushed.Store(0)
+			}
+			peer.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(int64(-1), nil).Once()
+			peer.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), int64(-1)).Return(int64(-1), nil).Once()
+			if tc.roll {
+				require.NoError(t, seg.SetRollingReady(t.Context()))
+				require.NoError(t, seg.completionMgr.WaitForCompletion())
+			} else {
+				require.NoError(t, seg.ForceCompleteAndClose(t.Context()))
+			}
+			got := seg.segmentMetaCache.Load().Metadata
+			require.Equal(t, tc.want, got.State)
+			require.Equal(t, int64(-1), got.LastEntryId)
+		})
+	}
+}
+
+func TestCompletionManager_ServiceRollMetadataFailure(t *testing.T) {
+	for _, scenario := range []string{"retry", "lost response", "revision conflict", "exhausted"} {
+		t.Run(scenario, func(t *testing.T) {
+			seg, peer := newTestSegmentForCompletion(t)
+			seg.cfg.Woodpecker.Storage.Type = "service"
+			md := mocks_meta.NewMetadataProvider(t)
+			seg.metadata = md
+			invalidated := false
+			seg.SetWriterInvalidationNotifier(t.Context(), func(context.Context, string) { invalidated = true })
+			peer.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(int64(-1), nil).Once()
+			peer.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), int64(-1)).Return(int64(-1), nil).Once()
+			update := func() *mocks_meta.MetadataProvider_UpdateSegmentMetadata_Call {
+				return md.EXPECT().UpdateSegmentMetadata(mock.Anything, "testLog", int64(1), mock.Anything, proto.SegmentState_Active)
+			}
+			active := seg.segmentMetaCache.Load()
+			switch scenario {
+			case "retry":
+				update().Return(context.DeadlineExceeded).Once()
+				md.EXPECT().GetSegmentMetadata(mock.Anything, "testLog", int64(1)).Return(active, nil).Once()
+				update().Return(nil).Once()
+			case "lost response":
+				committed := &meta.SegmentMeta{Revision: 2}
+				update().Run(func(_ context.Context, _ string, _ int64, m *meta.SegmentMeta, _ proto.SegmentState) {
+					committed.Metadata = m.Metadata.CloneVT()
+				}).Return(context.DeadlineExceeded).Once()
+				md.EXPECT().GetSegmentMetadata(mock.Anything, "testLog", int64(1)).Return(committed, nil).Once()
+			case "revision conflict":
+				update().Return(werr.ErrMetadataRevisionInvalid).Once()
+			case "exhausted":
+				update().Return(context.DeadlineExceeded).Times(3)
+				md.EXPECT().GetSegmentMetadata(mock.Anything, "testLog", int64(1)).Return(active, nil).Times(3)
+			}
+			require.NoError(t, seg.SetRollingReady(t.Context()))
+			err := seg.completionMgr.WaitForCompletion()
+			if scenario == "revision conflict" || scenario == "exhausted" {
+				require.Error(t, err)
+				require.True(t, invalidated)
+				require.Equal(t, proto.SegmentState_Active, seg.segmentMetaCache.Load().Metadata.State)
+				return
+			}
+			require.NoError(t, err)
+			require.False(t, invalidated)
+			require.Equal(t, proto.SegmentState_Completed, seg.segmentMetaCache.Load().Metadata.State)
+			require.Equal(t, int64(-1), seg.segmentMetaCache.Load().Metadata.LastEntryId)
+		})
+	}
+}

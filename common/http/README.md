@@ -556,8 +556,8 @@ curl -X POST http://localhost:9091/admin/node/decommission
 
 #### How an open writer helps a node drain
 
-In service mode, each writer's auditor checks the replicas of its non-empty
-writable segment through `NodeLifecycle.IsDraining` on the existing gRPC port.
+In service mode, each writer's auditor checks the current writable segment's
+replicas, including those of an empty segment, through `NodeLifecycle.IsDraining` on the existing gRPC port.
 A positive reply can trigger an early roll even if the log receives no further
 writes. The client shares probes by endpoint for half an audit interval, up to
 five seconds. A recent cancellation can therefore cause one unnecessary roll.
@@ -568,7 +568,11 @@ The writer first looks for a replacement quorum that excludes the draining
 replicas. If placement fails or returns a retiring replica, the writer defers
 the early roll. The old segment completes on its original quorum. A successful
 handoff increments `woodpecker_client_segment_rolled_total{reason="decommission"}`.
-An idle successor stays empty until the next write.
+Age alone cannot roll an empty successor. A new retirement can move it again.
+A node may finish draining before the auditor checks its state. Once its
+process stops, a failed probe cannot distinguish retirement from a network
+fault. The termination gate checks local files only. To verify placement,
+check the writable quorum separately while the old endpoint is still online.
 
 With the default 10-second audit interval and 600-second segment interval,
 a live writer with spare capacity can begin rolling on the first audit that

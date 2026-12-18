@@ -2958,6 +2958,10 @@ func TestLogHandle_DrainingReplicaRollsBeforeInterval(t *testing.T) {
 		h.rollingPolicy = segment.NewDefaultRollingPolicy(600000, 1<<20, 1000)
 		pool := mocks_logstore_client.NewLogStoreClientPool(t)
 		h.ClientPool = drainTestPool{pool, func(ctx context.Context, nodes []string) []string {
+			if len(nodes) > 0 && nodes[0] == "b" {
+				assert.Equal(t, []string{"b", "c", "d"}, nodes)
+				return nil
+			}
 			assert.Equal(t, []string{"a", "b", "c"}, nodes)
 			if assert.True(t, h.TryLock(), "probe must not hold the append lock") {
 				h.Unlock()
@@ -2972,9 +2976,8 @@ func TestLogHandle_DrainingReplicaRollsBeforeInterval(t *testing.T) {
 		seed.EXPECT().SelectNodes(mock.Anything, mock.Anything, mock.Anything, mock.MatchedBy(func(filters []*proto.NodeFilter) bool {
 			return len(filters[0].ExcludeEndpoints) == 1 && filters[0].ExcludeEndpoints[0] == "a"
 		})).Return([]*proto.NodeMeta{{Endpoint: "b"}, {Endpoint: "c"}, {Endpoint: "d"}}, nil).Once()
-		discovery, err := quorum.NewQuorumDiscovery(ctx, &config.QuorumConfig{
-			BufferPools: config.NewDynamic([]config.QuorumBufferPool{{Name: "pool", Seeds: []string{"seed"}}}),
-		}, h.ClientPool)
+		h.cfg.Woodpecker.Client.Quorum.BufferPools.Set([]config.QuorumBufferPool{{Name: "pool", Seeds: []string{"seed"}}})
+		discovery, err := quorum.NewQuorumDiscovery(ctx, &h.cfg.Woodpecker.Client.Quorum, h.ClientPool)
 		require.NoError(t, err)
 		h.selectQuorumFunc = discovery.SelectQuorum
 		md.EXPECT().StoreSegmentMetadata(mock.Anything, h.Name, h.Id, mock.Anything).Return(nil).Twice()
@@ -3037,7 +3040,7 @@ func TestLogHandle_DrainRollKeepsCurrentSegmentWithoutReplacement(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			h, old := newDrainTestLog(t)
 			old.EXPECT().IsForceRollingReady(mock.Anything).Return(false)
-			old.EXPECT().GetSize(mock.Anything).Return(int64(42))
+
 			attempts := 0
 			h.selectQuorumFunc = func(ctx context.Context) (*proto.QuorumInfo, error) {
 				attempts++
@@ -3060,7 +3063,7 @@ func TestLogHandle_DrainRollDiscardsStalePlacement(t *testing.T) {
 		t.Run(changed, func(t *testing.T) {
 			h, old := newDrainTestLog(t)
 			old.EXPECT().IsForceRollingReady(mock.Anything).Return(false).Once()
-			old.EXPECT().GetSize(mock.Anything).Return(int64(1)).Once()
+
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			h.selectQuorumFunc = func(context.Context) (*proto.QuorumInfo, error) {
@@ -3095,25 +3098,55 @@ func TestLogHandle_DrainRollSkipsUnaffectedSegments(t *testing.T) {
 			switch tc {
 			case "local":
 				h.cfg.Woodpecker.Storage.Type = "local"
+				old.EXPECT().IsForceRollingReady(mock.Anything).Return(false)
 			case "empty":
 				old.EXPECT().IsForceRollingReady(mock.Anything).Return(false)
-				old.EXPECT().GetSize(mock.Anything).Return(int64(0))
+				old.EXPECT().GetSize(mock.Anything).Return(int64(0)).Maybe()
 			case "already rolling":
 				old.EXPECT().IsForceRollingReady(mock.Anything).Return(true)
 			case "no drain signal":
 				old.EXPECT().IsForceRollingReady(mock.Anything).Return(false)
-				old.EXPECT().GetSize(mock.Anything).Return(int64(42))
 			case "busy log":
 				h.Lock()
 				defer h.Unlock()
 			}
 			require.NoError(t, h.RollWritableSegmentIfDue(t.Context(), nil))
-			if tc == "no drain signal" {
+			if tc == "no drain signal" || tc == "empty" {
 				require.Equal(t, 1, checks)
 			} else {
 				require.Zero(t, checks)
 			}
 			require.Equal(t, int64(1), h.WritableSegmentId)
+		})
+	}
+}
+
+func TestLogHandle_DrainEmptySegmentAcrossInterval(t *testing.T) {
+	for _, age := range []time.Duration{time.Second, 11 * time.Minute} {
+		t.Run(age.String(), func(t *testing.T) {
+			h, old := newDrainTestLog(t)
+			h.lastRolloverTimeMs.Store(time.Now().Add(-age).UnixMilli())
+			old.EXPECT().GetSize(mock.Anything).Return(int64(0)).Maybe()
+			old.EXPECT().IsForceRollingReady(mock.Anything).Return(false)
+			old.EXPECT().SetRollingReady(mock.Anything).Return(nil).Once()
+			h.selectQuorumFunc = func(ctx context.Context) (*proto.QuorumInfo, error) {
+				_, bounded := ctx.Deadline()
+				require.True(t, bounded)
+				require.True(t, h.TryLock())
+				h.Unlock()
+				return &proto.QuorumInfo{Nodes: []string{"b", "c", "d"}, Es: 3, Wq: 3, Aq: 2}, nil
+			}
+			md := h.Metadata.(*mocks_meta.MetadataProvider)
+			md.EXPECT().StoreSegmentMetadata(mock.Anything, h.Name, h.Id, mock.Anything).Return(nil).Once()
+			require.NoError(t, h.RollWritableSegmentIfDue(t.Context(), nil))
+			require.Equal(t, int64(2), h.WritableSegmentId)
+			h.lastRolloverTimeMs.Store(time.Now().Add(-11 * time.Minute).UnixMilli())
+			h.ClientPool = drainTestPool{check: func(_ context.Context, nodes []string) []string {
+				require.Equal(t, []string{"b", "c", "d"}, nodes)
+				return nil
+			}}
+			require.NoError(t, h.RollWritableSegmentIfDue(t.Context(), nil))
+			require.Equal(t, int64(2), h.WritableSegmentId)
 		})
 	}
 }

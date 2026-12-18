@@ -102,7 +102,7 @@ Configure etcd and MinIO in `config/woodpecker.yaml` and run from the repository
 
 ```bash
 go test -race -count=1 -v -timeout=4m \
-  -run '^TestServiceUpgrade_DecommissionRollsIdleSegment$' ./tests/integration
+  -run '^TestServiceUpgrade_DecommissionRolls(Idle|Empty)Segment$' ./tests/integration
 ```
 
 The test starts four service nodes, writes one entry to a three-replica segment
@@ -115,6 +115,12 @@ The test logs elapsed times from the request to handoff, old segment sealing
 and the node reaching `decommissioned` with `safe_to_terminate=true`. It then
 reads the original entry through a fresh handle. The deadlines apply to this
 isolated cluster. Other segments can keep a production node draining longer.
+
+The empty-segment case uses a 3 s roll interval and a 2 s auditor. It waits
+for a timed roll, lets the empty successor age past its interval and verifies
+that it stays put. Retiring one replica must then trigger exactly one roll.
+The test checks the old segment's sealed boundary at entry -1, the replacement
+quorum, the next write at entry 0 and a reader crossing the empty segment.
 
 ### Service OpenWriter recovery under a single-node failure
 

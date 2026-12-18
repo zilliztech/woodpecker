@@ -37,6 +37,7 @@ import (
 	"github.com/zilliztech/woodpecker/common/logger"
 	"github.com/zilliztech/woodpecker/common/metrics"
 	storageclient "github.com/zilliztech/woodpecker/common/objectstorage"
+	"github.com/zilliztech/woodpecker/common/retry"
 	"github.com/zilliztech/woodpecker/common/topology"
 	"github.com/zilliztech/woodpecker/common/werr"
 	"github.com/zilliztech/woodpecker/meta"
@@ -1008,8 +1009,11 @@ func (s *segmentHandleImpl) doCloseWritingAndUpdateMetaIfNecessaryUnsafe(ctx con
 		return nil
 	}
 
-	if lastFlushedEntryId == -1 {
-		// Segment metadata is updated immediately with an exact last flushed entry ID; otherwise, it is updated asynchronously by the auditor.
+	serviceRoll := s.rollingState.Load() && s.cfg != nil && s.cfg.Woodpecker.Storage.IsStorageService()
+	// A placement change can retire a segment before its first append.
+	// Publish a quorum-confirmed empty boundary only if no entry was assigned.
+	// An unconfirmed append also has LAC -1 and must still go through recovery.
+	if lastFlushedEntryId == -1 && (!serviceRoll || s.appender == nil || s.appender.lastPushed.Load() != -1) {
 		return nil
 	}
 
@@ -1024,18 +1028,20 @@ func (s *segmentHandleImpl) doCloseWritingAndUpdateMetaIfNecessaryUnsafe(ctx con
 		Metadata: newSegmentMetadata,
 		Revision: currentSegmentMeta.Revision,
 	}
-	err := s.metadata.UpdateSegmentMetadata(ctx, s.logName, s.logId, newSegMeta, currentSegmentMeta.Metadata.State)
-	if err != nil && werr.ErrMetadataRevisionInvalid.Is(err) {
-		// metadata revision is invalid or outdated, some one updated it, trigger fence this segmentHandle to let client reopen new writer
-		// new append will fail with ErrSegmentFenced, and application client should reopen new logWriter instead.
-		s.NotifyWriterInvalidation(ctx, fmt.Sprintf("segment:%d meta update revision invalid", s.segmentId))
-		logger.Ctx(ctx).Warn("segment close failed", zap.String("logName", s.logName), zap.Int64("logId", s.logId), zap.Int64("segId", s.segmentId), zap.Int64("lastFlushedEntryId", lastFlushedEntryId), zap.Int64("lastAddConfirmed", s.confirmedLAC()), zap.Int64("completionTime", newSegmentMetadata.CompletionTime), zap.Error(err))
-		metrics.WpSegmentHandleOperationsTotal.WithLabelValues(s.logNs, logIdStr, "close", "error").Inc()
-		metrics.WpSegmentHandleOperationLatency.WithLabelValues(s.logNs, logIdStr, "close", "error").Observe(float64(time.Since(start).Milliseconds()))
-		return err
+	var err error
+	if serviceRoll {
+		err = s.publishRolledSegment(ctx, newSegMeta)
+	} else {
+		err = s.metadata.UpdateSegmentMetadata(ctx, s.logName, s.logId, newSegMeta, proto.SegmentState_Active)
 	}
-
 	if err != nil {
+		// The one-shot completion worker cannot revisit an Active predecessor.
+		// A replacement writer fences it before allowing appends.
+		if werr.ErrMetadataRevisionInvalid.Is(err) {
+			s.NotifyWriterInvalidation(ctx, fmt.Sprintf("segment:%d meta update revision invalid", s.segmentId))
+		} else if serviceRoll {
+			s.NotifyWriterInvalidation(ctx, fmt.Sprintf("segment:%d failed to publish completion", s.segmentId))
+		}
 		logger.Ctx(ctx).Warn("segment close failed", zap.String("logName", s.logName), zap.Int64("logId", s.logId), zap.Int64("segId", s.segmentId), zap.Int64("lastFlushedEntryId", lastFlushedEntryId), zap.Int64("lastAddConfirmed", s.confirmedLAC()), zap.Int64("completionTime", newSegmentMetadata.CompletionTime), zap.Error(err))
 		metrics.WpSegmentHandleOperationsTotal.WithLabelValues(s.logNs, logIdStr, "close", "error").Inc()
 		metrics.WpSegmentHandleOperationLatency.WithLabelValues(s.logNs, logIdStr, "close", "error").Observe(float64(time.Since(start).Milliseconds()))
@@ -1046,6 +1052,26 @@ func (s *segmentHandleImpl) doCloseWritingAndUpdateMetaIfNecessaryUnsafe(ctx con
 		metrics.WpSegmentHandleOperationLatency.WithLabelValues(s.logNs, logIdStr, "close", "success").Observe(float64(time.Since(start).Milliseconds()))
 	}
 	return err
+}
+
+// publishRolledSegment retries only the metadata CAS. Fence and Complete
+// have already fixed the boundary and stopped admission. A lost response
+// may hide a successful commit, so check the exact record before retrying.
+func (s *segmentHandleImpl) publishRolledSegment(ctx context.Context, completed *meta.SegmentMeta) error {
+	return retry.Do(ctx, func() error {
+		err := s.metadata.UpdateSegmentMetadata(ctx, s.logName, s.logId, completed, proto.SegmentState_Active)
+		if err == nil || werr.ErrMetadataRevisionInvalid.Is(err) || ctx.Err() != nil {
+			return err
+		}
+		latest, readErr := s.metadata.GetSegmentMetadata(ctx, s.logName, s.segmentId)
+		if readErr == nil && latest.Metadata.EqualVT(completed.Metadata) {
+			completed.Revision = latest.Revision
+			return nil
+		}
+		return err
+	}, retry.Attempts(3), retry.Sleep(100*time.Millisecond), retry.RetryErr(func(err error) bool {
+		return !werr.ErrMetadataRevisionInvalid.Is(err) && ctx.Err() == nil
+	}))
 }
 
 // doCloseWritingWithoutMetaUnsafe stops the local writable handle after completion

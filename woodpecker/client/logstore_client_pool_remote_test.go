@@ -583,8 +583,37 @@ func TestDrainingEndpointsTimeoutIsNotRetirement(t *testing.T) {
 	attachDrainTestServer(t, p, "a", draining)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	require.Equal(t, []string{"a"}, p.DrainingEndpoints(ctx, []string{"slow", "a"}, time.Minute))
+	require.Equal(t, []string{"a"}, p.DrainingEndpoints(ctx, []string{"slow", "a"}, 500*time.Millisecond))
 	require.NoError(t, ctx.Err())
 	require.EqualValues(t, 1, blocked.calls.Load())
 	require.Contains(t, p.connections, "slow", "a maintenance timeout must not evict a write connection")
+}
+
+func TestDrainingEndpointsSurviveFirstWriterCancellation(t *testing.T) {
+	p := NewLogStoreClientPool(1024, 1024).(*logStoreClientPool)
+	defer p.Close(t.Context())
+	srv := &drainTestServer{block: make(chan struct{})}
+	srv.draining.Store(true)
+	attachDrainTestServer(t, p, "a", srv)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	first := p.checkDrain(ctx, "a", time.Minute)
+	require.NotNil(t, first)
+	require.Eventually(t, func() bool { return srv.calls.Load() == 1 }, time.Second, time.Millisecond)
+	cancel()
+	close(srv.block)
+	require.Equal(t, []string{"a"}, p.DrainingEndpoints(t.Context(), []string{"a"}, time.Minute))
+	require.EqualValues(t, 1, srv.calls.Load())
+}
+
+func TestDrainProbeConnectionCheckedOnFirstDataCall(t *testing.T) {
+	p := NewLogStoreClientPool(1024, 1024).(*logStoreClientPool)
+	defer p.Close(t.Context())
+	attachDrainTestServer(t, p, "a", &drainTestServer{})
+	require.Empty(t, p.DrainingEndpoints(t.Context(), []string{"a"}, time.Minute))
+	original := p.connections["a"]
+	require.NoError(t, original.Close())
+	_, err := p.GetLogStoreClient(t.Context(), "a")
+	require.NoError(t, err)
+	require.NotSame(t, original, p.connections["a"])
 }

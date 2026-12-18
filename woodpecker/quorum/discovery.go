@@ -155,12 +155,23 @@ func buildSingleFilter(es int32) []*proto.NodeFilter {
 	return []*proto.NodeFilter{{Limit: es}}
 }
 
+type bufferPoolsKey struct{}
+
+// WithBufferPools pins one selection to the writer's snapshot. Reading the
+// dynamic source again could associate a quorum from A with the seeds of B.
+func WithBufferPools(ctx context.Context, pools []config.QuorumBufferPool) context.Context {
+	return context.WithValue(ctx, bufferPoolsKey{}, pools)
+}
+
 func (d *quorumDiscovery) SelectQuorum(ctx context.Context) (*proto.QuorumInfo, error) {
 	logger.Ctx(ctx).Info("Active discovery: Starting quorum node selection",
 		zap.String("strategy", d.cfg.SelectStrategy.Strategy.Get()),
 		zap.String("affinityMode", d.cfg.SelectStrategy.AffinityMode.Get()))
 
-	pools := d.cfg.BufferPools.Get()
+	pools, pinned := ctx.Value(bufferPoolsKey{}).([]config.QuorumBufferPool)
+	if !pinned {
+		pools = d.cfg.BufferPools.Get()
+	}
 	if len(pools) == 0 {
 		return nil, werr.ErrWoodpeckerClientConnectionFailed.WithCauseErrMsg("no buffer pools configured")
 	}

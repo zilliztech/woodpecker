@@ -1131,6 +1131,8 @@ func TestRemoteClient_AppendEntries_StreamOpenTimeout(t *testing.T) {
 // path, so a seed that never answers must fail the call within the bound.
 func TestRemoteClient_SelectNodes_Timeout(t *testing.T) {
 	client, mockClient := newRemoteClientWithMock(t)
+	pool := &fakeSelfEvictingPool{}
+	client.pool, client.target = pool, "slow-seed"
 	client.timeouts.SelectNodes = 200 * time.Millisecond
 	mockClient.On("SelectNodes", mock.Anything, mock.Anything).
 		Run(blockUntilCancelled).
@@ -1141,6 +1143,8 @@ func TestRemoteClient_SelectNodes_Timeout(t *testing.T) {
 	require.Error(t, err)
 	assert.Less(t, time.Since(start), 2*time.Second)
 	assert.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+
+	require.Empty(t, pool.cleared, "a slow discovery request must preserve the data connection")
 
 	// The caller's own cancellation is not our timeout and keeps its error.
 	ctx, cancel := context.WithCancel(context.Background())
