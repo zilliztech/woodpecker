@@ -3128,3 +3128,26 @@ func TestLogHandle_DrainEmptySegmentAcrossInterval(t *testing.T) {
 		})
 	}
 }
+
+func TestAuditRollRetryKeepsDrainingReplicaExcluded(t *testing.T) {
+	h, md := newIdleAuditLog(t)
+	ctx := t.Context()
+	old := h.SegmentHandles[0].(*mocks_segment_handle.SegmentHandle)
+	old.EXPECT().GetQuorumInfo(mock.Anything).Return(&proto.QuorumInfo{Nodes: []string{"a", "b", "c"}}, nil)
+	h.ClientPool = drainTestPool{h.ClientPool.(*mocks_logstore_client.LogStoreClientPool), func(context.Context, []string) []string { return []string{"a"} }}
+	retiring := &proto.QuorumInfo{Nodes: []string{"a", "b", "c"}, Es: 3, Wq: 3, Aq: 2}
+	replacement := &proto.QuorumInfo{Nodes: []string{"b", "c", "d"}, Es: 3, Wq: 3, Aq: 2}
+	choice := replacement
+	h.selectQuorumFunc = func(context.Context) (*proto.QuorumInfo, error) { return choice, nil }
+	md.EXPECT().StoreSegmentMetadata(mock.Anything, h.Name, h.Id, mock.Anything).Return(werr.ErrMetadataCreateSegment).Once()
+	require.ErrorIs(t, h.RollWritableSegmentIfDue(ctx, nil), werr.ErrMetadataCreateSegment)
+
+	// A soft placement fallback can include the retiring replica again.
+	choice = retiring
+	require.NoError(t, h.RollWritableSegmentIfDue(ctx, nil))
+	require.Equal(t, int64(0), h.WritableSegmentId)
+	choice = replacement
+	md.EXPECT().StoreSegmentMetadata(mock.Anything, h.Name, h.Id, mock.Anything).Return(nil).Once()
+	require.NoError(t, h.RollWritableSegmentIfDue(ctx, nil))
+	require.Equal(t, replacement.Nodes, h.GetCurrentWritableSegmentHandle(ctx).GetMetadata(ctx).Metadata.Quorum.Nodes)
+}

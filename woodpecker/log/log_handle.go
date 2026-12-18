@@ -19,6 +19,7 @@ package log
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -100,6 +101,7 @@ type logHandleImpl struct {
 	// active writable segment handle index
 	WritableSegmentId int64
 	writableRevision  int64                     // Active revision returned by our create, independent of metadata refreshes
+	pendingAuditRoll  *auditRoll                // guarded by the log lock, cleared with the writable segment
 	writablePools     []config.QuorumBufferPool // immutable discovery input of the current segment, guarded by the log lock
 	Metadata          meta.MetadataProvider
 	ClientPool        client.LogStoreClientPool
@@ -558,9 +560,16 @@ func (l *logHandleImpl) rollWritableSegmentUnsafe(ctx context.Context, writeable
 	// 1. Reject new appends on the old segment and let its completion run in
 	// the background after pending appends drain. Completion failures notify
 	// the writer directly; rolling does not wait for fencing or finalization.
-	logger.Ctx(ctx).Debug("mark segment rolling", zap.String("logName", l.Name), zap.Int64("segmentId", writeableSegmentHandle.GetId(ctx)))
-	if err := writeableSegmentHandle.SetRollingReady(ctx); err != nil {
-		return nil, err
+	pending := l.pendingAuditRoll
+	if pending != nil {
+		// Completion is already running. An append may win the retry
+		// before the next audit tick, but it is still the same roll.
+		rollReason = pending.reason
+	} else {
+		logger.Ctx(ctx).Debug("mark segment rolling", zap.String("logName", l.Name), zap.Int64("segmentId", writeableSegmentHandle.GetId(ctx)))
+		if err := writeableSegmentHandle.SetRollingReady(ctx); err != nil {
+			return nil, err
+		}
 	}
 
 	// 2. create new segMeta(active)
@@ -571,16 +580,24 @@ func (l *logHandleImpl) rollWritableSegmentUnsafe(ctx context.Context, writeable
 	// just went away, and selecting it again would fail the new segment
 	// the same way.
 	selectCtx := ctx
-	if src, ok := writeableSegmentHandle.(unreachableReplicaSource); ok && successor == nil {
-		if unreachable := src.UnreachableReplicas(); len(unreachable) > 0 {
-			logger.Ctx(ctx).Info("rolling away from unreachable replicas",
-				zap.String("logName", l.Name), zap.Int64("oldSegmentId", nextSegmentId-1), zap.Strings("unreachable", unreachable))
-			selectCtx = quorum.WithExcludedEndpoints(ctx, unreachable)
+	if successor == nil {
+		var excluded []string
+		if src, ok := writeableSegmentHandle.(unreachableReplicaSource); ok {
+			excluded = src.UnreachableReplicas()
+		}
+		if pending != nil {
+			excluded = slices.Concat(excluded, pending.draining)
+		}
+		if len(excluded) > 0 {
+			logger.Ctx(ctx).Info("rolling away from unavailable replicas",
+				zap.String("logName", l.Name), zap.Int64("oldSegmentId", nextSegmentId-1), zap.Strings("excluded", excluded))
+			selectCtx = quorum.WithExcludedEndpoints(ctx, excluded)
 		}
 	}
 	newSegmentHandle, err := l.createAndCacheWritableSegmentHandleWithID(selectCtx, nextSegmentId, successor, writerInvalidationNotifier)
 	if err != nil {
 		if werr.ErrMetadataSegmentAlreadyExists.Is(err) || werr.ErrMetadataRevisionInvalid.Is(err) {
+			l.pendingAuditRoll = nil
 			logger.Ctx(ctx).Warn("aborting segment rolling: predecessor changed or successor already claimed",
 				zap.String("logName", l.Name),
 				zap.Int64("logId", l.GetId()),
@@ -612,8 +629,9 @@ func (l *logHandleImpl) RollWritableSegmentIfDue(ctx context.Context, writerInva
 	}
 	current := l.SegmentHandles[l.WritableSegmentId]
 	pools := l.writablePools
+	pending := l.pendingAuditRoll
 	l.RUnlock()
-	if current == nil || ctx.Err() != nil || current.IsForceRollingReady(ctx) {
+	if current == nil || ctx.Err() != nil || (pending == nil && current.IsForceRollingReady(ctx)) {
 		return nil
 	}
 
@@ -627,6 +645,9 @@ func (l *logHandleImpl) RollWritableSegmentIfDue(ctx context.Context, writerInva
 		var cancel context.CancelFunc
 		probeCtx, cancel = context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
+		if pending != nil {
+			return l.rollFromAudit(ctx, probeCtx, current, pending, l.cfg.Woodpecker.Client.Quorum.BufferPools.Get(), writerInvalidationNotifier)
+		}
 	}
 
 	// Read per tick rather than captured once, so a setting that becomes dynamic takes effect
@@ -635,7 +656,7 @@ func (l *logHandleImpl) RollWritableSegmentIfDue(ctx context.Context, writerInva
 	intervalMs := int64(l.cfg.Woodpecker.Client.SegmentRollingPolicy.MaxInterval.Seconds() * 1000)
 	if draining := l.drainingReplicas(probeCtx, current); len(draining) > 0 {
 		pools = l.cfg.Woodpecker.Client.Quorum.BufferPools.Get()
-		return l.rollFromAudit(ctx, probeCtx, current, segment.RollReasonDecommission, pools, draining, writerInvalidationNotifier)
+		return l.rollFromAudit(ctx, probeCtx, current, &auditRoll{reason: segment.RollReasonDecommission, draining: draining}, pools, writerInvalidationNotifier)
 	}
 	if !segment.IntervalElapsed(l.lastRolloverTimeMs.Load(), intervalMs) {
 		return nil
@@ -646,7 +667,7 @@ func (l *logHandleImpl) RollWritableSegmentIfDue(ctx context.Context, writerInva
 	if service {
 		pools = l.cfg.Woodpecker.Client.Quorum.BufferPools.Get()
 	}
-	return l.rollFromAudit(ctx, probeCtx, current, segment.RollReasonInterval, pools, nil, writerInvalidationNotifier)
+	return l.rollFromAudit(ctx, probeCtx, current, &auditRoll{reason: segment.RollReasonInterval}, pools, writerInvalidationNotifier)
 }
 
 // GetRecoverableSegmentHandle get exists segmentHandle for recover, only logWriter can use this method
@@ -738,6 +759,7 @@ func (l *logHandleImpl) createAndCacheWritableSegmentHandleWithID(ctx context.Co
 	l.WritableSegmentId = newSegMeta.Metadata.SegNo
 	l.writableRevision = newSegMeta.Revision
 	l.writablePools = selected.pools
+	l.pendingAuditRoll = nil
 	l.lastRolloverTimeMs.Store(newSegMeta.Metadata.CreateTime)
 	logger.Ctx(ctx).Info("new writable segment created", zap.String("logName", l.Name), zap.Int64("segmentId", newSegMeta.Metadata.SegNo))
 	return newSegHandle, nil
@@ -1232,6 +1254,7 @@ func (l *logHandleImpl) Close(ctx context.Context) error {
 	l.WritableSegmentId = -1
 	l.writableRevision = 0
 	l.writablePools = nil
+	l.pendingAuditRoll = nil
 
 	return lastError
 }

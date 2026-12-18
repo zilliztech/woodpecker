@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"time"
 
 	"go.uber.org/zap"
@@ -161,6 +162,29 @@ type bufferPoolsKey struct{}
 // dynamic source again could associate a quorum from A with the seeds of B.
 func WithBufferPools(ctx context.Context, pools []config.QuorumBufferPool) context.Context {
 	return context.WithValue(ctx, bufferPoolsKey{}, pools)
+}
+
+type auditSeedTimeoutKey struct{}
+
+// WithAuditSeedBudget reserves time for fallback within the auditor's
+// deadline. Cross-region soft placement may visit every pool twice,
+// first for its share of the quorum and then to fill remaining slots.
+func WithAuditSeedBudget(ctx context.Context, pools []config.QuorumBufferPool) context.Context {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return ctx
+	}
+	attempts := 0
+	for _, pool := range pools {
+		attempts += len(pool.Seeds)
+	}
+	if attempts < 2 {
+		return ctx
+	}
+	if len(pools) > 1 {
+		attempts *= 2
+	}
+	return context.WithValue(ctx, auditSeedTimeoutKey{}, time.Until(deadline)/time.Duration(attempts))
 }
 
 func (d *quorumDiscovery) SelectQuorum(ctx context.Context) (*proto.QuorumInfo, error) {
@@ -498,11 +522,9 @@ func (d *quorumDiscovery) fillRemainingNodes(ctx context.Context, pools []config
 		}
 	}
 
-	// Create a temporary filter for remaining nodes
-	fillFilter := &proto.NodeFilter{
-		Limit:            int32(remainingNeeded),
-		ExcludeEndpoints: excluded,
-	}
+	// A region can rank the same low-load nodes first on every call.
+	// Ask only for new endpoints so duplicates cannot consume the fill limit.
+	fillFilter := &proto.NodeFilter{}
 
 	// Try to get remaining nodes from any available pool
 	for _, pool := range pools {
@@ -511,6 +533,7 @@ func (d *quorumDiscovery) fillRemainingNodes(ctx context.Context, pools []config
 		}
 
 		fillFilter.Limit = int32(requiredNodes - len(currentNodes))
+		fillFilter.ExcludeEndpoints = slices.Concat(excluded, currentNodes)
 		fillResult, err := d.requestNodesFromPool(ctx, pool, fillFilter, 0)
 		if err != nil {
 			logger.Ctx(ctx).Warn("Failed to get remaining nodes from pool, continuing with soft affinity",
@@ -574,6 +597,11 @@ func (d *quorumDiscovery) requestNodesFromPool(ctx context.Context, pool config.
 }
 
 func (d *quorumDiscovery) requestNodesFromSeed(ctx context.Context, seed string, filter *proto.NodeFilter, expectedAtLeast int) (*proto.QuorumInfo, error) {
+	if timeout, ok := ctx.Value(auditSeedTimeoutKey{}).(time.Duration); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	logger.Ctx(ctx).Debug("Requesting nodes from seed via gRPC",
 		zap.String("seed", seed),
 		zap.Int32("nodeCount", filter.Limit),
