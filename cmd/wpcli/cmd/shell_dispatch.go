@@ -116,15 +116,23 @@ func (s *shellSession) execute(parent context.Context, args []string) (bool, err
 	return false, s.dispatch(ctx, leaf, args)
 }
 
-func (s *shellSession) applyPrerequisites(cmd *cobra.Command, args *[]string) error {
-	metadata := cmd.Flags().Lookup("etcd") != nil
-	metadataOverride := clientMetadataOverride(cmd)
-	if cmd.Name() == "diagnose" {
-		metadata = metadataOverride
-		for _, name := range []string{"log-name", "segment", "reader", "etcd-cert", "etcd-key", "etcd-cacert", "etcd-tls-min-version", "etcd-username", "etcd-password"} {
-			metadata = metadata || cmd.Flags().Changed(name)
+// For diagnose, even a private client parameters file opts into metadata checks.
+// Use the same selection for the connection defaults and the credentials.
+func shellUsesMetadata(cmd *cobra.Command) bool {
+	if cmd.Name() != "diagnose" {
+		return cmd.Flags().Lookup("etcd") != nil
+	}
+	for _, name := range []string{"log-name", "segment", "reader", "etcd-cert", "etcd-key", "etcd-cacert", "etcd-tls-min-version", "etcd-username", "etcd-password"} {
+		if cmd.Flags().Changed(name) {
+			return true
 		}
 	}
+	return clientMetadataOverride(cmd)
+}
+
+func (s *shellSession) applyPrerequisites(cmd *cobra.Command, args *[]string) error {
+	metadata := shellUsesMetadata(cmd)
+	metadataOverride := clientMetadataOverride(cmd)
 	if metadata && (s.tenant == nil || len(s.tenant.etcd.Endpoints) == 0) && !metadataOverride {
 		return wperrors.NewPrerequisiteError("no tenant metadata connection configured. Connect with: connect <tenant> --etcd <host:port> --meta-prefix <prefix>. Physical inspection also needs --bucket <bucket> --root-path <root-path>. Run status to view the session")
 	}
@@ -213,7 +221,7 @@ func (s *shellSession) dispatch(ctx context.Context, leaf *cobra.Command, args [
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		return err
 	}
-	if s.tenant != nil && len(s.tenant.etcd.Endpoints) > 0 && leaf.Flags().Lookup("client-parameters-file") != nil && !clientMetadataOverride(leaf) {
+	if s.tenant != nil && len(s.tenant.etcd.Endpoints) > 0 && shellUsesMetadata(leaf) && !clientMetadataOverride(leaf) {
 		//nolint:gosec // G117: credentials go only to a private 0600 temporary parameter file, removed after execution.
 		params, err := yaml.Marshal(s.tenant.etcd)
 		if err != nil {
