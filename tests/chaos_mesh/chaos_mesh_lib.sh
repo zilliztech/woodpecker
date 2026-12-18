@@ -7,7 +7,7 @@
 # proxy works), so for images we don't build locally we pull on the host and load into the node.
 preload_image() {  # $1 = image ref
   log "preload: $1"
-  docker pull "$1" || fail "host 'docker pull $1' failed (proxy/network?)"
+  bash "$PROJECT_ROOT/build/ci_docker.sh" pull "$1" || fail "host 'docker pull $1' failed (proxy/network?)"
   minikube -p "$CLUSTER_NAME" image load "$1" || fail "'minikube image load $1' failed"
 }
 

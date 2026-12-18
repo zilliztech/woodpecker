@@ -15,6 +15,7 @@ on:
       - ".github/scripts/ci_packages.py"
       - ".github/workflows/integration-test-components.yaml"
       - ".github/docker-compose-ci.yaml"
+      - "build/ci_docker.sh"
   workflow_call:
 
 concurrency:
@@ -39,18 +40,7 @@ jobs:
 
       - name: Start dependencies (etcd + MinIO)
         run: |
-          # Pull before `up` so a registry hiccup can be retried on its own: a Docker Hub
-          # timeout used to fail the job before a single test ran (#256). Bounded — three
-          # attempts with backoff, then give up. Never retry indefinitely.
-          for attempt in 1 2 3; do
-            if docker compose -f .github/docker-compose-ci.yaml pull; then break; fi
-            if [ "$attempt" = 3 ]; then
-              echo "::error::docker compose pull failed after 3 attempts"
-              exit 1
-            fi
-            echo "pull attempt $attempt failed; retrying in $((attempt * 10))s"
-            sleep $((attempt * 10))
-          done
+          bash build/ci_docker.sh compose -f .github/docker-compose-ci.yaml pull
           docker compose -f .github/docker-compose-ci.yaml up -d
           # Bounded health waits too. An unbounded `until` loop here would burn the whole
           # job timeout and surface as a cancelled job rather than a clear error.
@@ -129,7 +119,7 @@ jobs:
         run: |
           go test -race ./tests/integration/tracing/cmd/requests
           python3 -m unittest discover -s tests/integration/tracing -p 'test_*.py' -v
-      - run: docker pull jaegertracing/all-in-one:1.53.0
+      - run: bash build/ci_docker.sh pull jaegertracing/all-in-one:1.53.0
       - name: Verify actual emitted append spans
         run: python3 tests/integration/tracing/append_propagation.py --output /tmp/wp-append-trace-evidence
       - uses: actions/upload-artifact@v4
