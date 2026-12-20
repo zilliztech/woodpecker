@@ -56,7 +56,7 @@ wp_minikube_start() {
 
 wp_deploy_operator() {
     log "=== Step 2: Building and deploying operator ==="
-    cd "$OPERATOR_DIR"
+    cd "$OPERATOR_DIR" || return 1
     make docker-build IMG="$OPERATOR_IMG"
     minikube -p "$CLUSTER_NAME" image load "$OPERATOR_IMG"
     make deploy IMG="$OPERATOR_IMG"
@@ -70,12 +70,14 @@ wp_deploy_operator() {
 
 wp_build_wp_image() {
     log "=== Step 3: Building Woodpecker server image ==="
-    cd "$PROJECT_ROOT"
-    make docker 2>/dev/null || docker build -t woodpecker:latest -f build/docker/ubuntu22.04/Dockerfile .
-    docker tag woodpecker:latest "$WP_IMG" 2>/dev/null || true
+    cd "$PROJECT_ROOT" || return 1
+    # make docker builds both binaries before packaging them. A bare docker
+    # build after a failure could package stale binaries or hide the cause.
+    make docker || return 1
+    docker tag woodpecker:latest "$WP_IMG" || return 1
     minikube -p "$CLUSTER_NAME" image load "$WP_IMG"
     # Pre-load busybox for init container
-    docker pull busybox:1.36 2>/dev/null || true
+    docker image inspect busybox:1.36 >/dev/null 2>&1 || bash build/ci_docker.sh pull busybox:1.36 || return 1
     minikube -p "$CLUSTER_NAME" image load busybox:1.36
     log "Step 3 done: Woodpecker + busybox images loaded"
 }
@@ -328,7 +330,8 @@ wp_wait_healthy() {
 
 wp_launch_client_pod() {
     kubectl get pod "$CLIENT_POD" &>/dev/null && return 0
-    docker pull golang:1.24 2>/dev/null || true; minikube -p "$CLUSTER_NAME" image load golang:1.24
+    docker image inspect golang:1.24 >/dev/null 2>&1 || bash "$PROJECT_ROOT/build/ci_docker.sh" pull golang:1.24 || return 1
+    minikube -p "$CLUSTER_NAME" image load golang:1.24
     kubectl apply -f - <<EOF
 apiVersion: v1
 kind: Pod

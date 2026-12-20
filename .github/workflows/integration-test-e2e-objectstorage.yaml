@@ -12,6 +12,7 @@ on:
       - "config/**"
       - ".github/workflows/integration-test-e2e-objectstorage.yaml"
       - ".github/docker-compose-ci.yaml"
+      - "build/ci_docker.sh"
   workflow_call:
 
 concurrency:
@@ -36,18 +37,7 @@ jobs:
 
       - name: Start dependencies (etcd + MinIO)
         run: |
-          # Pull before `up` so a registry hiccup can be retried on its own: a Docker Hub
-          # timeout used to fail the job before a single test ran (#256). Bounded — three
-          # attempts with backoff, then give up. Never retry indefinitely.
-          for attempt in 1 2 3; do
-            if docker compose -f .github/docker-compose-ci.yaml pull; then break; fi
-            if [ "$attempt" = 3 ]; then
-              echo "::error::docker compose pull failed after 3 attempts"
-              exit 1
-            fi
-            echo "pull attempt $attempt failed; retrying in $((attempt * 10))s"
-            sleep $((attempt * 10))
-          done
+          bash build/ci_docker.sh compose -f .github/docker-compose-ci.yaml pull
           docker compose -f .github/docker-compose-ci.yaml up -d
           # Bounded health waits too. An unbounded `until` loop here would burn the whole
           # job timeout and surface as a cancelled job rather than a clear error.

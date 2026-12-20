@@ -1192,12 +1192,12 @@ func (s *Server) monitorAndJoinSeeds(ctx context.Context, seeds []string) {
 		zap.String("currentNodeID", currentNodeID),
 		zap.Strings("seeds", seeds))
 
-	// Build seed hostname map for quick lookup
-	seedHostnames := make(map[string]string) // hostname -> full_address
+	// Key by the full address so seeds on the same host can use different gossip ports.
+	seedHosts := make(map[string]string) // address -> hostname
 	for _, seed := range seeds {
 		host, _, err := net.SplitHostPort(seed)
 		if err == nil {
-			seedHostnames[host] = seed
+			seedHosts[seed] = host
 		}
 	}
 
@@ -1222,7 +1222,7 @@ func (s *Server) monitorAndJoinSeeds(ctx context.Context, seeds []string) {
 
 		// Find missing seed nodes
 		var missingSeedAddrs []string
-		for hostname, addr := range seedHostnames {
+		for addr, hostname := range seedHosts {
 			if !currentMembers[hostname] {
 				missingSeedAddrs = append(missingSeedAddrs, addr)
 			}

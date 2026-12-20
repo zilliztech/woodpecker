@@ -129,7 +129,7 @@ jobs:
           name: diagnostics-binaries
           path: bin
       - run: chmod +x bin/wp
-      - run: docker pull "${{ matrix.image }}"
+      - run: bash build/ci_docker.sh pull "${{ matrix.image }}"
       - run: python3 cmd/wpdiag/tests/${{ matrix.fixture }}_smoke.py
 
   webui:

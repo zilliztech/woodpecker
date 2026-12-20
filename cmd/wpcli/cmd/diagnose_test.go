@@ -48,6 +48,9 @@ woodpecker_server_logstore_operations_total{node_id="node-1",log_id="2",log_ns="
 		"/admin/runtime/ops/stats": func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = fmt.Fprint(w, `{"capacity":1024,"in_use":1,"evicted_total":0}`)
 		},
+		"/admin/logstore/segments": func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprint(w, `{"segments":[]}`)
+		},
 		"/admin/env": func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = fmt.Fprint(w, `{"env":{"SECRET":"server-secret"},"build":{"version":"v0.1.46"}}`)
 		},
