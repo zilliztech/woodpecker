@@ -331,3 +331,30 @@ func TestSegmentAppenderCloseDuringFailureNotification(t *testing.T) {
 	requireAppenderCredits(t, h, 0, 0)
 	require.Empty(t, callbacks)
 }
+
+func TestReplicatedCloseRejectsSuffixBehindPendingEntry(t *testing.T) {
+	a, _ := controlledAppenderClient(true)
+	b, _ := controlledAppenderClient(true)
+	c, _ := controlledAppenderClient(true)
+	h := appenderFixture(t, true, config.SegmentAppendConfig{QueueSize: 2, MaxBatchEntries: 1}, a, b, c)
+	callbacks := appendSequenceForTest(h, 2)
+	g := h.appender
+	// A later entry has a quorum of sync replies, but the first has only one.
+	g.handleReplicaResult(replicaResult{entryID: 0, replica: 0})
+	g.handleReplicaResult(replicaResult{entryID: 1, replica: 0})
+	g.handleReplicaResult(replicaResult{entryID: 1, replica: 1})
+	require.Empty(t, callbacks)
+	g.observeFinalLAC(1)
+	g.closePending(1, werr.ErrSegmentFenced)
+	g.handleReplicaResult(replicaResult{entryID: 0, replica: 1})
+	g.wait()
+	for id := range 2 {
+		result := receive(t, callbacks)
+		require.Equal(t, int64(id), result.id)
+		require.ErrorIs(t, result.err, werr.ErrSegmentFenced)
+	}
+	require.Empty(t, callbacks)
+	require.Zero(t, g.commitedSize.Load())
+	require.Zero(t, g.submittedSize.Load())
+	requireAppenderCredits(t, h, 0, 0)
+}

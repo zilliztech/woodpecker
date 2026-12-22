@@ -199,7 +199,7 @@ func (g *segmentAppender) observeFinalLAC(lac int64) {
 	}
 }
 
-// closePending fixes pending callbacks from the final durable prefix, then cancels I/O.
+// closePending settles the remaining callbacks in order, then cancels I/O.
 // It never waits or invokes a handle/user callback while the caller holds a segment lock.
 func (g *segmentAppender) closePending(lastEntryID int64, err error) {
 	g.mu.Lock()
@@ -210,14 +210,19 @@ func (g *segmentAppender) closePending(lastEntryID int64, err error) {
 	g.stopAdmissionUnsafe(err)
 	g.admissionErr = err
 	g.closed = true
-	if lastEntryID > g.lastAddConfirmed.Load() {
+	// A partial Fence can select a tail held by only one replica. In a
+	// replicated segment collectAppendCallbacksUnsafe already dequeued the
+	// entire quorum-confirmed prefix under this lock. Everything left is
+	// unconfirmed or behind a hole, even when Complete recorded a higher LAC.
+	singleReplica := g.quorumInfo.GetWq() == 1 && g.quorumInfo.GetAq() == 1
+	if singleReplica && lastEntryID > g.lastAddConfirmed.Load() {
 		g.lastAddConfirmed.Store(lastEntryID)
 	}
 	for e := g.appendOpsQueue.Front(); e != nil; {
 		next := e.Next()
 		op := e.Value.(*AppendOp)
 		terminalErr := err
-		if lastEntryID >= 0 && op.entryId <= lastEntryID {
+		if singleReplica && lastEntryID >= 0 && op.entryId <= lastEntryID {
 			terminalErr = nil
 			g.commitedSize.Add(op.Size())
 		}

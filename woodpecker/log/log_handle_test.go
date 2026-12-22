@@ -2915,3 +2915,78 @@ func TestLogHandle_RollWritableSegmentIfDue_WaitsUntilTheIntervalElapses(t *test
 	assert.NoError(t, err)
 	assert.Equal(t, int64(1), logHandle.WritableSegmentId)
 }
+
+// Only N1 has synced entry 1 when Close interrupts the append. Losing N0's
+// Fence response makes 1 a valid recovery target despite the missing write ACK.
+func TestWriterCloseRequiresAppendQuorum(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		completeErr error
+	}{
+		{"one covering replica", nil},
+		{"completion exhausted", errors.New("complete unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				h, md := createMockLogHandle(t)
+				h.cfg.Woodpecker.Storage.Type = "service"
+				h.cfg.Woodpecker.Client.SegmentAppend.QueueSize = 4
+				h.cfg.Woodpecker.Client.Auditor.MaxInterval = config.NewDurationSecondsFromInt(3600)
+				q := &proto.QuorumInfo{Es: 3, Wq: 3, Aq: 2, Nodes: []string{"N0", "N1", "N2"}}
+				h.selectQuorumFunc = func(context.Context) (*proto.QuorumInfo, error) { return q, nil }
+				pool := mocks_logstore_client.NewLogStoreClientPool(t)
+				h.ClientPool = pool
+				md.EXPECT().StoreSegmentMetadata(mock.Anything, h.Name, h.Id, mock.Anything).Return(nil).Once()
+				if tc.completeErr == nil {
+					md.EXPECT().UpdateSegmentMetadata(mock.Anything, h.Name, h.Id, mock.MatchedBy(func(m *meta.SegmentMeta) bool {
+						return m.Metadata.State == proto.SegmentState_Completed && m.Metadata.LastEntryId == 1
+					}), proto.SegmentState_Active).Return(nil).Once()
+				}
+				synced := make(chan string, 3)
+				for i, node := range q.Nodes {
+					tail := []int64{-1, 1, 0}[i]
+					cli := mocks_logstore_client.NewLogStoreClient(t)
+					pool.EXPECT().GetLogStoreClient(mock.Anything, node).Return(cli, nil)
+					cli.EXPECT().IsRemoteClient().Return(false)
+					cli.EXPECT().AppendEntry(mock.Anything, mock.Anything, mock.Anything, h.Id, mock.Anything, mock.Anything).
+						RunAndReturn(func(ctx context.Context, _, _ string, _ int64, e *proto.LogEntry, out channel.ResultChannel) (int64, error) {
+							if e.EntryId > tail {
+								return e.EntryId, nil
+							} // buffered, no sync reply
+							if e.EntryId == 1 {
+								synced <- node
+							}
+							return e.EntryId, out.SendResult(ctx, &channel.AppendResult{SyncedId: e.EntryId})
+						})
+					cli.EXPECT().UpdateLastAddConfirmed(mock.Anything, mock.Anything, mock.Anything, h.Id, mock.Anything, mock.Anything).Return(nil).Maybe()
+					var fenceErr error
+					if node == "N0" {
+						fenceErr = errors.New("fence reply lost")
+					}
+					cli.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, h.Id, int64(0)).Return(tail, fenceErr).Once()
+					cli.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, h.Id, int64(0), int64(1)).Return(tail, tc.completeErr)
+				}
+				writer := NewInternalLogWriter(ctx, h, h.cfg)
+				defer writer.Close(ctx)
+				require.NoError(t, writer.Write(ctx, &WriteMessage{Payload: []byte("confirmed")}).Err)
+				synctest.Wait()
+				pending := writer.WriteAsync(ctx, &WriteMessage{Payload: []byte("pending")})
+				synctest.Wait()
+				require.Len(t, synced, 1)
+				require.Equal(t, "N1", <-synced)
+				require.Empty(t, pending)
+				closeErr := writer.Close(ctx)
+				if tc.completeErr != nil {
+					require.Error(t, closeErr)
+				} else {
+					require.NoError(t, closeErr)
+				}
+				result := <-pending
+				require.ErrorIs(t, result.Err, werr.ErrSegmentHandleSegmentClosed)
+				_, more := <-pending
+				require.False(t, more)
+			})
+		})
+	}
+}
