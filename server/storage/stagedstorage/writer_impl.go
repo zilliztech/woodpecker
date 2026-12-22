@@ -1431,7 +1431,7 @@ func (w *StagedFileWriter) Compact(ctx context.Context, expectedLastEntryId int6
 		return totalSize, err
 	}
 
-	if err := w.requireFinalizedForCompact(ctx); err != nil {
+	if err := w.requireFinalizedForCompact(ctx, expectedLastEntryId); err != nil {
 		return -1, err
 	}
 
@@ -1512,13 +1512,23 @@ func (w *StagedFileWriter) compactRemoteFooterIfPresent(ctx context.Context, exp
 	return totalSize, true, nil
 }
 
-func (w *StagedFileWriter) requireFinalizedForCompact(ctx context.Context) error {
+func (w *StagedFileWriter) requireFinalizedForCompact(ctx context.Context, expected int64) error {
 	if w.finalized.Load() {
 		return nil
 	}
-	logger.Ctx(ctx).Warn("segment must be finalized before compaction",
-		zap.String("segmentFilePath", w.segmentFilePath))
-	return fmt.Errorf("segment must be finalized before compaction")
+	if expected < 0 {
+		return fmt.Errorf("segment must be finalized before compaction")
+	}
+	if w.firstEntryID.Load() != 0 || w.lastEntryID.Load() < expected {
+		return werr.ErrSegmentCompactionDataBehind
+	}
+	// A canceled Complete can leave the only full replica without a footer.
+	// Validate the actual prefix (including gaps and CRCs) before inviting
+	// the auditor to finalize it. Do not upload or publish anything yet.
+	if err := w.scanCompactionRecords(ctx, expected, func(int64, []byte) error { return nil }); err != nil {
+		return err
+	}
+	return werr.ErrSegmentCompactionNeedsFinalize
 }
 
 func (w *StagedFileWriter) compactEmptyFinalizedSegment(ctx context.Context, expectedLastEntryId int64) (int64, error) {

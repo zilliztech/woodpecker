@@ -460,6 +460,37 @@ func TestConcurrentCompactionReadsDuringEveryOverwrite(t *testing.T) {
 	}
 }
 
+func TestCompactionNeedsFinalizeOnlyForVerifiedPrefix(t *testing.T) {
+	objects := newCompactionObjectStore()
+	ctx := t.Context()
+	w, err := NewStagedFileWriter(ctx, "test-bucket", "test-root", t.TempDir(), 1, 0, objects, compactionConfig(t, 40))
+	require.NoError(t, err)
+	defer w.Close(context.Background())
+	for id, record := range compactionPayloads(20, 20) {
+		_, err = w.WriteDataAsync(ctx, int64(id), record, nil)
+		require.NoError(t, err)
+	}
+	last, err := w.Fence(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), last)
+
+	_, err = w.Compact(ctx, 2)
+	require.ErrorIs(t, err, werr.ErrSegmentCompactionDataBehind)
+	for _, lac := range []int64{0, 1} {
+		_, err = w.Compact(ctx, lac)
+		require.ErrorIs(t, werr.Error(werr.Status(err)), werr.ErrSegmentCompactionNeedsFinalize)
+	}
+
+	// The index still covers the requested tail, but its bytes no longer do.
+	_, err = w.file.WriteAt([]byte{255}, w.blockIndexes[0].StartOffset+int64(codec.RecordHeaderSize+codec.BlockHeaderRecordSize))
+	require.NoError(t, err)
+	_, err = w.Compact(ctx, 1)
+	require.ErrorContains(t, err, "data integrity")
+	require.NotErrorIs(t, err, werr.ErrSegmentCompactionNeedsFinalize)
+	require.False(t, w.finalized.Load())
+	require.Empty(t, objects.snapshot())
+}
+
 func TestCompactionRejectsInvalidInputWithoutPublishing(t *testing.T) {
 	for _, mode := range []string{"gap", "overlap", "crc", "short_file"} {
 		t.Run(mode, func(t *testing.T) {

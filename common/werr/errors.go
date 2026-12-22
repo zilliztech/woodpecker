@@ -121,6 +121,8 @@ var (
 	// of its own. Retryable, because the caller has somewhere to go -- the next replica in the
 	// quorum walk, and failing that the next auditor cycle with the segment still Completed.
 	ErrSegmentCompactionNodeBusy = newWoodpeckerError("node declined the compaction, it is at capacity", 2112, true)
+	// The staged replica verified the complete requested prefix but has no final footer.
+	ErrSegmentCompactionNeedsFinalize = newWoodpeckerError("segment must be finalized before compaction", 2113, true)
 
 	// file writer errors (2200-2299)
 	ErrFileWriterBufferFull           = newWoodpeckerError("writer buffer is full", 2200, true)
