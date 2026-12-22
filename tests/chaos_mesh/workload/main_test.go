@@ -4,19 +4,23 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/zilliztech/woodpecker/common/config"
 	"github.com/zilliztech/woodpecker/common/etcd"
+	"github.com/zilliztech/woodpecker/common/metrics"
 	"github.com/zilliztech/woodpecker/common/werr"
 	"github.com/zilliztech/woodpecker/woodpecker"
 	"github.com/zilliztech/woodpecker/woodpecker/log"
+	"github.com/zilliztech/woodpecker/woodpecker/segment"
 )
 
 var (
@@ -28,26 +32,31 @@ var (
 	logPrefix  = flag.String("log-prefix", "chaos-n152", "stable log name prefix across phases")
 )
 
-func newClient(ctx context.Context, t *testing.T) (woodpecker.Client, func()) {
-	cfg, err := config.NewConfiguration(*configFile)
+func loadPhaseConfig(t *testing.T, path, phase string) *config.Configuration {
+	t.Helper()
+	cfg, err := config.NewConfiguration(path)
 	require.NoError(t, err)
-	etcdCli, err := etcd.GetRemoteEtcdClient(cfg.Etcd.GetEndpoints())
-	require.NoError(t, err)
-	cli, err := woodpecker.NewClient(ctx, cfg, etcdCli, true)
-	require.NoError(t, err)
-	return cli, func() { _ = cli.Close(ctx) }
+	// Reduce segment churn outside injection. Keep the fixture's smaller
+	// segments under chaos so even slow writers can roll repeatedly.
+	if phase == "warmup" || phase == "recovery" {
+		cfg.Woodpecker.Client.SegmentRollingPolicy.MaxSize = 4 * 1024
+	}
+	return cfg
 }
 
 func TestNetworkChaosWorkload(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
-	cli, closeFn := newClient(ctx, t)
-	defer closeFn()
+	cfg := loadPhaseConfig(t, *configFile, *phase)
+	etcdCli, err := etcd.GetRemoteEtcdClient(cfg.Etcd.GetEndpoints())
+	require.NoError(t, err)
+	cli, err := woodpecker.NewClient(ctx, cfg, etcdCli, true)
+	require.NoError(t, err)
+	defer cli.Close(ctx)
+
 	switch *phase {
-	case "warmup":
-		runLoadPhase(ctx, t, cli, true)
-	case "under-chaos", "recovery":
-		runLoadPhase(ctx, t, cli, false)
+	case "warmup", "under-chaos", "recovery":
+		runLoadPhase(ctx, t, cli, cfg)
 	case "verify":
 		runVerifyPhase(ctx, t, cli)
 	default:
@@ -55,14 +64,24 @@ func TestNetworkChaosWorkload(t *testing.T) {
 	}
 }
 
-type metrics struct{ ok, errRetryable, errPermanent int64 }
+// run_phase starts a fresh process for each phase, so counters are phase-local.
+func completedRolls(cfg *config.Configuration, logID int64) int {
+	ns, id := metrics.BuildLogLabels(cfg.Minio.BucketName, cfg.Minio.RootPath, logID)
+	total := 0
+	for _, reason := range []string{segment.RollReasonSize, segment.RollReasonBlocks, segment.RollReasonInterval, segment.RollReasonForce} {
+		total += int(testutil.ToFloat64(metrics.WpSegmentRolledTotal.WithLabelValues(ns, id, reason)))
+	}
+	return total
+}
 
-func runLoadPhase(ctx context.Context, t *testing.T, cli woodpecker.Client, truncate bool) {
-	rec, err := openRecorder(*recordFile, truncate)
+type loadMetrics struct{ ok, errRetryable, errPermanent int64 }
+
+func runLoadPhase(ctx context.Context, t *testing.T, cli woodpecker.Client, cfg *config.Configuration) {
+	rec, err := openRecorder(*recordFile, *phase == "warmup")
 	require.NoError(t, err)
 	defer rec.close()
 
-	var m metrics
+	var m loadMetrics
 	deadline := time.Now().Add(time.Duration(*windowSecs) * time.Second)
 
 	type lh struct {
@@ -141,14 +160,20 @@ func runLoadPhase(ctx context.Context, t *testing.T, cli woodpecker.Client, trun
 		}(L)
 	}
 	wg.Wait()
-	for _, L := range logs {
+	rolls := make([]int, len(logs))
+	totalRolls := 0
+	for i, L := range logs {
 		_ = L.writer.Close(ctx)
+		rolls[i] = completedRolls(cfg, L.id)
+		totalRolls += rolls[i]
+		t.Logf("phase=%s log=%s rolls=%d", *phase, L.name, rolls[i])
 	}
 
 	require.Greater(t, m.ok, int64(0),
 		"I7 VIOLATION: zero successful writes in phase %s (no forward progress)", *phase)
-	t.Logf("phase=%s ok=%d retryableErr=%d permanentErr=%d",
-		*phase, m.ok, m.errRetryable, m.errPermanent)
+	t.Logf("phase=%s ok=%d retryableErr=%d permanentErr=%d maxSizeBytes=%d rolls=%d minRolls=%d maxRolls=%d",
+		*phase, m.ok, m.errRetryable, m.errPermanent, cfg.Woodpecker.Client.SegmentRollingPolicy.MaxSize,
+		totalRolls, slices.Min(rolls), slices.Max(rolls))
 }
 
 func runVerifyPhase(ctx context.Context, t *testing.T, cli woodpecker.Client) {
