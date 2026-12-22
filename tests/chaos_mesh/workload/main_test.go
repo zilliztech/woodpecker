@@ -14,6 +14,7 @@ import (
 
 	"github.com/zilliztech/woodpecker/common/config"
 	"github.com/zilliztech/woodpecker/common/etcd"
+	"github.com/zilliztech/woodpecker/common/werr"
 	"github.com/zilliztech/woodpecker/woodpecker"
 	"github.com/zilliztech/woodpecker/woodpecker/log"
 )
@@ -184,7 +185,7 @@ func runVerifyPhase(ctx context.Context, t *testing.T, cli woodpecker.Client) {
 		var lastSeg, lastEntry int64 = -1, -1
 		rctx, rcancel := context.WithTimeout(ctx, 5*time.Minute)
 		for len(seen) < len(ackedHash) {
-			msg, err := r.ReadNext(rctx)
+			msg, err := readNextForVerify(rctx, t, r)
 			require.NoError(t, err, "I1/I4 read-back failed for %s (%d/%d)", name, len(seen), len(ackedHash))
 			k := [2]int64{msg.Id.SegmentId, msg.Id.EntryId}
 			// I2 ordering: strictly increasing (seg,entry) in read order (one writer per log).
@@ -209,4 +210,24 @@ func runVerifyPhase(ctx context.Context, t *testing.T, cli woodpecker.Client) {
 		t.Logf("VERIFY %s: %d acked entries durable, ordered, hash-matched (from seg=%d entry=%d)",
 			name, len(seen), from.SegmentId, from.EntryId)
 	}
+}
+
+// A failed transport read does not consume the entry. Keep the reader and
+// the existing per-log deadline so recovery cannot skip an ack or extend verification.
+func readNextForVerify(ctx context.Context, t *testing.T, r log.LogReader) (*log.LogMessage, error) {
+	msg, err := r.ReadNext(ctx)
+	delays := [...]time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 4 * time.Second, 4 * time.Second}
+	for i, delay := range delays {
+		if !werr.IsTransportError(err) {
+			break
+		}
+		t.Logf("verify %s: retry %d in %s after transport error: %v", r.GetName(), i+1, delay, err)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(delay):
+		}
+		msg, err = r.ReadNext(ctx)
+	}
+	return msg, err
 }
