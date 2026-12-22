@@ -504,3 +504,30 @@ groups:
       runbook: deployments/milvus-full-stack-helm/ALERTING.md#c9
       reference_url: http://remote-localhost:8000/woodpecker_resource_plan_and_scaling_and_altering/wp-scaling-alerting.html#x-C9
     for: 5m
+
+  # Recovery happens before the new writer's Auditor starts. Group across
+  # reporters so a successful handoff clears failures from the previous pod.
+  - alert: WoodpeckerOpenWriterRecoveryBlocked
+    expr: |
+      sum by (cluster, namespace, woodpecker_id, log_ns, log_id) (
+        increase(woodpecker_client_log_handle_operations_total{ {{ include "wp.alertClient" . }},operation="open_log_writer",status="fence_error"}[5m])
+      ) >= 3
+      unless
+      sum by (cluster, namespace, woodpecker_id, log_ns, log_id) (
+        (increase(woodpecker_client_log_handle_operations_total{ {{ include "wp.alertClient" . }},operation="open_log_writer",status="success"}[5m]) > 0)
+        or
+        (
+          (max_over_time(woodpecker_client_log_handle_operations_total{ {{ include "wp.alertClient" . }},operation="open_log_writer",status="success"}[5m]) > 0)
+          unless woodpecker_client_log_handle_operations_total{ {{ include "wp.alertClient" . }},operation="open_log_writer",status="success"} offset 5m
+        )
+      )
+    for: 1m
+    labels:
+      rule_id: C10
+      priority: P0
+      severity: critical
+      alert_scope: client
+    annotations:
+      summary: Woodpecker repeatedly failed to recover a writer
+      description: Check client Fence and Complete errors for this log. Preserve the original replica volumes and compare footer LACs before recovery.
+      runbook: deployments/milvus-full-stack-helm/ALERTING.md#c10

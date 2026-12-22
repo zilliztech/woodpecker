@@ -1,6 +1,6 @@
 # Woodpecker alerting
 
-This example installs all 31 R/F/S/C alerts from the supplied [resource planning and alerting reference](http://remote-localhost:8000/woodpecker_resource_plan_and_scaling_and_altering/wp-scaling-alerting.html). Source provenance is recorded in `alerting-sources.json`; installation uses the bundled rules and does not depend on that local website.
+This example installs all 31 R/F/S/C alerts from the supplied [resource planning and alerting reference](http://remote-localhost:8000/woodpecker_resource_plan_and_scaling_and_altering/wp-scaling-alerting.html). C10 adds a local check for blocked writer recovery. See `alerting-sources.json` for provenance. The chart installs the bundled rules independently of the reference website.
 
 The default receiver is `local-only`. The optional `--mail-capture` profile adds real SMTP notifications to a local Mailpit server, addressed to `zhenyuan.wei@zilliz.com`. No relay is configured, so captured messages stay local. An external SMTP sample is provided separately below.
 
@@ -17,7 +17,7 @@ No SMTP service or Mailpit is needed for the default monitoring and alerting loo
 
 ```bash
 ./stack.sh alerts        # Read-only rule health, coverage, receiver and discovery checks
-./stack.sh alerts-test   # 16 offline behavioral tests, default namespace and capacity profile
+./stack.sh alerts-test -x # 19 offline behavioral tests, default namespace and capacity profile
 ./stack.sh alerts-smoke  -x # Temporary synthetic alert: firing -> AM receipt -> resolution
 ./stack.sh acceptance    -x # Full workload/monitoring/alerting acceptance; no email
 ```
@@ -105,6 +105,14 @@ Use the rule's node/log/reader labels to narrow the investigation; do not reset 
 | <a id="c7"></a>C7 | `WoodpeckerClientDirectReadErrors` | 5m | P1 | Direct reads can fall back to quorum reads; investigate the latency impact and object-store errors. |
 | <a id="c8"></a>C8 | `WoodpeckerClientCompactionFailed` | immediate | P1 | Use reason and the log identity to inspect why local WAL data is not being compacted. |
 | <a id="c9"></a>C9 | `WoodpeckerActiveSegmentUnderReplicated` | 5m | P0 | Counts distinct node endpoints, not duplicate reports from multiple client processes. Same-node/AZ deployment is not HA. |
+| <a id="c10"></a>C10 | `WoodpeckerOpenWriterRecoveryBlocked` | 1m | P0 | [Inspect failed OpenWriter attempts](../../docs/admin-guides/wpcli/write-diagnosis.md#recover-a-blocked-openwriter) before replacing any volumes. |
+
+C10 checks for an estimated increase of at least three `open_log_writer`
+operations with `fence_error` in five minutes and no observed success for
+the same log in that window. Lock errors are excluded. A successful reopen
+on a new pod suppresses the alert even when the first success sample is
+already positive. Scrape gaps and counter resets can hide failures.
+Use the client logs to distinguish transport, coverage and alignment errors.
 
 ## Email notification profiles
 

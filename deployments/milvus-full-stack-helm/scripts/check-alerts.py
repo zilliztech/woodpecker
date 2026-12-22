@@ -150,9 +150,9 @@ def main():
         groups = request(PROM, "/api/v1/rules")["data"]["groups"]
         rules = [r for g in groups if g["name"] == "woodpecker-full-stack" for r in g["rules"]]
         alerts = [r for r in rules if r["type"] == "alerting"]
-        expected = {f"{prefix}{i}" for prefix, end in [("R",7),("F",9),("S",6),("C",9)] for i in range(1,end+1)}
+        expected = {f"{prefix}{i}" for prefix, end in [("R",7),("F",9),("S",6),("C",10)] for i in range(1,end+1)}
         if {r["labels"].get("rule_id") for r in alerts} != expected:
-            raise RuntimeError("Not all 31 reference alerts are loaded")
+            raise RuntimeError("Unexpected Woodpecker alert rule IDs, expected the 31 reference alerts plus C10")
         bad = [r["name"] for r in rules if r["health"] != "ok" or r.get("lastError")]
         if bad:
             raise RuntimeError("Rule evaluation errors: " + str(bad))
@@ -175,7 +175,7 @@ def main():
             report["rules"].append(row)
         report["active_alerts"] = [a for a in request(AM, "/api/v2/alerts") if a["labels"].get("namespace") == NS]
         gaps = [r["rule_id"] for r in report["rules"] if r["missing_metric_names"] or r.get("seven_day_history_available") is False]
-        print(f"PASS: 31 alert rules and {len(rules)-len(alerts)} recording rules healthy; Prometheus discovers Alertmanager", flush=True)
+        print(f"PASS: {len(alerts)} alert rules and {len(rules)-len(alerts)} recording rules healthy; Prometheus discovers Alertmanager", flush=True)
         print("Notification mode: " + report["notifications"], flush=True)
         print("Rules with absent metrics/history (may include unexercised lazy counters): " + ", ".join(gaps), flush=True)
         if args.smoke:

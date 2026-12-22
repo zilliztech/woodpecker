@@ -26,12 +26,15 @@ import (
 func newSegmentInspectCommand() *cobra.Command {
 	var flags metaEtcdFlags
 	var bucket, rootPath string
-	var fromBlock, maxBlocks int64
+	var fromBlock, maxBlocks, targetLAC int64
 	cmd := &cobra.Command{
 		Use:   "inspect <logName> <segmentId>",
 		Short: "Walk a segment's blocks on every replica and report what is wrong where",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("target-lac") && (targetLAC < -1 || fromBlock != 0) {
+				return wperrors.NewUsageError("--target-lac requires a target of at least -1 and a walk from block 0")
+			}
 			if (bucket == "") != (rootPath == "") {
 				return wperrors.NewUsageError("--bucket and --root-path must be provided together")
 			}
@@ -56,6 +59,7 @@ func newSegmentInspectCommand() *cobra.Command {
 		},
 	}
 	flags.register(cmd)
+	cmd.Flags().Int64Var(&targetLAC, "target-lac", -1, "Compare service replica footers and verified local prefixes with an OpenWriter target (read-only)")
 	cmd.Flags().StringVar(&bucket, "bucket", "", "Storage bucket; pair with --root-path (otherwise discovered on each node)")
 	cmd.Flags().StringVar(&rootPath, "root-path", "", "Storage instance root path; pair with --bucket")
 	cmd.Flags().Int64Var(&fromBlock, "from-block", 0, "First block to walk (default: the start of the segment)")
@@ -132,7 +136,20 @@ func runSegmentInspect(cmd *cobra.Command, cli *clientv3.Client, kb *meta.KeyBui
 	}
 
 	results := inspectEachNode(ac, members, quorum, logMeta.LogId, segmentID, fromBlock, maxBlocks, location...)
-	findings, damaged := readInspectFindings(results, fromBlock)
+	var findings []string
+	var findingErr error
+	checkTarget := cmd.Flags().Changed("target-lac")
+	var target int64
+	if checkTarget {
+		var err error
+		target, err = cmd.Flags().GetInt64("target-lac")
+		if err != nil {
+			return err
+		}
+		findings, findingErr = inspectCompletion(results, int(quorum.Aq), target)
+	} else {
+		findings, findingErr = readInspectFindings(results, fromBlock)
+	}
 
 	w := cmd.OutOrStdout()
 	if renderedOutput() {
@@ -140,6 +157,10 @@ func runSegmentInspect(cmd *cobra.Command, cli *clientv3.Client, kb *meta.KeyBui
 			"log_name": logName, "log_id": logMeta.LogId, "segment_id": segmentID,
 			"state": segMeta.State.String(), "from_block": fromBlock,
 			"nodes": results, "findings": findings,
+		}
+		if checkTarget {
+			payload["target_lac"] = target
+			payload["ack_quorum"] = quorum.Aq
 		}
 		var renderErr error
 		if Globals.Output == "yaml" {
@@ -150,7 +171,7 @@ func runSegmentInspect(cmd *cobra.Command, cli *clientv3.Client, kb *meta.KeyBui
 		if renderErr != nil {
 			return renderErr
 		}
-		return damaged
+		return findingErr
 	}
 
 	fmt.Fprintf(w, "Segment %d of log %s — state %s, quorum %d (es %d, wq %d, aq %d), from block %d\n\n",
@@ -196,7 +217,7 @@ func runSegmentInspect(cmd *cobra.Command, cli *clientv3.Client, kb *meta.KeyBui
 	for _, line := range findings {
 		fmt.Fprintf(w, "%s\n", line)
 	}
-	return damaged
+	return findingErr
 }
 
 // inspectEachNode asks each node the segment's quorum names to walk its own copy.
@@ -240,13 +261,13 @@ func inspectEachNode(ac *client.Client, members *client.Memberlist, quorum *prot
 				Sealed           bool           `json:"sealed"`
 				TotalBlocksKnown int32          `json:"total_blocks_known"`
 				IndexUsable      bool           `json:"index_usable"`
-				LAC              int64          `json:"lac"`
+				LAC              *int64         `json:"lac"`
 				StoppedEarly     bool           `json:"stopped_early"`
 				StopReason       string         `json:"stop_reason"`
 				StopOffset       int64          `json:"stop_offset"`
 			} `json:"survey"`
 		}
-		if jsonErr := json.Unmarshal(body, &resp); jsonErr != nil {
+		if jsonErr := json.Unmarshal(body, &resp); jsonErr != nil || (resp.Survey.Sealed && resp.Survey.LAC == nil) {
 			n.State = posBadResponse
 			results = append(results, n)
 			continue
@@ -255,7 +276,10 @@ func inspectEachNode(ac *client.Client, members *client.Memberlist, quorum *prot
 		n.Blocks, n.Sealed, n.TotalBlocks = resp.Survey.Blocks, resp.Survey.Sealed, resp.Survey.TotalBlocksKnown
 		n.StoppedEarly, n.StopReason = resp.Survey.StoppedEarly, resp.Survey.StopReason
 		n.StopOffset = resp.Survey.StopOffset
-		n.IndexUsable, n.LAC = resp.Survey.IndexUsable, resp.Survey.LAC
+		n.IndexUsable = resp.Survey.IndexUsable
+		if resp.Survey.LAC != nil {
+			n.LAC = *resp.Survey.LAC
+		}
 		results = append(results, n)
 	}
 	return results
@@ -584,4 +608,80 @@ func inspectLabel(n inspectNode) string {
 		return n.NodeID
 	}
 	return n.Node
+}
+
+// inspectCompletion compares one recorded Fence decision with each local
+// file separately. A union of partial copies cannot serve a single Complete.
+// No live RPC or metadata transition can be inferred from this snapshot.
+func inspectCompletion(nodes []inspectNode, aq int, target int64) ([]string, error) {
+	var matching, covering, unknown int
+	conflict := false
+	seen := make(map[string]bool)
+	findings := []string{fmt.Sprintf("OpenWriter target LAC %d, required finalizations %d.", target, aq)}
+	for _, n := range nodes {
+		label := inspectLabel(n)
+		if !n.answered() || n.Source != "local_staged" || n.StopReason == surveyStopNoBlocks || seen[label] {
+			unknown++
+			findings = append(findings, fmt.Sprintf("%s has no independent local survey (%s, %s). Check membership, reachability and the original volume.", label, n.State, n.Source))
+			continue
+		}
+		seen[label] = true
+		footer := "no readable footer"
+		if n.Sealed {
+			footer = fmt.Sprintf("footer LAC %d", n.LAC)
+			if n.LAC != target {
+				conflict = true
+				findings = append(findings, fmt.Sprintf("%s has a conflicting %s for target %d.", label, footer, target))
+				continue
+			}
+		}
+		tail, ok := verifiedLocalTail(n)
+		if !ok {
+			unknown++
+			findings = append(findings, fmt.Sprintf("%s has %s and an incomplete or inconsistent survey. Check the index, block bounds and checksums.", label, footer))
+			continue
+		}
+		evidence := fmt.Sprintf("%s has %s and verified local tail %d.", label, footer, tail)
+		if n.Sealed {
+			matching++
+			if tail >= target {
+				covering++
+				evidence += " This copy covers the target."
+			}
+		} else if tail >= target {
+			evidence += " The data is a candidate for same-target completion."
+		}
+		findings = append(findings, evidence)
+	}
+	findings = append(findings, fmt.Sprintf("Matching finalizations %d, covering copies %d, unknown surveys %d.", matching, covering, unknown))
+	switch {
+	case conflict:
+		return findings, wperrors.NewRedFindingError("conflicting footer LAC, preserve the files and escalate before reopening")
+	case aq < 1 || matching < aq:
+		return findings, wperrors.NewYellowFindingError("insufficient evidence of a finalized quorum, check the original replicas")
+	case covering == 0:
+		return findings, wperrors.NewYellowFindingError("no covering finalized copy verified, restore access to the original replica or a verified backup")
+	case unknown > 0:
+		return findings, wperrors.NewYellowFindingError("partial survey, inspect the remaining replicas before drawing conclusions")
+	default:
+		return findings, nil
+	}
+}
+
+// Check the complete local prefix from entry zero. A valid checksum alone
+// cannot establish that the blocks are consecutive or contain every record.
+func verifiedLocalTail(n inspectNode) (int64, bool) {
+	if n.StoppedEarly || n.StopReason != surveyStopEnd || (n.Sealed && (!n.IndexUsable || int(n.TotalBlocks) != len(n.Blocks))) {
+		return -1, false
+	}
+	tail := int64(-1)
+	for i, b := range n.Blocks {
+		if b.Number != int64(i) || b.Status != blockStatusOK || b.FirstEntryID != tail+1 ||
+			b.LastEntryID < b.FirstEntryID || b.LastGoodEntryID != b.LastEntryID ||
+			int64(b.RecordsOK) != b.LastEntryID-b.FirstEntryID+1 {
+			return -1, false
+		}
+		tail = b.LastEntryID
+	}
+	return tail, true
 }

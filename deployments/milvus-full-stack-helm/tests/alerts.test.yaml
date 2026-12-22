@@ -271,3 +271,64 @@ tests:
     exp_samples:
     - labels: '{}'
       value: 0
+
+- name: Repeated failed opens alert per log before the Auditor starts
+  interval: 15s
+  input_series:
+  - &blocked_writer
+    series: woodpecker_client_log_handle_operations_total{cluster="local",namespace="milvus-stack",woodpecker_id="milvus",component="streamingnode",pod="sn-1",log_ns="tenant-a",log_id="8",operation="open_log_writer",status="fence_error"}
+    values: 0+1x24
+  - series: woodpecker_client_log_handle_operations_total{cluster="local",namespace="milvus-stack",woodpecker_id="milvus",component="streamingnode",pod="sn-2",log_ns="tenant-b",log_id="8",operation="open_log_writer",status="success"}
+    values: 0+1x24
+  - series: woodpecker_client_log_handle_operations_total{cluster="local",namespace="milvus-stack",woodpecker_id="milvus",component="streamingnode",log_ns="tenant-a",log_id="9",operation="open_log_writer",status="lock_error"}
+    values: 0+1x24
+  promql_expr_test:
+  - expr: count(ALERTS{rule_id="C10",alertstate="firing"}) or vector(0)
+    eval_time: 1m
+    exp_samples:
+    - labels: '{}'
+      value: 0
+  - expr: count(ALERTS{rule_id="C10",alertstate="firing"}) or vector(0)
+    eval_time: 2m
+    exp_samples:
+    - labels: '{}'
+      value: 1
+  - expr: count(ALERTS{rule_id="C10",alertstate="firing",log_ns="tenant-a",log_id="8"}) or vector(0)
+    eval_time: 2m
+    exp_samples:
+    - labels: '{}'
+      value: 1
+- name: Writer recovered on another pod including the first scrape of a success counter
+  interval: 15s
+  input_series:
+  - *blocked_writer
+  - series: woodpecker_client_log_handle_operations_total{cluster="local",namespace="milvus-stack",woodpecker_id="milvus",component="streamingnode",pod="sn-2",log_ns="tenant-a",log_id="8",operation="open_log_writer",status="success"}
+    values: _ _ _ _ _ _ _ _ _ 1+0x12
+  promql_expr_test:
+  - expr: count(ALERTS{rule_id="C10",alertstate="firing"}) or vector(0)
+    eval_time: 2m
+    exp_samples:
+    - labels: '{}'
+      value: 1
+  - expr: count(ALERTS{rule_id="C10",alertstate="firing"}) or vector(0)
+    eval_time: 3m
+    exp_samples:
+    - labels: '{}'
+      value: 0
+- name: A previously successful writer fails repeatedly and then reopens
+  interval: 15s
+  input_series:
+  - *blocked_writer
+  - series: woodpecker_client_log_handle_operations_total{cluster="local",namespace="milvus-stack",woodpecker_id="milvus",component="streamingnode",pod="sn-1",log_ns="tenant-a",log_id="8",operation="open_log_writer",status="success"}
+    values: 1+0x24 2+0x6
+  promql_expr_test:
+  - expr: count(ALERTS{rule_id="C10",alertstate="firing"}) or vector(0)
+    eval_time: 6m
+    exp_samples:
+    - labels: '{}'
+      value: 1
+  - expr: count(ALERTS{rule_id="C10",alertstate="firing"}) or vector(0)
+    eval_time: 7m
+    exp_samples:
+    - labels: '{}'
+      value: 0

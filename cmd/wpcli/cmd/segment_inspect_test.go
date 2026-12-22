@@ -1,10 +1,13 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +16,7 @@ import (
 	pb "google.golang.org/protobuf/proto"
 
 	"github.com/zilliztech/woodpecker/cmd/wpcli/client"
+	wperrors "github.com/zilliztech/woodpecker/cmd/wpcli/internal/errors"
 	"github.com/zilliztech/woodpecker/meta"
 	"github.com/zilliztech/woodpecker/proto"
 )
@@ -511,4 +515,105 @@ func TestSegmentInspect_PagedSurveyDoesNotBlameAShorterReplica(t *testing.T) {
 	require.NotContains(t, s, "needs resyncing", "an empty page is not a missing replica")
 	require.NotContains(t, s, "No replica can read",
 		"one replica was not asked about these entries at all on this page")
+}
+
+func TestInspectCompletionSurveys(t *testing.T) {
+	empty := inspectNode{State: posOK, Source: "local_staged", StopReason: surveyStopEnd, Sealed: true, IndexUsable: true, LAC: 1}
+	short := empty
+	short.TotalBlocks = 1
+	short.Blocks = []inspectBlock{{Number: 0, Status: blockStatusOK, FirstEntryID: 0, LastEntryID: 0, LastGoodEntryID: 0, RecordsOK: 1}}
+	full := short
+	full.Blocks = []inspectBlock{short.Blocks[0], {Number: 1, Status: blockStatusOK, FirstEntryID: 1, LastEntryID: 1, LastGoodEntryID: 1, RecordsOK: 1}}
+	full.TotalBlocks = 2
+	withoutFooter := full
+	withoutFooter.Sealed = false
+	withoutFooter.LAC = -1
+	mismatch := full
+	mismatch.LAC = 0
+	bounded := full
+	bounded.StopReason = surveyStopBound
+	badIndex := full
+	badIndex.IndexUsable = false
+	hole := full
+	hole.Blocks = []inspectBlock{short.Blocks[0], {Number: 1, Status: blockStatusOK, FirstEntryID: 2, LastEntryID: 2, LastGoodEntryID: 2, RecordsOK: 1}}
+	corrupt := full
+	corrupt.Blocks = []inspectBlock{short.Blocks[0], {Number: 1, Status: "checksum_failed", FirstEntryID: 1, LastEntryID: 1, LastGoodEntryID: 1, RecordsOK: 1}}
+	missing := inspectNode{State: posUnreachable}
+	for _, tc := range []struct {
+		name     string
+		replicas []inspectNode
+		exit     int
+		finding  string
+	}{
+		{"restored original", []inspectNode{empty, full, short}, 0, "covering copies 1"},
+		{"covering node unavailable", []inspectNode{empty, missing, short}, 8, "covering copies 0"},
+		{"footer absent", []inspectNode{empty, withoutFooter, short}, 8, "candidate for same-target completion"},
+		{"conflict despite sufficient copies", []inspectNode{short, full, mismatch}, 9, "conflicting footer LAC 0"},
+		{"insufficient quorum", []inspectNode{missing, full, missing}, 8, "Matching finalizations 1"},
+		{"partial survey", []inspectNode{empty, bounded, short}, 8, "unknown surveys 1"},
+		{"broken index", []inspectNode{empty, badIndex, short}, 8, "unknown surveys 1"},
+		{"gap", []inspectNode{empty, hole, short}, 8, "covering copies 0"},
+		{"damaged block", []inspectNode{empty, corrupt, short}, 8, "covering copies 0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := range tc.replicas {
+				tc.replicas[i].Node = fmt.Sprintf("N%d", i)
+			}
+			findings, err := inspectCompletion(tc.replicas, 2, 1)
+			require.Equal(t, tc.exit, wperrors.ExitCodeFor(err))
+			require.Contains(t, strings.Join(findings, " "), tc.finding)
+		})
+	}
+	empty.LAC = -1
+	empty.Node = "node0"
+	_, err := inspectCompletion([]inspectNode{empty}, 1, -1)
+	require.NoError(t, err)
+	_, err = inspectCompletion([]inspectNode{empty, empty}, 2, -1)
+	require.Equal(t, 8, wperrors.ExitCodeFor(err), "duplicate responses cannot establish quorum")
+}
+
+func TestSegmentInspectOpenWriterTarget(t *testing.T) {
+	inspectTestGlobals(t)
+	cli := startTestEtcd(t)
+	kb := meta.NewKeyBuilder("wptest")
+	body := `{"source":"local_staged","survey":{"sealed":true,"lac":0,"index_usable":true,"total_blocks_known":1,"stop_reason":"end_of_segment","blocks":[{"block":0,"status":"ok","first_entry_id":0,"last_entry_id":0,"last_good_entry_id":0,"records_ok":1}]}}`
+	ac, members := inspectFixture(t, cli, kb, []probeAnswer{
+		{http.StatusOK, body}, {http.StatusOK, body}, {http.StatusOK, strings.Replace(body, `"lac":0,`, "", 1)},
+	})
+	key := kb.BuildSegmentInstanceKey("mylog", "3")
+	segment := &proto.SegmentMetadata{}
+	require.NoError(t, getProto(t.Context(), cli, key, segment))
+	segment.State = proto.SegmentState_Active
+	segment.LastEntryId = -1
+	data, err := pb.Marshal(segment)
+	require.NoError(t, err)
+	before, err := cli.Put(t.Context(), key, string(data))
+	require.NoError(t, err)
+
+	cmd := newSegmentInspectCommand()
+	require.NoError(t, cmd.Flags().Set("target-lac", "0"))
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	Globals.Output = "json"
+	err = runSegmentInspect(cmd, cli, kb, ac, members, "mylog", 3, 0, 0)
+	require.Equal(t, 8, wperrors.ExitCodeFor(err))
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal(out.Bytes(), &payload))
+	require.Equal(t, float64(0), payload["target_lac"])
+	require.Equal(t, float64(2), payload["ack_quorum"])
+	require.Contains(t, out.String(), "Matching finalizations 2, covering copies 2, unknown surveys 1")
+	require.NotContains(t, out.String(), "skip")
+	after, err := cli.Get(t.Context(), key)
+	require.NoError(t, err)
+	require.Equal(t, before.Header.Revision, after.Kvs[0].ModRevision)
+}
+
+func TestSegmentInspectInvalidTargetOptions(t *testing.T) {
+	for _, args := range [][]string{{"--target-lac=-2"}, {"--target-lac=0", "--from-block=1"}} {
+		cmd := newSegmentInspectCommand()
+		cmd.SetArgs(append([]string{"mylog", "3"}, args...))
+		cmd.SilenceUsage = true
+		cmd.SilenceErrors = true
+		require.Equal(t, 2, wperrors.ExitCodeFor(cmd.Execute()))
+	}
 }
