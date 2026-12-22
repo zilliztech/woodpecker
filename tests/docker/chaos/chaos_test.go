@@ -69,11 +69,12 @@ func verifyEntryOrder(t *testing.T, msgs []*log.LogMessage) {
 	}
 }
 
-// newChaosCluster creates a ChaosCluster for use in chaos tests.
-// It does NOT call Up/Down — that is managed by TestMain or run_chaos_tests.sh.
+// The suite shares a cluster. A previous test's cleanup may have just restarted a node.
 func newChaosCluster(t *testing.T) *ChaosCluster {
 	t.Helper()
-	return NewChaosCluster(t)
+	cluster := NewChaosCluster(t)
+	cluster.WaitForWoodpeckerReady(t, readinessTimeout)
+	return cluster
 }
 
 // --- Chaos Test Cases ---
@@ -294,6 +295,7 @@ func TestChaos_DoubleNodeKill_WriteBlocksAndRecovers(t *testing.T) {
 	t.Log("Restarted woodpecker-node1 (now 3 of 4 alive)")
 
 	cluster.WaitForHealthy(t, "woodpecker-node1", 60*time.Second)
+	// Node 2 stays down while we verify recovery with only three nodes.
 	time.Sleep(15 * time.Second) // gossip convergence
 
 	// Create fresh client with new gRPC connections
@@ -364,7 +366,7 @@ func TestChaos_NodeRestart_RecoveryMode(t *testing.T) {
 
 	// Wait for the node to rejoin the cluster
 	cluster.WaitForHealthy(t, "woodpecker-node1", 60*time.Second)
-	time.Sleep(10 * time.Second) // Allow gossip convergence
+	cluster.WaitForWoodpeckerReady(t, readinessTimeout)
 
 	// Phase 2: Close old writer, create new one (triggers segment rolling for recovery)
 	_ = writer.Close(ctx)
@@ -448,7 +450,7 @@ func TestChaos_RollingRestart(t *testing.T) {
 
 		// Wait for node to rejoin
 		cluster.WaitForHealthy(t, node.ContainerName, 60*time.Second)
-		time.Sleep(10 * time.Second) // gossip convergence
+		cluster.WaitForWoodpeckerReady(t, readinessTimeout)
 
 		// Open new writer and write more entries
 		logHandle2, err := client.OpenLog(ctx, logName)
@@ -535,7 +537,7 @@ func TestChaos_FullClusterRestart_DataDurability(t *testing.T) {
 	t.Log("All Woodpecker nodes restarted")
 
 	// Wait for cluster to recover
-	cluster.WaitForClusterReady(t, 120*time.Second)
+	cluster.WaitForWoodpeckerReady(t, 120*time.Second)
 
 	// Create a new client (with auto-cleanup) and read the data
 	client2, _ := cluster.NewClient(t, ctx)
@@ -624,7 +626,7 @@ func TestChaos_NetworkPartition_SingleNode(t *testing.T) {
 	cluster.StartNode(t, "woodpecker-node1")
 	t.Log("Partition healed: restarted woodpecker-node1")
 	cluster.WaitForHealthy(t, "woodpecker-node1", 60*time.Second)
-	time.Sleep(15 * time.Second) // gossip convergence
+	cluster.WaitForWoodpeckerReady(t, readinessTimeout)
 
 	// Close writer2 now that all nodes are alive (fencing succeeds)
 	err = writer2.Close(ctx)
@@ -765,7 +767,7 @@ func TestChaos_NetworkPartition_TwoNodes(t *testing.T) {
 	// Wait for nodes to be healthy and gossip to converge
 	cluster.WaitForHealthy(t, "woodpecker-node1", 60*time.Second)
 	cluster.WaitForHealthy(t, "woodpecker-node2", 60*time.Second)
-	time.Sleep(15 * time.Second) // gossip convergence
+	cluster.WaitForWoodpeckerReady(t, readinessTimeout)
 
 	// Create fresh client for recovery
 	client2, _ := cluster.NewClient(t, ctx)
