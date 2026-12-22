@@ -57,6 +57,10 @@ func (wait quorumWaitPolicy) canReturnEarly(q *proto.QuorumInfo) bool {
 func recoveryErrorResult(err error) string {
 	wpCode, rpcCode := werr.Code(err), status.Code(err)
 	switch {
+	case wpCode == werr.ErrSegmentNoQualifiedReplica.Code():
+		return "no_coverage"
+	case wpCode == werr.ErrInvalidLACAlignment.Code():
+		return "invalid_lac"
 	case wpCode == werr.ErrTimeoutError.Code() || rpcCode == codes.DeadlineExceeded:
 		return "deadline_exceeded"
 	case wpCode == werr.ErrCancelError.Code() || rpcCode == codes.Canceled:

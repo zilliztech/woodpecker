@@ -1,0 +1,234 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package segment
+
+import (
+	"context"
+	"errors"
+	"net/url"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/server/v3/embed"
+	"go.etcd.io/etcd/server/v3/etcdserver/api/v3client"
+
+	"github.com/zilliztech/woodpecker/common/config"
+	"github.com/zilliztech/woodpecker/common/werr"
+	"github.com/zilliztech/woodpecker/meta"
+	"github.com/zilliztech/woodpecker/mocks/mocks_meta"
+	"github.com/zilliztech/woodpecker/mocks/mocks_objectstorage"
+	"github.com/zilliztech/woodpecker/proto"
+	"github.com/zilliztech/woodpecker/server/storage/stagedstorage"
+)
+
+func newCompletionMetadata(t *testing.T, cfg *config.Configuration) meta.MetadataProvider {
+	t.Helper()
+	u := url.URL{Scheme: "http", Host: "127.0.0.1:0"}
+	ec := embed.NewConfig()
+	ec.Dir, ec.LogLevel = t.TempDir(), "error"
+	ec.ListenClientUrls, ec.AdvertiseClientUrls = []url.URL{u}, []url.URL{u}
+	ec.ListenPeerUrls, ec.AdvertisePeerUrls = []url.URL{u}, []url.URL{u}
+	ec.InitialCluster = ec.Name + "=" + u.String()
+	server, err := embed.StartEtcd(ec)
+	require.NoError(t, err)
+	t.Cleanup(server.Close)
+	select {
+	case <-server.Server.ReadyNotify():
+	case <-time.After(10 * time.Second):
+		t.Fatal("test etcd did not become ready")
+	}
+	cli := v3client.New(server.Server)
+	t.Cleanup(func() { _ = cli.Close() })
+	md := meta.NewMetadataProvider(t.Context(), cli, cfg)
+	require.NoError(t, md.InitIfNecessary(t.Context()))
+	require.NoError(t, md.CreateLog(t.Context(), "testLog"))
+	return md
+}
+
+func TestCompletionTargetSurvivesReopen(t *testing.T) {
+	ctx := t.Context()
+	cfg, err := config.NewConfiguration()
+	require.NoError(t, err)
+	cfg.Woodpecker.Storage.Type = "service"
+	cfg.Woodpecker.Storage.RootPath = os.TempDir()
+	md := newCompletionMetadata(t, cfg)
+	store := mocks_objectstorage.NewObjectStorage(t)
+	var clients []*quorumFastClient
+	dirs := []string{t.TempDir(), t.TempDir(), t.TempDir()}
+	var writers []*stagedstorage.StagedFileWriter
+	for i, tail := range []int64{-1, 1, 0} {
+		w, err := stagedstorage.NewStagedFileWriter(ctx, "bucket", "root", dirs[i], 1, 0, store, cfg)
+		require.NoError(t, err)
+		defer w.Close(ctx)
+		writers = append(writers, w)
+		for id := int64(0); id <= tail; id++ {
+			_, err := w.WriteDataAsync(ctx, id, []byte("entry"), nil)
+			require.NoError(t, err)
+		}
+		clients = append(clients, &quorumFastClient{fence: w.Fence, complete: w.Finalize})
+	}
+	// Only [1, 0] answer Fence. The only covering replica goes offline
+	// before Complete. Both shorter replicas now have immutable footers.
+	clients[0].fence = func(ctx context.Context) (int64, error) {
+		_, _ = writers[0].Fence(ctx)
+		return -1, errors.New("fence reply lost")
+	}
+	clients[1].complete = func(context.Context, int64) (int64, error) {
+		return -1, errors.New("offline")
+	}
+	h, q := newQuorumFastHandle(clients, "service")
+	initial := &meta.SegmentMeta{Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Active, LastEntryId: -1, Quorum: q}}
+	require.NoError(t, md.StoreSegmentMetadata(ctx, "testLog", 1, initial))
+	first := NewSegmentHandle(ctx, 1, "testLog", initial, md, h.ClientPool, cfg, false, nil)
+	_, err = first.FenceAndComplete(ctx)
+	require.ErrorIs(t, err, werr.ErrSegmentNoQualifiedReplica)
+	active, err := md.GetSegmentMetadata(ctx, "testLog", 0)
+	require.NoError(t, err)
+	require.Equal(t, proto.SegmentState_Active, active.Metadata.State)
+	require.EqualValues(t, -1, active.Metadata.LastEntryId)
+	require.EqualValues(t, 1, active.Metadata.GetCompletionTargetLac())
+	for _, i := range []int{0, 2} {
+		require.NotNil(t, writers[i].GetRecoveredFooter())
+		require.EqualValues(t, 1, writers[i].GetRecoveredFooter().LAC)
+	}
+
+	// Restart the covering replica from its local data. All three Fence
+	// replies now select 0, but retrying at 0 would split the footers.
+	require.NoError(t, writers[1].Close(ctx))
+	recovered, err := stagedstorage.NewStagedFileWriterWithMode(ctx, "bucket", "root", dirs[1], 1, 0, store, cfg, true)
+	require.NoError(t, err)
+	defer recovered.Close(ctx)
+	fresh, _ := newQuorumFastHandle([]*quorumFastClient{
+		{fence: writers[0].Fence, complete: writers[0].Finalize},
+		{fence: recovered.Fence, complete: recovered.Finalize},
+		{fence: writers[2].Fence, complete: writers[2].Finalize},
+	}, "service")
+	second := NewSegmentHandle(ctx, 1, "testLog", active, md, fresh.ClientPool, cfg, false, nil)
+	lac, err := second.FenceAndComplete(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, lac)
+	require.NotNil(t, recovered.GetRecoveredFooter())
+	require.EqualValues(t, 1, recovered.GetRecoveredFooter().LAC)
+	completed, err := md.GetSegmentMetadata(ctx, "testLog", 0)
+	require.NoError(t, err)
+	require.Equal(t, proto.SegmentState_Completed, completed.Metadata.State)
+	require.EqualValues(t, 1, completed.Metadata.LastEntryId)
+	require.Nil(t, completed.Metadata.CompletionTargetLac)
+}
+
+func TestCompletionManagerPublishesPinnedEmptySegment(t *testing.T) {
+	s, c := newTestSegmentForCompletion(t)
+	s.cfg.Woodpecker.Storage.Type = "service"
+	md := mocks_meta.NewMetadataProvider(t)
+	s.metadata = md
+	expectCompletionTarget(md, s, -1)
+	c.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, s.logId, s.segmentId).Return(-1, nil).Once()
+	c.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, s.logId, s.segmentId, int64(-1)).Return(-1, nil).Once()
+	md.EXPECT().UpdateSegmentMetadata(mock.Anything, s.logName, s.logId, mock.MatchedBy(func(m *meta.SegmentMeta) bool {
+		return m.Revision == 2 && m.Metadata.State == proto.SegmentState_Completed && m.Metadata.LastEntryId == -1 && m.Metadata.CompletionTargetLac == nil
+	}), proto.SegmentState_Active).Return(nil).Once()
+	s.completionMgr.TriggerCompletion()
+	require.NoError(t, s.completionMgr.WaitForCompletion())
+	require.Equal(t, proto.SegmentState_Completed, s.segmentMetaCache.Load().Metadata.State)
+}
+
+// Simulate a lost reply after a successful CAS. A stale retry now sees a
+// higher Fence result and must adopt the existing decision before Complete.
+func TestCompletionTargetLostReply(t *testing.T) {
+	ctx := t.Context()
+	md := mocks_meta.NewMetadataProvider(t)
+	targets := make(chan int64, 3)
+	var clients []*quorumFastClient
+	for _, tail := range []int64{-1, 0, 1} {
+		clients = append(clients, &quorumFastClient{
+			fence: func(context.Context) (int64, error) { return tail, nil },
+			complete: func(_ context.Context, lac int64) (int64, error) {
+				targets <- lac
+				return tail, nil
+			},
+		})
+	}
+	h, q := newQuorumFastHandle(clients, "service")
+	h.metadata, h.quorumInfo = md, q
+	initial := &meta.SegmentMeta{Revision: 1, Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Active, LastEntryId: -1, Quorum: q}}
+	h.segmentMetaCache.Store(initial)
+	winner := &meta.SegmentMeta{Revision: 2, Metadata: initial.Metadata.CloneVT()}
+	zero := int64(0)
+	winner.Metadata.CompletionTargetLac = &zero
+	md.EXPECT().UpdateSegmentMetadata(mock.Anything, h.logName, h.logId, mock.Anything, proto.SegmentState_Active).
+		Return(context.DeadlineExceeded).Once()
+	_, err := h.FenceAndComplete(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Nil(t, initial.Metadata.CompletionTargetLac)
+	require.EqualValues(t, -1, h.confirmedLAC())
+	require.Empty(t, targets)
+	clients[0].fence = func(context.Context) (int64, error) { return -1, errors.New("offline") }
+	md.EXPECT().UpdateSegmentMetadata(mock.Anything, h.logName, h.logId, mock.Anything, proto.SegmentState_Active).
+		Return(werr.ErrMetadataRevisionInvalid).Once()
+	md.EXPECT().GetSegmentMetadata(mock.Anything, h.logName, h.segmentId).Return(winner, nil).Once()
+	lac, err := h.Complete(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 0, lac)
+	require.Equal(t, winner.Revision, h.segmentMetaCache.Load().Revision)
+	require.Len(t, targets, 3)
+	for range clients {
+		require.EqualValues(t, 0, <-targets)
+	}
+}
+
+func TestCompletionTargetFailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		state     proto.SegmentState
+		confirmed int64
+		want      error
+	}{
+		{"concurrent completion", proto.SegmentState_Completed, -1, werr.ErrMetadataRevisionInvalid},
+		{"target behind confirmed entries", proto.SegmentState_Active, 1, werr.ErrInvalidLACAlignment},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &quorumFastClient{
+				fence: func(context.Context) (int64, error) { return 1, nil },
+				complete: func(context.Context, int64) (int64, error) {
+					t.Error("unexpected Complete after a conflicting decision")
+					return -1, errors.New("unexpected Complete")
+				},
+			}
+			h, q := newQuorumFastHandle([]*quorumFastClient{c}, "service")
+			md := mocks_meta.NewMetadataProvider(t)
+			h.metadata, h.quorumInfo = md, q
+			h.finalLAC.Store(tc.confirmed)
+			initial := &meta.SegmentMeta{Revision: 1, Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Active, LastEntryId: -1, Quorum: q}}
+			h.segmentMetaCache.Store(initial)
+			winner := &meta.SegmentMeta{Revision: 2, Metadata: initial.Metadata.CloneVT()}
+			winner.Metadata.State = tc.state
+			if tc.state == proto.SegmentState_Active {
+				zero := int64(0)
+				winner.Metadata.CompletionTargetLac = &zero
+			}
+			md.EXPECT().UpdateSegmentMetadata(mock.Anything, h.logName, h.logId, mock.Anything, proto.SegmentState_Active).
+				Return(werr.ErrMetadataRevisionInvalid).Once()
+			md.EXPECT().GetSegmentMetadata(mock.Anything, h.logName, h.segmentId).Return(winner, nil).Once()
+			_, err := h.FenceAndComplete(t.Context())
+			require.ErrorIs(t, err, tc.want)
+			require.Equal(t, tc.confirmed, h.confirmedLAC())
+		})
+	}
+}

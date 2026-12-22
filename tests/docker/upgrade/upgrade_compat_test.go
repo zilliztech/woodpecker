@@ -87,9 +87,9 @@ func deterministicPayload(i int) []byte {
 //	B. Ensure baseline image present (already-local, pull, or skip).
 //	C. Start the v0.1.30 cluster; assert /admin/log-health is 404 (soft proof the
 //	   baseline is genuinely v0.1.30).
-//	D. Write a deterministic dataset (>=2 segments); record an in-memory manifest.
+//	D. Close a deterministic dataset and leave legacy and pinned segments Active.
 //	E. Stop nodes, swap WOODPECKER_IMAGE -> target, RecreateAllNodes.
-//	F. Verify: pre-upgrade data byte/CRC/(SegmentId,EntryId) identical; continued
+//	F. Recover Active segments, verify pre-upgrade data byte/CRC/(SegmentId,EntryId) identical; continued
 //	   read+write with monotonic IDs + segment roll; LAC >= recorded; quorum read
 //	   with node4 absent; recovery (4 nodes + /healthz 200 + membership converges);
 //	   /admin/log-health 200 (hard).
@@ -186,6 +186,12 @@ func TestUpgradeCompat_ServiceMode(t *testing.T) {
 	t.Logf("Wrote %d entries across %d segments; last id seg=%d entry=%d",
 		len(snapshots), len(segmentsSeen), lastPreUpgradeID.segmentID, lastPreUpgradeID.entryID)
 
+	// Prepare every fixture before the swap, even for a filtered recovery subtest.
+	legacy := buildLegacyClient(t)
+	for _, tc := range upgradeSegments {
+		tc.prepare(t, cluster, wpClient, legacy)
+	}
+
 	// Drop the pre-upgrade client before the swap (servers are about to restart).
 	// Best-effort: closing the client/etcd as the cluster winds down can surface a
 	// benign "context canceled"; the post-upgrade phase opens a fresh client anyway.
@@ -213,6 +219,12 @@ func TestUpgradeCompat_ServiceMode(t *testing.T) {
 		_ = wpClient2.Close(ctx)
 		_ = etcdCli2.Close()
 	}()
+
+	for _, tc := range upgradeSegments {
+		t.Run("recover-"+tc.name, func(t *testing.T) {
+			tc.verify(t, wpClient2)
+		})
+	}
 
 	logHandle2, err := wpClient2.OpenLog(ctx, upgradeLogName)
 	require.NoError(t, err, "OpenLog post-upgrade")

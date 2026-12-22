@@ -472,7 +472,7 @@ func TestCompleteQuorumWithoutCoverageWaitsForLastOutcome(t *testing.T) {
 		replyAfter time.Duration
 		wantErr    error
 	}{
-		{"last replica returns an error", time.Second, nil},
+		{"last replica returns an error", time.Second, werr.ErrSegmentNoQualifiedReplica},
 		{"caller deadline expires first", time.Minute, context.DeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -493,6 +493,111 @@ func TestCompleteQuorumWithoutCoverageWaitsForLastOutcome(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 				defer cancel()
 				require.ErrorIs(t, h.completeSegmentQuorum(ctx, q, 100, returnOnSafeQuorum), tc.wantErr)
+			})
+		})
+	}
+}
+
+func TestCompleteQuorumReportsCoverageAndAlignmentSeparately(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		check := trackRecoveryMetrics(t)
+		short := &quorumFastClient{complete: func(context.Context, int64) (int64, error) { return 0, nil }}
+		mismatch := &quorumFastClient{complete: func(context.Context, int64) (int64, error) {
+			return 1, werr.ErrInvalidLACAlignment.WithCauseErrMsg("already finalized at 0")
+		}}
+		h, q := newQuorumFastHandle([]*quorumFastClient{short, short, mismatch}, "service")
+		require.ErrorIs(t, h.completeSegmentQuorum(t.Context(), q, 1, returnOnSafeQuorum), werr.ErrSegmentNoQualifiedReplica)
+		check(map[string]recoveryObservation{
+			"quorum/complete/no_coverage": {1, 0},
+			"task/complete/success":       {2, 0},
+			"task/complete/invalid_lac":   {1, 0},
+		})
+	})
+}
+
+func expectCompletionTarget(md *mocks_meta.MetadataProvider, h *segmentHandleImpl, target int64) {
+	md.EXPECT().UpdateSegmentMetadata(mock.Anything, h.logName, h.logId, mock.MatchedBy(func(m *meta.SegmentMeta) bool {
+		return m.Metadata.State == proto.SegmentState_Active && m.Metadata.LastEntryId == -1 &&
+			m.Metadata.CompletionTime == 0 && m.Metadata.CompletionTargetLac != nil && *m.Metadata.CompletionTargetLac == target
+	}), proto.SegmentState_Active).Run(func(_ context.Context, _ string, _ int64, m *meta.SegmentMeta, _ proto.SegmentState) {
+		m.Revision = 2
+	}).Return(nil).Once()
+}
+
+func TestFenceAndCompleteRetriesMissingCoverageAtFixedTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		attempts int
+		wantErr  error
+	}{
+		{"covering reply lost once", 2, nil},
+		{"covering replica stays unavailable", 3, werr.ErrSegmentNoQualifiedReplica},
+		{"caller deadline during retry delay", 1, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const target int64 = 1
+				var fences [3]int
+				var targets [3][]int64
+				var clients []*quorumFastClient
+				for i, tail := range []int64{-1, 1, 0} {
+					clients = append(clients, &quorumFastClient{
+						fence: func(context.Context) (int64, error) {
+							fences[i]++
+							if i == 0 {
+								return -1, errors.New("fence reply lost")
+							}
+							return tail, nil
+						},
+						complete: func(_ context.Context, lac int64) (int64, error) {
+							targets[i] = append(targets[i], lac)
+							if i == 1 && (tc.wantErr != nil || len(targets[i]) == 1) {
+								return -1, errors.New("complete reply lost")
+							}
+							return tail, nil
+						},
+					})
+				}
+				h, q := newQuorumFastHandle(clients, "service")
+				h.quorumInfo = q
+				md := mocks_meta.NewMetadataProvider(t)
+				h.metadata = md
+				h.segmentMetaCache.Store(&meta.SegmentMeta{Revision: 1, Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Active, LastEntryId: -1, Quorum: q}})
+				expectCompletionTarget(md, h, target)
+				if tc.wantErr == nil {
+					md.EXPECT().UpdateSegmentMetadata(mock.Anything, h.logName, h.logId, mock.MatchedBy(func(m *meta.SegmentMeta) bool {
+						return m.Revision == 2 && m.Metadata.State == proto.SegmentState_Completed && m.Metadata.LastEntryId == target && m.Metadata.CompletionTargetLac == nil
+					}), proto.SegmentState_Active).Return(nil).Once()
+					md.EXPECT().GetSegmentMetadata(mock.Anything, h.logName, h.segmentId).Return(
+						&meta.SegmentMeta{Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Completed, LastEntryId: target, Quorum: q}}, nil).Once()
+				}
+				ctx := t.Context()
+				if tc.wantErr == context.DeadlineExceeded {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, time.Millisecond)
+					defer cancel()
+				}
+				lac, err := h.FenceAndComplete(ctx)
+				synctest.Wait()
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Equal(t, [3]int{1, 1, 1}, fences)
+				for _, calls := range targets {
+					require.Len(t, calls, tc.attempts)
+					for _, got := range calls {
+						require.Equal(t, target, got)
+					}
+				}
+				if tc.wantErr != nil {
+					require.EqualValues(t, -1, lac)
+					require.EqualValues(t, -1, h.confirmedLAC())
+					require.Equal(t, proto.SegmentState_Active, h.segmentMetaCache.Load().Metadata.State)
+					require.Equal(t, target, h.segmentMetaCache.Load().Metadata.GetCompletionTargetLac())
+					require.False(t, h.fencedState.Load())
+					return
+				}
+				require.Equal(t, target, lac)
+				require.Equal(t, target, h.confirmedLAC())
+				require.Equal(t, proto.SegmentState_Completed, h.segmentMetaCache.Load().Metadata.State)
 			})
 		})
 	}
@@ -546,6 +651,11 @@ func TestCompleteQuorumSingleEmbeddedReplica(t *testing.T) {
 				err := h.completeSegmentQuorum(t.Context(), q, target, returnOnSafeQuorum)
 				if tc.err != nil {
 					require.True(t, werr.ErrAppendOpQuorumFailed.Is(err))
+					require.EqualValues(t, -1, h.confirmedLAC())
+					return
+				}
+				if tc.tail < target {
+					require.ErrorIs(t, err, werr.ErrSegmentNoQualifiedReplica)
 					require.EqualValues(t, -1, h.confirmedLAC())
 					return
 				}
@@ -640,7 +750,8 @@ func TestRecoverySlowReplicaFencesBeforeCompleting(t *testing.T) {
 		h.quorumInfo = q
 		md := mocks_meta.NewMetadataProvider(t)
 		h.metadata = md
-		h.segmentMetaCache.Store(&meta.SegmentMeta{Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Active, Quorum: q}})
+		h.segmentMetaCache.Store(&meta.SegmentMeta{Revision: 1, Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Active, LastEntryId: -1, Quorum: q}})
+		expectCompletionTarget(md, h, tail)
 		md.EXPECT().UpdateSegmentMetadata(mock.Anything, h.logName, h.logId, mock.Anything, proto.SegmentState_Active).Return(nil).Once()
 		md.EXPECT().GetSegmentMetadata(mock.Anything, h.logName, h.segmentId).Return(
 			&meta.SegmentMeta{Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Completed, LastEntryId: tail, Quorum: q}}, nil).Once()
