@@ -655,6 +655,7 @@ func TestDataCorruptionService_TruncateReclaimsDamagedSegment(t *testing.T) {
 	)
 	rootPath := t.TempDir()
 	cfg := corruptionE2EConfig(t)
+	cfg.Woodpecker.Logstore.RetentionPolicy.TTL = 0
 
 	cluster, cfg, _, seeds := utils.StartMiniClusterWithCfg(t, clusterSize, rootPath, cfg)
 	cfg.Woodpecker.Client.Quorum.SetBufferPoolSeeds(0, seeds)
@@ -681,9 +682,9 @@ func TestDataCorruptionService_TruncateReclaimsDamagedSegment(t *testing.T) {
 	require.NoError(t, err)
 	nodes := quorumNodeIndexes(t, cluster, quorumInfo.Nodes)
 
-	require.NoError(t, logHandle.CompleteAllActiveSegmentIfExists(ctx))
-	requireCompactedCleanupSegmentState(t, ctx, logHandle, segID, proto.SegmentState_Completed, 45*time.Second)
+	// Close stops the setup auditor before completing the segment.
 	require.NoError(t, logWriter.Close(ctx))
+	requireCompactedCleanupSegmentState(t, ctx, logHandle, segID, proto.SegmentState_Completed, 45*time.Second)
 
 	// Damage all replicas so the segment cannot be read or sealed.
 	for _, nodeIndex := range nodes {
@@ -696,6 +697,13 @@ func TestDataCorruptionService_TruncateReclaimsDamagedSegment(t *testing.T) {
 		require.NoError(t, err)
 		restartCorruptionNode(t, cluster, nodeIndex)
 	}
+
+	logHandle, err = wpClient.OpenLog(ctx, logName)
+	require.NoError(t, err)
+	defer logHandle.Close(ctx)
+	damaged, err := logHandle.GetExistsReadonlySegmentHandle(ctx, segID)
+	require.NoError(t, err)
+	require.Error(t, damaged.Compact(ctx), "the damaged segment cannot seal")
 
 	// Truncate past the damaged range: Completed segments are valid truncate targets.
 	truncatePoint := &log.LogMessageId{SegmentId: segID, EntryId: entries - 1}
@@ -719,6 +727,25 @@ func TestDataCorruptionService_TruncateReclaimsDamagedSegment(t *testing.T) {
 	require.NoError(t, readErr)
 	require.Equal(t, next.LogMessageId, msg.Id)
 	require.Equal(t, []byte("after-truncate"), msg.Payload)
+
+	// Moving the frontier into the next segment makes the unsealed predecessor
+	// eligible immediately at TTL zero. A live reader still pins it until close.
+	pinned, err := logHandle.OpenLogReader(ctx, truncatePoint, "pinned")
+	require.NoError(t, err)
+	require.NoError(t, logHandle.Truncate(ctx, next.LogMessageId))
+	requireCompactedCleanupSegmentState(t, ctx, logHandle, segID, proto.SegmentState_Truncated, 15*time.Second)
+	status, err := logHandle.GetMetadataProvider().GetSegmentCleanupStatus(ctx, logHandle.GetId(), segID)
+	require.NoError(t, err)
+	require.Nil(t, status, "GC must not start while the segment is pinned")
+	require.NoError(t, pinned.Close(ctx))
+
+	require.Eventually(t, func() bool {
+		segments, err := logHandle.GetSegments(ctx)
+		return err == nil && segments[segID] == nil && segments[next.LogMessageId.SegmentId] != nil
+	}, 30*time.Second, 200*time.Millisecond, "GC must reclaim the unsealed segment and keep the frontier")
+	for _, node := range nodes {
+		require.NoFileExists(t, corruptionDataLogPath(cluster, cfg, node, logHandle.GetId(), segID))
+	}
 }
 
 // TestDataCorruptionService_Completed_TwoReplicasDamaged covers A2a: a Completed segment

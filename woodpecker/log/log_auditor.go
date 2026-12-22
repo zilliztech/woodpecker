@@ -263,7 +263,17 @@ func publishSegmentsSnapshot(segsCh chan map[int64]*meta.SegmentMeta, segs map[i
 	}
 }
 
-// collectTruncatedSegments returns the ids of Truncated segments eligible for cleanup.
+// Use one cutoff per pass for both segment truncation and GC. A segment
+// becomes eligible exactly one TTL after its most recent lifecycle event.
+func retentionCutoffMs(ttlSeconds int) int64 {
+	return time.Now().UnixMilli() - int64(ttlSeconds)*1000
+}
+
+func withinRetention(md *proto.SegmentMetadata, cutoffMs int64) bool {
+	return max(md.CreateTime, md.CompletionTime, md.SealedTime) > cutoffMs
+}
+
+// collectTruncatedSegments returns the ids of Truncated segments to check for cleanup.
 func collectTruncatedSegments(segs map[int64]*meta.SegmentMeta) []int64 {
 	truncated := make([]int64, 0)
 	for _, seg := range segs {

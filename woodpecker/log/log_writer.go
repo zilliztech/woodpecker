@@ -570,7 +570,7 @@ func (l *logWriterImpl) cleanupTruncatedSegmentsIfNecessary(ctx context.Context)
 	truncatedSegmentCount := 0
 	readerProtectedCount := 0
 	ttlProtectedCount := 0
-	ttlCutoffMs := time.Now().UnixMilli() - int64(l.cfg.Woodpecker.Logstore.RetentionPolicy.TTL*1000)
+	ttlCutoffMs := retentionCutoffMs(l.cfg.Woodpecker.Logstore.RetentionPolicy.TTL)
 
 	for segId, segMeta := range segments {
 		// Only consider segments that are truncated
@@ -589,15 +589,7 @@ func (l *logWriterImpl) cleanupTruncatedSegmentsIfNecessary(ctx context.Context)
 			continue
 		}
 
-		// Skip segments that are still within ttl protection
-		lastActiveTime := segMeta.Metadata.CreateTime
-		if segMeta.Metadata.CompletionTime > lastActiveTime {
-			lastActiveTime = segMeta.Metadata.CompletionTime
-		}
-		if segMeta.Metadata.SealedTime > lastActiveTime {
-			lastActiveTime = segMeta.Metadata.SealedTime
-		}
-		if lastActiveTime > ttlCutoffMs {
+		if withinRetention(segMeta.Metadata, ttlCutoffMs) {
 			ttlProtectedCount++
 			continue
 		}

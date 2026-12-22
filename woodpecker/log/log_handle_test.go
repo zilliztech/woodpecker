@@ -1761,6 +1761,50 @@ func TestLogHandle_CheckAndSetSegmentTruncatedIfNeed(t *testing.T) {
 	})
 }
 
+func TestLogHandle_CheckAndSetSegmentTruncatedIfNeed_Retention(t *testing.T) {
+	for _, mode := range []string{"service", "local", "minio"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h, md := createMockLogHandle(t)
+				h.cfg.Woodpecker.Storage.Type = mode
+				h.cfg.Woodpecker.Logstore.RetentionPolicy.TTL = 2
+				segs := truncationAuditSegments()
+				now := time.Now().UnixMilli()
+				// Segment 1 never compacts. Segment 3 sealed after its completion TTL.
+				segs[1].Metadata.CreateTime = now - 5000
+				segs[1].Metadata.CompletionTime = now - 1000
+				segs[3].Metadata.CreateTime = now - 5000
+				segs[3].Metadata.CompletionTime = now - 4000
+				segs[3].Metadata.SealedTime = now
+				md.EXPECT().GetLogMeta(mock.Anything, h.Name).Return(&meta.LogMeta{
+					Metadata: &proto.LogMeta{TruncatedSegmentId: 4, TruncatedEntryId: 0},
+				}, nil)
+				md.EXPECT().GetAllSegmentMetadata(mock.Anything, h.Name).Return(segs, nil)
+				var truncated []int64
+				md.EXPECT().UpdateSegmentMetadata(mock.Anything, h.Name, h.Id, mock.Anything, mock.Anything).
+					RunAndReturn(func(_ context.Context, _ string, _ int64, seg *meta.SegmentMeta, _ proto.SegmentState) error {
+						require.Equal(t, proto.SegmentState_Truncated, seg.Metadata.State)
+						truncated = append(truncated, seg.Metadata.SegNo)
+						return nil
+					}).Twice()
+
+				require.NoError(t, h.CheckAndSetSegmentTruncatedIfNeed(t.Context()))
+				if mode != "service" {
+					require.ElementsMatch(t, []int64{1, 3}, truncated)
+					return
+				}
+				require.Empty(t, truncated)
+				time.Sleep(time.Second)
+				require.NoError(t, h.CheckAndSetSegmentTruncatedIfNeed(t.Context()))
+				require.Equal(t, []int64{1}, truncated)
+				time.Sleep(time.Second)
+				require.NoError(t, h.CheckAndSetSegmentTruncatedIfNeed(t.Context()))
+				require.Equal(t, []int64{1, 3}, truncated)
+			})
+		})
+	}
+}
+
 // TestLogHandle_GetRecoverableSegmentHandle tests getting recoverable segment handles
 func TestLogHandle_GetRecoverableSegmentHandle(t *testing.T) {
 	t.Run("SegmentNotFound", func(t *testing.T) {

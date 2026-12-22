@@ -557,8 +557,10 @@ A union of readable ranges across replicas is not proof of one complete compacta
 
 The auditor tries Completed segments oldest first. **A segment failure is logged and skipped**,
 so later segments can still compact in the same pass. Count/time budgets and cancellation
-can defer later work, and a bad early segment can spend that budget. Once the application
-marks it Truncated, the next auditor pass excludes it from Completed candidates entirely.
+can defer later work, and a bad early segment can spend that budget. In service mode,
+the auditor keeps trying after the logical truncation point passes the segment.
+At [retention expiry](../../compacted_file_cleanup.md#when-truncation-overtakes-compaction)
+it can mark the segment Truncated and stop retrying even if compaction never succeeded.
 The application logs `segmentsProcessed`, `segmentsCompacted`, `segmentsFailed` and
 `segmentsDeferred`; inspect segment states as well as frontiers, since later successful
 compaction does not establish that all earlier segments are sealed.

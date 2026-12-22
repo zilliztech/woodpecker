@@ -10,9 +10,24 @@ Applies to **service (staged) storage mode**: nodes stage writes in a local
 `data.log`, and compaction later uploads merged blocks (`m_N.blk`) plus a `footer.blk`
 (written **last** — the durability commit point) to object storage.
 
+## When truncation overtakes compaction
+
+`LogHandle.Truncate` advances the logical truncation point immediately. For segments
+strictly before that point, the service-mode auditor keeps retrying compaction of
+`Completed` segments and distributing compacted marks for `Sealed` segments during
+retention. This lets nodes drop the local `data.log` while readers can still use
+the copy in object storage.
+
+The retention clock starts at the latest of creation, completion and sealing.
+When `woodpecker.logstore.retentionPolicy.ttl` (default 72 hours) expires, the auditor
+can mark either state `Truncated`, even if compaction never succeeded. Truncate GC
+still waits for readers to move past the segment. Segments already marked
+`Truncated` follow the existing GC path.
+
 ## The two invariants
 
-Everything below is built around two rules; any change must preserve both.
+These rules apply to compacted-file cleanup while the segment is retained.
+Truncate GC and log deletion can remove the segment entirely.
 
 1. **Never delete a local `data.log` without a confirmed compacted footer.** The one
    place that deletes it requires a `StatObject` HEAD on `footer.blk`: performed immediately
