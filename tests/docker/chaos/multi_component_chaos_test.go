@@ -87,7 +87,7 @@ func TestChaos_Multi_ServerCrashPlusMinIODown(t *testing.T) {
 	cluster.StartNode(t, "woodpecker-node1")
 	t.Log("woodpecker-node1 restarted")
 	cluster.WaitForHealthy(t, "woodpecker-node1", 60*time.Second)
-	time.Sleep(15 * time.Second)
+	cluster.WaitForWoodpeckerReady(t, readinessTimeout)
 
 	// Fresh client: verify data and write more
 	client2, _ := cluster.NewClient(t, ctx)
@@ -177,7 +177,7 @@ func TestChaos_Multi_EtcdDownThenServerRestart(t *testing.T) {
 
 	// Wait for server to fully recover
 	cluster.WaitForHealthy(t, "woodpecker-node1", 60*time.Second)
-	time.Sleep(10 * time.Second)
+	cluster.WaitForWoodpeckerReady(t, readinessTimeout)
 
 	// Fresh client: verify system is functional
 	client2, _ := cluster.NewClient(t, ctx)
@@ -249,7 +249,7 @@ func TestChaos_Multi_ServerIsolatedFromEtcdAndMinIO(t *testing.T) {
 	// Reconnect node1
 	cluster.ConnectNetwork(t, "woodpecker-node1")
 	t.Log("woodpecker-node1 reconnected to network")
-	time.Sleep(15 * time.Second)
+	cluster.WaitForWoodpeckerReady(t, readinessTimeout)
 
 	// Close writer
 	closeCtx, closeCancel := context.WithTimeout(ctx, 30*time.Second)
@@ -330,7 +330,7 @@ func TestChaos_Quorum_ExactAckQuorum(t *testing.T) {
 	// Restart killed node
 	cluster.StartNode(t, "woodpecker-node4")
 	cluster.WaitForHealthy(t, "woodpecker-node4", 60*time.Second)
-	time.Sleep(10 * time.Second)
+	cluster.WaitForWoodpeckerReady(t, readinessTimeout)
 
 	err = writer.Close(ctx)
 	require.NoError(t, err)

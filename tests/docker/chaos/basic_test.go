@@ -20,6 +20,7 @@ import (
 // Test basic functionality of docker compose deployed cluster, requires pre-deployed docker compose cluster
 
 func TestBasicReadWriteInServiceMode(t *testing.T) {
+	newChaosCluster(t)
 	tmpDir := t.TempDir()
 	rootPath := filepath.Join(tmpDir, "TestBasicReadWriteInServiceMode")
 	testCases := []struct {

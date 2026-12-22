@@ -78,7 +78,7 @@ func TestChaos_Server_CrashDuringActiveWrites(t *testing.T) {
 	cluster.StartNode(t, "woodpecker-node1")
 	t.Log("woodpecker-node1 restarted")
 	cluster.WaitForHealthy(t, "woodpecker-node1", 60*time.Second)
-	time.Sleep(15 * time.Second)
+	cluster.WaitForWoodpeckerReady(t, readinessTimeout)
 
 	// Close writer
 	err = writer.Close(ctx)
@@ -141,7 +141,7 @@ func TestChaos_Server_CrashDuringFinalization(t *testing.T) {
 	cluster.StartNode(t, "woodpecker-node1")
 	t.Log("woodpecker-node1 restarted")
 	cluster.WaitForHealthy(t, "woodpecker-node1", 60*time.Second)
-	time.Sleep(15 * time.Second)
+	cluster.WaitForWoodpeckerReady(t, readinessTimeout)
 
 	_ = client1.Close(ctx)
 	_ = etcdCli1.Close()
@@ -216,7 +216,7 @@ func TestChaos_Server_CrashDuringCompaction(t *testing.T) {
 	cluster.StartNode(t, "woodpecker-node1")
 	t.Log("woodpecker-node1 restarted")
 	cluster.WaitForHealthy(t, "woodpecker-node1", 60*time.Second)
-	time.Sleep(15 * time.Second)
+	cluster.WaitForWoodpeckerReady(t, readinessTimeout)
 
 	_ = client1.Close(ctx)
 	_ = etcdCli1.Close()
@@ -294,7 +294,7 @@ func TestChaos_Server_CrashDuringFence(t *testing.T) {
 	cluster.StartNode(t, "woodpecker-node1")
 	t.Log("woodpecker-node1 restarted")
 	cluster.WaitForHealthy(t, "woodpecker-node1", 60*time.Second)
-	time.Sleep(15 * time.Second)
+	cluster.WaitForWoodpeckerReady(t, readinessTimeout)
 
 	// Fresh client: verify data
 	client2, _ := cluster.NewClient(t, ctx)
@@ -374,7 +374,7 @@ func TestChaos_Server_ProcessPause(t *testing.T) {
 	cluster.StartNode(t, "woodpecker-node1")
 	t.Log("woodpecker-node1 restarted")
 	cluster.WaitForHealthy(t, "woodpecker-node1", 60*time.Second)
-	time.Sleep(15 * time.Second)
+	cluster.WaitForWoodpeckerReady(t, readinessTimeout)
 
 	// Close writer
 	closeCtx, closeCancel := context.WithTimeout(ctx, 30*time.Second)
