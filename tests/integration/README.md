@@ -96,6 +96,32 @@ networks:
 
 ## Test Categories
 
+### Service decommission with an idle writer
+
+Configure etcd and MinIO in `config/woodpecker.yaml` and run from the repository root.
+
+```bash
+go test -race -count=1 -v -timeout=4m \
+  -run '^TestServiceUpgrade_DecommissionRolls(Idle|Empty)Segment$' ./tests/integration
+```
+
+The test starts four service nodes, writes one entry to a three-replica segment
+and leaves the writer open without further appends. It checks that a replica
+has a non-empty local WAL before requesting decommission. With the regular
+600 s roll interval and 10 s auditor, the test allows 35 s for an early roll
+with reason `decommission`. The new quorum must exclude the retiring node.
+
+The test logs elapsed times from the request to handoff, old segment sealing
+and the node reaching `decommissioned` with `safe_to_terminate=true`. It then
+reads the original entry through a fresh handle. The deadlines apply to this
+isolated cluster. Other segments can keep a production node draining longer.
+
+The empty-segment case uses a 3 s roll interval and a 2 s auditor. It waits
+for a timed roll, lets the empty successor age past its interval and verifies
+that it stays put. Retiring one replica must then trigger exactly one roll.
+The test checks the old segment's sealed boundary at entry -1, the replacement
+quorum, the next write at entry 0 and a reader crossing the empty segment.
+
 ### Service OpenWriter recovery under a single-node failure
 
 With etcd and MinIO configured in `config/woodpecker.yaml`, run:

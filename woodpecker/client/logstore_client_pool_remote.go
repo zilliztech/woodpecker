@@ -28,6 +28,7 @@ import (
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/zilliztech/woodpecker/common/config"
 	"github.com/zilliztech/woodpecker/common/werr"
@@ -59,6 +60,7 @@ type logStoreClientPool struct {
 	timeouts       CallTimeouts
 	connections    map[string]*grpc.ClientConn
 	clients        map[string]LogStoreClient
+	drainChecks    map[string]*drainCheck
 	clientClosed   atomic.Bool
 }
 
@@ -113,6 +115,7 @@ func NewLogStoreClientPool(maxSendMsgSize int, maxRecvMsgSize int, opts ...PoolO
 		maxRecvMsgSize: maxRecvMsgSize,
 		connections:    make(map[string]*grpc.ClientConn),
 		clients:        make(map[string]LogStoreClient),
+		drainChecks:    make(map[string]*drainCheck),
 	}
 	for _, opt := range opts {
 		opt(p)
@@ -195,7 +198,12 @@ func isConnectionBroken(cnx *grpc.ClientConn) bool {
 func (p *logStoreClientPool) getConnectionFromPoolUnsafe(target string) (grpc.ClientConnInterface, error) {
 	cnx, ok := p.connections[target]
 	if ok {
-		return cnx, nil
+		// A lifecycle probe may have cached a connection before a data
+		// client existed. Validate it on the first data call as well.
+		if p.clients[target] != nil || !isConnectionBroken(cnx) {
+			return cnx, nil
+		}
+		p.clearUnsafe(target)
 	}
 
 	cnx, err := p.newConnection(target)
@@ -266,6 +274,7 @@ func (p *logStoreClientPool) Clear(ctx context.Context, target string) {
 // clearUnsafe removes the cached client/connection for target. Caller must
 // already hold p's write lock.
 func (p *logStoreClientPool) clearUnsafe(target string) {
+	delete(p.drainChecks, target)
 	if cnx, ok := p.connections[target]; ok {
 		_ = cnx.Close()
 		delete(p.connections, target)
@@ -304,5 +313,68 @@ func (p *logStoreClientPool) Close(ctx context.Context) error {
 
 	p.connections = make(map[string]*grpc.ClientConn)
 	p.clients = make(map[string]LogStoreClient)
+	clear(p.drainChecks)
 	return nil
+}
+
+// A check is shared by all auditors using this endpoint. Closing ready publishes
+// the result. Evicting a connection also drops its check, even if still in flight.
+type drainCheck struct {
+	ready    chan struct{}
+	expires  time.Time
+	draining bool
+}
+
+// DrainingEndpoints checks only the current quorum. Probes run in parallel so
+// an unavailable peer cannot hide a positive response from another replica.
+func (p *logStoreClientPool) DrainingEndpoints(ctx context.Context, nodes []string, ttl time.Duration) []string {
+	checks := make([]*drainCheck, len(nodes))
+	for i, node := range nodes {
+		checks[i] = p.checkDrain(ctx, node, ttl)
+	}
+	var draining []string
+	for i, check := range checks {
+		if check == nil {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-check.ready:
+			// checkDrain validates the TTL when the pass joins the probe.
+			// Waiting for a slow peer must not expire this pass's result.
+			if check.draining {
+				draining = append(draining, nodes[i])
+			}
+		}
+	}
+	return draining
+}
+
+func (p *logStoreClientPool) checkDrain(ctx context.Context, node string, ttl time.Duration) *drainCheck {
+	p.Lock()
+	defer p.Unlock()
+	if p.clientClosed.Load() || ctx.Err() != nil {
+		return nil
+	}
+	if check := p.drainChecks[node]; check != nil && time.Now().Before(check.expires) {
+		return check
+	}
+	conn, err := p.getConnectionFromPoolUnsafe(node)
+	if err != nil {
+		return nil
+	}
+	check := &drainCheck{ready: make(chan struct{}), expires: time.Now().Add(ttl)}
+	p.drainChecks[node] = check
+	go func() {
+		defer close(check.ready)
+		// One writer may close while other logs still need this result.
+		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(time.Second, ttl))
+		defer cancel()
+		// A failed probe (including Unimplemented on an older server) is
+		// inconclusive. Cache the miss and leave the data connection alone.
+		resp, err := proto.NewNodeLifecycleClient(conn).IsDraining(probeCtx, &emptypb.Empty{})
+		check.draining = err == nil && resp.GetValue()
+	}()
+	return check
 }

@@ -29,7 +29,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/zilliztech/woodpecker/common/channel"
 	"github.com/zilliztech/woodpecker/common/config"
@@ -1727,6 +1730,40 @@ func TestGetNodeStatus_AugmentedFields(t *testing.T) {
 	require.Equal(t, "cluster-a", status.ClusterName)
 	require.Equal(t, "region-a", status.Region)
 	require.Equal(t, "default", status.AZ)
+}
+
+func TestIsDrainingReflectsLocalLifecycle(t *testing.T) {
+	s := createTestServerWithFakeLogStore(&fakeLogStore{})
+	listener := bufconn.Listen(1024 * 1024)
+	s.listener = listener
+	require.NoError(t, s.init())
+	defer s.Stop()
+
+	conn, err := grpc.NewClient("passthrough:///node-lifecycle",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		}))
+	require.NoError(t, err)
+	defer conn.Close()
+	client := proto.NewNodeLifecycleClient(conn)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	check := func(want bool) {
+		t.Helper()
+		got, err := client.IsDraining(ctx, &emptypb.Empty{})
+		require.NoError(t, err)
+		require.Equal(t, want, got.GetValue())
+	}
+	check(false)
+	require.NoError(t, s.lifecycle.StartDecommission())
+	check(true)
+	require.NoError(t, s.lifecycle.CancelDecommission())
+	check(false)
+	require.NoError(t, s.lifecycle.StartDecommission())
+	require.NoError(t, s.lifecycle.MarkDecommissioned())
+	check(true)
 }
 
 func TestServer_NodeLifecycle(t *testing.T) {

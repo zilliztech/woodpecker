@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"time"
 
 	"go.uber.org/zap"
@@ -155,12 +156,36 @@ func buildSingleFilter(es int32) []*proto.NodeFilter {
 	return []*proto.NodeFilter{{Limit: es}}
 }
 
+type bufferPoolsKey struct{}
+
+// WithBufferPools pins one selection to the writer's snapshot. Reading the
+// dynamic source again could associate a quorum from A with the seeds of B.
+func WithBufferPools(ctx context.Context, pools []config.QuorumBufferPool) context.Context {
+	return context.WithValue(ctx, bufferPoolsKey{}, pools)
+}
+
+type auditSeedBudgetKey struct{}
+
+// WithAuditSeedBudget limits seed attempts only for background discovery.
+// A soft cross-region selection can still make progress in another pool.
+func WithAuditSeedBudget(ctx context.Context, pools []config.QuorumBufferPool) context.Context {
+	if _, ok := ctx.Deadline(); !ok {
+		return ctx
+	}
+	return context.WithValue(ctx, auditSeedBudgetKey{}, len(pools))
+}
+
+const minAuditSeedTimeout = 500 * time.Millisecond
+
 func (d *quorumDiscovery) SelectQuorum(ctx context.Context) (*proto.QuorumInfo, error) {
 	logger.Ctx(ctx).Info("Active discovery: Starting quorum node selection",
 		zap.String("strategy", d.cfg.SelectStrategy.Strategy.Get()),
 		zap.String("affinityMode", d.cfg.SelectStrategy.AffinityMode.Get()))
 
-	pools := d.cfg.BufferPools.Get()
+	pools, pinned := ctx.Value(bufferPoolsKey{}).([]config.QuorumBufferPool)
+	if !pinned {
+		pools = d.cfg.BufferPools.Get()
+	}
 	if len(pools) == 0 {
 		return nil, werr.ErrWoodpeckerClientConnectionFailed.WithCauseErrMsg("no buffer pools configured")
 	}
@@ -487,11 +512,9 @@ func (d *quorumDiscovery) fillRemainingNodes(ctx context.Context, pools []config
 		}
 	}
 
-	// Create a temporary filter for remaining nodes
-	fillFilter := &proto.NodeFilter{
-		Limit:            int32(remainingNeeded),
-		ExcludeEndpoints: excluded,
-	}
+	// A region can rank the same low-load nodes first on every call.
+	// Ask only for new endpoints so duplicates cannot consume the fill limit.
+	fillFilter := &proto.NodeFilter{}
 
 	// Try to get remaining nodes from any available pool
 	for _, pool := range pools {
@@ -500,6 +523,7 @@ func (d *quorumDiscovery) fillRemainingNodes(ctx context.Context, pools []config
 		}
 
 		fillFilter.Limit = int32(requiredNodes - len(currentNodes))
+		fillFilter.ExcludeEndpoints = slices.Concat(excluded, currentNodes)
 		fillResult, err := d.requestNodesFromPool(ctx, pool, fillFilter, 0)
 		if err != nil {
 			logger.Ctx(ctx).Warn("Failed to get remaining nodes from pool, continuing with soft affinity",
@@ -533,14 +557,42 @@ func (d *quorumDiscovery) fillRemainingNodes(ctx context.Context, pools []config
 // This ensures that a single dead seed doesn't block the request when other seeds are healthy.
 func (d *quorumDiscovery) requestNodesFromPool(ctx context.Context, pool config.QuorumBufferPool, filter *proto.NodeFilter, expectedAtLeast int) (*proto.QuorumInfo, error) {
 	// Shuffle seeds to avoid always hitting the same one
-	seeds := make([]string, len(pool.Seeds))
-	copy(seeds, pool.Seeds)
+	seeds := slices.Clone(pool.Seeds)
+	poolCount, audit := ctx.Value(auditSeedBudgetKey{}).(int)
+	if audit {
+		slices.Sort(seeds)
+		seeds = slices.Compact(seeds)
+		// Reserve time for another region or a top-up only when the
+		// strategy supports it. A dead pool must not exhaust the audit.
+		if poolCount > 1 && d.cfg.SelectStrategy.Strategy.Get() == "cross-region" &&
+			d.affinityMode() == proto.AffinityMode_SOFT {
+			deadline, _ := ctx.Deadline()
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, max(minAuditSeedTimeout, time.Until(deadline)/2))
+			defer cancel()
+		}
+	}
 	rand.Shuffle(len(seeds), func(i, j int) { seeds[i], seeds[j] = seeds[j], seeds[i] })
 	seeds = seedsExcludedLast(seeds, filter.GetExcludeEndpoints())
 
 	var lastErr, insufficientErr error
-	for _, seed := range seeds {
-		result, err := d.requestNodesFromSeed(ctx, seed, filter, expectedAtLeast)
+	for i, seed := range seeds {
+		callCtx := ctx
+		var cancel context.CancelFunc
+		if audit {
+			if ctx.Err() != nil {
+				lastErr = ctx.Err()
+				break
+			}
+			// Reuse time saved by fast failures. The parent deadline always wins.
+			deadline, _ := ctx.Deadline()
+			share := time.Until(deadline) / time.Duration(len(seeds)-i)
+			callCtx, cancel = context.WithTimeout(ctx, max(minAuditSeedTimeout, share))
+		}
+		result, err := d.requestNodesFromSeed(callCtx, seed, filter, expectedAtLeast)
+		if cancel != nil {
+			cancel()
+		}
 		if err == nil {
 			return result, nil
 		}
