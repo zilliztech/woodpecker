@@ -59,15 +59,11 @@ echo "[2/5] Starting chaos test cluster..."
 compose_cmd up -d
 echo "       Cluster containers started"
 
-# Step 3: Wait for cluster to be ready
+# Step 3: Wait for containers to start
 echo ""
-echo "[3/5] Waiting for cluster to be ready..."
+echo "[3/5] Waiting for containers to start..."
+# The Go tests check gRPC readiness on every Woodpecker node.
 wait_for_containers
-
-# Wait for gossip convergence
-echo "       Waiting for gossip convergence..."
-sleep 15
-echo "       Cluster is ready"
 
 # Override default timeout for the merged chaos suite (includes server crash, etcd, minio tests)
 TEST_TIMEOUT="900s"

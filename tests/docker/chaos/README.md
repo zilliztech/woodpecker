@@ -9,7 +9,7 @@ The chaos test suite validates Woodpecker's resilience and fault tolerance in di
 Run all chaos tests with a single command:
 
 ```bash
-cd tests/chaos
+cd tests/docker/chaos
 ./run_chaos_tests.sh
 ```
 
@@ -41,24 +41,27 @@ cd /path/to/woodpecker
 
 # Start cluster with chaos override
 cd deployments
-docker compose -f docker-compose.yaml -f ../tests/chaos/docker-compose.chaos.yaml -p woodpecker-chaos up -d
+docker compose -f docker-compose.yaml -f ../tests/docker/chaos/docker-compose.chaos.yaml -p woodpecker-chaos up -d
 
-# Wait for cluster to be ready (~15s)
-sleep 15
-
-# Run tests
-cd ../tests/chaos
-go test -v -timeout 600s -run 'TestChaos' ./... -count=1
+# Each test checks cluster readiness before injecting faults
+cd ../tests/docker/chaos
+go test -race -v -timeout 900s -run 'TestChaos' ./... -count=1
 
 # Clean up
-cd ../../deployments
-docker compose -f docker-compose.yaml -f ../tests/chaos/docker-compose.chaos.yaml -p woodpecker-chaos down -v
+cd ../../../deployments
+docker compose -f docker-compose.yaml -f ../tests/docker/chaos/docker-compose.chaos.yaml -p woodpecker-chaos down -v
 ```
+
+## Cluster readiness
+
+The Docker tests share a cluster. A previous test may have restarted a container just before the next test starts. At the start of each scenario and after restoring the full cluster, the tests check that the containers are running and call `SelectNodes` on each of the four Woodpecker gRPC endpoints. Each node must return at least three distinct, nonempty endpoints in two consecutive rounds one second apart.
+
+The check waits up to 30 seconds (120 seconds for a full cluster restart) and reports the last failure on timeout. It does not write data or retry appends. Tests that deliberately keep nodes down retain their own timing and assertions.
 
 ## Prerequisites
 
 - Docker with Compose v2 plugin (`docker compose`)
-- Go 1.24.2+
+- Go 1.25.8+
 - Sufficient system resources (the cluster uses 4 Woodpecker nodes + etcd + MinIO + Jaeger)
 
 ## Architecture
@@ -66,11 +69,12 @@ docker compose -f docker-compose.yaml -f ../tests/chaos/docker-compose.chaos.yam
 ### File Structure
 
 ```
-tests/chaos/
+tests/docker/chaos/
 ├── README.md                    # This file
 ├── basic_test.go                # Baseline read/write smoke test
 ├── chaos_test.go                # Chaos failure scenario tests
-├── docker_cluster.go            # Docker cluster management helper
+├── chaos_cluster.go             # Docker cluster management helper
+├── readiness.go                 # Checks before full-cluster operations
 ├── docker-compose.chaos.yaml    # Compose override (disables auto-restart)
 └── run_chaos_tests.sh           # One-click test runner
 ```
@@ -82,9 +86,9 @@ tests/chaos/
 - **Separate project name**: Uses `woodpecker-chaos` project name to avoid interfering with development clusters.
 - **Test-managed lifecycle**: Each test creates its own client and log name; cluster lifecycle is managed by `run_chaos_tests.sh` or manually.
 
-### DockerCluster Helper
+### ChaosCluster Helper
 
-The `docker_cluster.go` file provides a `DockerCluster` struct with methods for:
+The `ChaosCluster` helper embeds the shared `framework.DockerCluster`.
 
 | Method | Description |
 |---|---|
@@ -98,7 +102,7 @@ The `docker_cluster.go` file provides a `DockerCluster` struct with methods for:
 | `DisconnectNetwork(t, name)` | Simulate network partition |
 | `ConnectNetwork(t, name)` | Heal network partition |
 | `WaitForHealthy(t, name, timeout)` | Poll until container is running |
-| `WaitForClusterReady(t, timeout)` | Wait for all containers + gossip |
+| `WaitForWoodpeckerReady(t, timeout)` | Wait for all four nodes to serve quorum selection |
 | `NewClient(t, ctx)` | Create a Woodpecker client for tests |
 | `DumpAllLogs(t, tail)` | Dump container logs to test output |
 
@@ -144,9 +148,9 @@ To add a new chaos test:
 ### Tests fail to start
 - Ensure Docker is running and `docker compose` v2 is available
 - Check that ports 18080-18083, 17946-17949, 2379, 9000-9001 are not in use
-- Run `docker compose -f deployments/docker-compose.yaml -f tests/chaos/docker-compose.chaos.yaml -p woodpecker-chaos down -v` to clean up stale containers
+- Run `docker compose -f deployments/docker-compose.yaml -f tests/docker/chaos/docker-compose.chaos.yaml -p woodpecker-chaos down -v` to clean up stale containers
 
 ### Tests fail mid-execution
-- Check `tests/chaos/logs/` for container logs (collected automatically on failure)
+- Check `tests/docker/chaos/logs/` for container logs (collected automatically on failure)
 - Run with `--no-cleanup` to inspect the cluster state after failure
 - Run a single test with `-run TestChaos_BasicReadWrite` to isolate issues

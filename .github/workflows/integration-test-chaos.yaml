@@ -57,9 +57,7 @@ jobs:
           compose_cmd up -d --pull never
           echo "Waiting for containers..."
           wait_for_containers
-          echo "Waiting for gossip convergence..."
-          sleep 15
-          echo "Cluster is ready"
+          # The Go tests check gRPC readiness on every Woodpecker node.
 
       - name: Install gotestsum
         run: go install gotest.tools/gotestsum@latest

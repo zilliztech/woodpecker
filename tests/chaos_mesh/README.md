@@ -60,6 +60,13 @@ test appear to pass.
 
 Each scenario follows the phases: **warmup** (no chaos) → **inject** → **under-chaos window** → **remove chaos** → **recovery** → **verify**.
 
+Warmup and recovery set the segment rolling threshold to 4 KiB to reduce file creation
+and metadata updates on the single Minikube node.
+During fault injection the workload keeps the client configuration's rolling threshold
+(1,000 bytes in this suite) so slow writers still exercise segment rolling.
+Each load phase reports completed rolls per log and a summary with the byte threshold,
+total rolls, and minimum and maximum rolls across logs. These counts are diagnostic.
+
 ## Invariants (I1–I7)
 
 Any violation is a serious bug; the harness fails the scenario and collects artifacts.
