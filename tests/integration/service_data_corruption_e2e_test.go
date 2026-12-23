@@ -26,12 +26,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/zilliztech/woodpecker/common/config"
 	"github.com/zilliztech/woodpecker/common/etcd"
+	"github.com/zilliztech/woodpecker/common/metrics"
 	"github.com/zilliztech/woodpecker/proto"
 	"github.com/zilliztech/woodpecker/server/storage/codec"
 	"github.com/zilliztech/woodpecker/tests/utils"
@@ -734,6 +737,25 @@ func TestDataCorruptionService_TruncateReclaimsDamagedSegment(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, logHandle.Truncate(ctx, next.LogMessageId))
 	requireCompactedCleanupSegmentState(t, ctx, logHandle, segID, proto.SegmentState_Truncated, 15*time.Second)
+	// Truncated is published before GC. The first observed cycle may already
+	// be in progress, so wait for one more full cycle with the reader pinned.
+	cycles := metrics.WpLogWriterOperationLatency.WithLabelValues(
+		metrics.BuildLogNs(cfg.Minio.BucketName, cfg.Minio.RootPath), fmt.Sprint(logHandle.GetId()), "auditor_run", "success",
+	).(prometheus.Metric)
+	var before dto.Metric
+	require.NoError(t, cycles.Write(&before))
+	require.Eventually(t, func() bool {
+		var current dto.Metric
+		return cycles.Write(&current) == nil && current.GetHistogram().GetSampleCount() >= before.GetHistogram().GetSampleCount()+2
+	}, 15*time.Second, 100*time.Millisecond, "auditor did not finish a GC pass with the reader pinned")
+	// The cleanup record can also disappear after a successful deletion.
+	retained, err := logHandle.GetSegments(ctx)
+	require.NoError(t, err)
+	require.Contains(t, retained, segID)
+	require.Equal(t, proto.SegmentState_Truncated, retained[segID].Metadata.State)
+	for _, node := range nodes {
+		require.FileExists(t, corruptionDataLogPath(cluster, cfg, node, logHandle.GetId(), segID))
+	}
 	status, err := logHandle.GetMetadataProvider().GetSegmentCleanupStatus(ctx, logHandle.GetId(), segID)
 	require.NoError(t, err)
 	require.Nil(t, status, "GC must not start while the segment is pinned")

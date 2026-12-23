@@ -18,6 +18,12 @@ strictly before that point, the service-mode auditor keeps retrying compaction o
 retention. This lets nodes drop the local `data.log` while readers can still use
 the copy in object storage.
 
+The service auditor starts each sweep with the oldest Completed segment.
+If it reaches the 64-segment limit or the time budget, it resumes at the
+first deferred ID using the next snapshot. Once it has reached the original
+end of the sweep, the next cycle revisits older failures even if new segments
+keep arriving. The cursor is local to the writer. Reopening starts a new sweep.
+
 The retention clock starts at the latest of creation, completion and sealing.
 When `woodpecker.logstore.retentionPolicy.ttl` (default 72 hours) expires, the auditor
 can mark either state `Truncated`, even if compaction never succeeded. Truncate GC
@@ -119,10 +125,12 @@ Active → Completed ──Compact──→ Sealed ──────truncate─
   (see the wpcli cookbook). Parking is mild by design: a data-holding node self-heals via
   the server-side pull once it returns; a node that never held the bytes only loses the
   serve-from-object-storage read optimization.
-- **Reaping** mirrors `cleaning/`: the truncated-branch orphan sweep deletes marking
-  records below the oldest pending segment (PENDING_MANUAL included — the need for a mark
-  dies with the segment), and the whole-log delete transaction wipes the
-  `marking/<logId>/` prefix. Unattended records therefore cannot accumulate forever.
+- **Reaping** removes the segment's marking record after deleting its metadata.
+  Both the batch and periodic orphan sweeps delete leftover `cleaning/` and
+  `marking/` records only below the smallest segment ID still present in
+  metadata. An older segment can seal later and outlive a newer segment, so its
+  notification progress and any operator decision must survive that newer
+  segment's GC. Whole-log deletion removes the entire `marking/<logId>/` prefix.
 
 ## Server-side drop path
 

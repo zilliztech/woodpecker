@@ -489,6 +489,48 @@ func TestInternalLogWriter_CleanupTruncatedSegmentsIfNecessary_WithEligibleSegme
 	cleanupMgr.AssertNotCalled(t, "CleanupSegment", mock.Anything, "test-log", int64(1), int64(4))
 }
 
+// Segment 5 sealed late, so segment 6 is eligible for GC first. The
+// notification record for 5 still belongs to a live segment.
+func TestCleanupPreservesOlderRetainedSegment(t *testing.T) {
+	for _, mode := range []string{"internal", "session"} {
+		t.Run(mode, func(t *testing.T) {
+			lh := &testLogHandleMock{}
+			lh.On("GetName").Return("test-log")
+			lh.On("GetId").Return(int64(1))
+			lh.On("GetTruncatedRecordId", mock.Anything).Return(&LogMessageId{SegmentId: 7, EntryId: 0}, nil)
+			md := mocks_meta.NewMetadataProvider(t)
+			lh.On("GetMetadataProvider").Return(md)
+			md.EXPECT().GetAllReaderTempInfoForLog(mock.Anything, int64(1)).Return(nil, nil)
+			segs := map[int64]*meta.SegmentMeta{
+				5: segMeta(5, proto.SegmentState_Sealed),
+				6: segMeta(6, proto.SegmentState_Truncated),
+				7: segMeta(7, proto.SegmentState_Active),
+			}
+			segs[5].Metadata.SealedTime = time.Now().UnixMilli()
+			segs[6].Metadata.SealedTime = time.Now().Add(-2 * time.Hour).UnixMilli()
+			lh.On("GetSegments", mock.Anything).Return(segs, nil)
+			cm := &mockCleanupManager{}
+			cm.On("CleanupOrphanedStatuses", mock.Anything, int64(1), mock.Anything).Return(nil).Once()
+			cm.On("CleanupSegment", mock.Anything, "test-log", int64(1), int64(6)).Return(nil).Once()
+			nm := &countingNotifyManager{}
+			if mode == "internal" {
+				w := createTestInternalWriter(t, lh, cm)
+				w.cfg.Woodpecker.Logstore.RetentionPolicy.TTL = 3600
+				w.notifyManager = nm
+				w.cleanupTruncatedSegmentsIfNecessary(t.Context())
+			} else {
+				w := createTestSessionWriter(t, lh, cm, meta.NewSessionLockForTest(nil))
+				w.cfg.Woodpecker.Logstore.RetentionPolicy.TTL = 3600
+				w.notifyManager = nm
+				w.cleanupTruncatedSegmentsIfNecessary(t.Context())
+			}
+			cm.AssertExpectations(t)
+			cm.AssertCalled(t, "CleanupOrphanedStatuses", mock.Anything, int64(1), int64(5))
+			require.Equal(t, []int64{5}, nm.sweepBoundsSnapshot())
+		})
+	}
+}
+
 func TestInternalLogWriter_CleanupTruncatedSegmentsIfNecessary_ReadersProtectSegments(t *testing.T) {
 	mockLogHandle := &testLogHandleMock{}
 	mockLogHandle.Test(t)

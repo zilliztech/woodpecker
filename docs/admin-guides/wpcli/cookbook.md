@@ -555,10 +555,11 @@ when an intact complete copy remains. If every replica is damaged, or the only s
 copy ends before metadata `LastEntryId`, that segment cannot compact and stays Completed.
 A union of readable ranges across replicas is not proof of one complete compactable copy.
 
-The auditor tries Completed segments oldest first. **A segment failure is logged and skipped**,
-so later segments can still compact in the same pass. Count/time budgets and cancellation
-can defer later work, and a bad early segment can spend that budget. In service mode,
-the auditor keeps trying after the logical truncation point passes the segment.
+The service auditor starts each compaction sweep oldest first and continues
+past individual failures. When the count or time budget runs out, it resumes
+at the first deferred segment on the next cycle. It retries older failures
+after reaching the original end of the sweep. Writer restart resets the cursor.
+Advancing the logical truncation point keeps these segments eligible.
 At [retention expiry](../../compacted_file_cleanup.md#when-truncation-overtakes-compaction)
 it can mark the segment Truncated and stop retrying even if compaction never succeeded.
 The application logs `segmentsProcessed`, `segmentsCompacted`, `segmentsFailed` and
