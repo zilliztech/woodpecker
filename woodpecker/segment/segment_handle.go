@@ -1221,20 +1221,7 @@ func (s *segmentHandleImpl) fenceForCompletion(ctx context.Context, quorum *prot
 		return -1, werr.ErrMetadataRevisionInvalid
 	}
 	if current.Metadata.CompletionTargetLac == nil {
-		// Legacy clients could finalize before publishing Completed. With a
-		// missing reply, physical tails [0, 1] suggest 1 even if the old
-		// decision was 0. Leave the target unset so the next Open can retry
-		// with more evidence. A footer alone cannot prove a lower tail safe.
-		candidate := s.preserveKnownCompletionLAC(ctx, fence.lac)
-		for _, finalized := range fence.finalizedLACs {
-			if finalized != candidate {
-				return -1, werr.ErrFileWriterFenceFailed.WithCauseErrMsg(
-					fmt.Sprintf("log %d segment %d fence target %d conflicts with finalized LAC %d, retry with all replicas available",
-						s.logId, s.segmentId, candidate, finalized),
-				)
-			}
-		}
-		current, err = s.pinCompletionTarget(ctx, current, candidate)
+		current, err = s.resolveCompletionTarget(ctx, current, fence, int(quorum.Aq))
 		if err != nil {
 			return -1, err
 		}
@@ -1252,6 +1239,65 @@ func (s *segmentHandleImpl) fenceForCompletion(ctx context.Context, quorum *prot
 	return target, nil
 }
 
+func (s *segmentHandleImpl) resolveCompletionTarget(ctx context.Context, current *meta.SegmentMeta, fence fenceQuorumResult, aq int) (*meta.SegmentMeta, error) {
+	candidate := s.preserveKnownCompletionLAC(ctx, fence.lac)
+	if fence.footersMatch(candidate) {
+		return s.pinCompletionTarget(ctx, current, candidate)
+	}
+
+	// Another opener may have pinned a target after this handle was cached.
+	// Check for that decision before interpreting a conflict as a legacy footer.
+	latest, err := s.readCompletionTarget(ctx, current)
+	if err != nil || latest.Metadata.CompletionTargetLac != nil {
+		return latest, err
+	}
+
+	// A short replica can record a higher decision, but its footer cannot prove
+	// physical coverage or justify discarding a potentially acknowledged entry.
+	footer := fence.finalizedLACs[0]
+	if !fence.footersMatch(footer) {
+		return nil, werr.ErrFileWriterFenceFailed.WithCauseErrMsg(
+			fmt.Sprintf("log %d segment %d has conflicting finalized LACs %v, operator verification required", s.logId, s.segmentId, fence.finalizedLACs),
+		)
+	}
+	if footer < candidate {
+		return nil, werr.ErrFileWriterFenceFailed.WithCauseErrMsg(
+			fmt.Sprintf("log %d segment %d finalized LAC %d is below safe completion target %d, verify replica coverage before retrying", s.logId, s.segmentId, footer, candidate),
+		)
+	}
+	if fence.maxLastEntryID < footer {
+		return nil, werr.ErrSegmentNoQualifiedReplica.WithCauseErrMsg(
+			fmt.Sprintf("log %d segment %d highest physical tail %d is below finalized LAC %d, restore a covering replica", s.logId, s.segmentId, fence.maxLastEntryID, footer),
+		)
+	}
+	if fence.successCount < aq {
+		return nil, werr.ErrAppendOpQuorumFailed
+	}
+	return s.pinCompletionTarget(ctx, latest, footer)
+}
+
+// Only a new pin on the same Active segment may supersede this snapshot.
+// FenceAndComplete already holds the segment lock, while background completion
+// runs without it. Use the cache CAS for both paths.
+func (s *segmentHandleImpl) readCompletionTarget(ctx context.Context, current *meta.SegmentMeta) (*meta.SegmentMeta, error) {
+	winner, err := s.metadata.GetSegmentMetadata(ctx, s.logName, s.segmentId)
+	if err != nil {
+		return nil, err
+	}
+	if winner.Revision == current.Revision {
+		return current, nil
+	}
+	if winner.Revision < current.Revision || winner.Metadata.CompletionTargetLac == nil {
+		return nil, werr.ErrMetadataRevisionInvalid
+	}
+	expected := current.Metadata.CloneVT()
+	expected.CompletionTargetLac = winner.Metadata.CompletionTargetLac
+	if !expected.EqualVT(winner.Metadata) || !s.segmentMetaCache.CompareAndSwap(current, winner) {
+		return nil, werr.ErrMetadataRevisionInvalid
+	}
+	return winner, nil
+}
+
 func (s *segmentHandleImpl) pinCompletionTarget(ctx context.Context, current *meta.SegmentMeta, target int64) (*meta.SegmentMeta, error) {
 	next := &meta.SegmentMeta{Metadata: current.Metadata.CloneVT(), Revision: current.Revision}
 	next.Metadata.CompletionTargetLac = &target
@@ -1260,16 +1306,14 @@ func (s *segmentHandleImpl) pinCompletionTarget(ctx context.Context, current *me
 			return nil, err
 		}
 		// Another handle won the CAS, or our previous write lost its reply.
-		// Only adopt a decision on the same, otherwise unchanged Active segment.
-		winner, readErr := s.metadata.GetSegmentMetadata(ctx, s.logName, s.segmentId)
+		winner, readErr := s.readCompletionTarget(ctx, current)
 		if readErr != nil {
 			return nil, readErr
 		}
-		next.Metadata.CompletionTargetLac = winner.Metadata.CompletionTargetLac
-		if next.Metadata.CompletionTargetLac == nil || !next.Metadata.EqualVT(winner.Metadata) {
+		if winner.Metadata.CompletionTargetLac == nil {
 			return nil, err
 		}
-		next = winner
+		return winner, nil
 	}
 	if !s.segmentMetaCache.CompareAndSwap(current, next) {
 		return nil, werr.ErrMetadataRevisionInvalid
@@ -1632,6 +1676,7 @@ func (s *segmentHandleImpl) resolveFenceLAC(results []int64, writeQuorum, ackQuo
 // and calculates the Log All Committed (LAC) based on majority consensus
 func (s *segmentHandleImpl) fenceSegmentQuorum(ctx context.Context, quorumInfo *proto.QuorumInfo, wait quorumWaitPolicy) (fence fenceQuorumResult, retErr error) {
 	fence.lac = -1
+	fence.maxLastEntryID = -1
 	nodeCount := len(quorumInfo.Nodes)
 	ackQuorum := int(quorumInfo.Aq)
 	received := 0
@@ -1655,6 +1700,7 @@ func (s *segmentHandleImpl) fenceSegmentQuorum(ctx context.Context, quorumInfo *
 	var successResults []int64
 	tailCounts := make(map[int64]int)
 	var fenceErrors []error
+	var coverageDeadline <-chan time.Time
 
 collect:
 	for range nodeCount {
@@ -1669,16 +1715,34 @@ collect:
 				continue
 			}
 			successResults = append(successResults, result.lastEntryId)
+			fence.maxLastEntryID = max(fence.maxLastEntryID, result.lastEntryId)
 			if result.finalizedLAC != nil {
 				fence.finalizedLACs = append(fence.finalizedLACs, *result.finalizedLAC)
 			}
-			if canReturnEarly {
-				// When Aq is a majority of all Wq nodes, Aq identical tails fix the LAC.
-				tailCounts[result.lastEntryId]++
-				if tailCounts[result.lastEntryId] == ackQuorum {
-					break collect
-				}
+			if !canReturnEarly {
+				continue
 			}
+			// Aq identical tails fix the physical LAC. Only an unpinned,
+			// higher legacy footer needs evidence from the outstanding RPCs.
+			tailCounts[result.lastEntryId]++
+			if tailCounts[result.lastEntryId] < ackQuorum && coverageDeadline == nil {
+				continue
+			}
+			if received == nodeCount || !fence.needsCoverage() || !s.cfg.Woodpecker.Storage.IsStorageService() {
+				break collect
+			}
+			current := s.segmentMetaCache.Load()
+			if current == nil || current.Metadata.CompletionTargetLac != nil {
+				break collect
+			}
+			if coverageDeadline == nil {
+				coverageDeadline = time.After(legacyFooterCoverageWait)
+			}
+		case <-coverageDeadline:
+			if err := ctx.Err(); err != nil {
+				return fence, err
+			}
+			break collect
 		case <-ctx.Done():
 			return fence, ctx.Err()
 		}
@@ -1712,6 +1776,7 @@ collect:
 		zap.Int64s("receivedResults", successResults))
 
 	fence.lac = lac
+	fence.successCount = len(successResults)
 	return fence, nil
 }
 

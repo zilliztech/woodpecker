@@ -88,21 +88,28 @@ func TestLegacyClient(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, seg.GetId(ctx))
 	switch *stopAfter {
-	case "single-copy", "conflicting-footer", "extra-tail":
+	case "single-copy", "conflicting-footer", "extra-tail", "one-short-footer", "two-short-footers", "split-footers":
 		q, err := seg.GetQuorumInfo(ctx)
 		require.NoError(t, err)
 		require.Len(t, q.Nodes, 3)
-		if *stopAfter == "extra-tail" {
+		if *stopAfter == "single-copy" || *stopAfter == "conflicting-footer" {
+			appendToOneReplica(t, cfg, h.GetId(), q.Nodes[0], 0)
+		} else {
 			// Ensure the physical tails are exactly [0, 0, 1], regardless of
 			// which replicas normally deliver the first two write acks.
 			for _, addr := range q.Nodes {
 				appendToOneReplica(t, cfg, h.GetId(), addr, 0)
 			}
 			appendToOneReplica(t, cfg, h.GetId(), q.Nodes[2], 1)
-		} else {
-			appendToOneReplica(t, cfg, h.GetId(), q.Nodes[0], 0)
 		}
-		if *stopAfter != "single-copy" {
+		switch *stopAfter {
+		case "one-short-footer":
+			finalizeLegacyReplicas(t, cfg, h.GetId(), q.Nodes, 1)
+		case "two-short-footers":
+			finalizeLegacyReplicas(t, cfg, h.GetId(), q.Nodes, 1, 1)
+		case "split-footers":
+			finalizeLegacyReplicas(t, cfg, h.GetId(), q.Nodes, 0, 1, 0)
+		case "conflicting-footer", "extra-tail":
 			// v0.1.30 selects 0 for [0, 0, 1] and ignores empty tails in [0, -1, -1].
 			lac, err := seg.Complete(ctx)
 			require.NoError(t, err)
@@ -127,6 +134,26 @@ func TestLegacyClient(t *testing.T) {
 		require.EqualValues(t, *entries-1, lac)
 	default:
 		t.Fatalf("unknown legacy step %q", *stopAfter)
+	}
+}
+
+// Reproduce the Complete RPCs that reached disk before a crash or between
+// retries. Any replica without a target keeps its data but has no footer.
+func finalizeLegacyReplicas(t *testing.T, cfg *config.Configuration, logID int64, nodes []string, targets ...int64) {
+	t.Helper()
+	ctx := t.Context()
+	grpc := cfg.Woodpecker.Logstore.GRPCConfig
+	pool := client.NewLogStoreClientPool(grpc.GetClientMaxSendSize(), grpc.GetClientMaxRecvSize())
+	defer pool.Close(ctx)
+	for i, target := range targets {
+		node, err := pool.GetLogStoreClient(ctx, nodes[i])
+		require.NoError(t, err)
+		tail, err := node.FenceSegment(ctx, cfg.Minio.BucketName, cfg.Minio.RootPath, logID, 0)
+		require.NoError(t, err)
+		require.Equal(t, []int64{0, 0, 1}[i], tail)
+		last, err := node.CompleteSegment(ctx, cfg.Minio.BucketName, cfg.Minio.RootPath, logID, 0, target)
+		require.NoError(t, err)
+		require.Equal(t, tail, last)
 	}
 }
 

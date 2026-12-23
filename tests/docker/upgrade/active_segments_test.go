@@ -49,8 +49,12 @@ var upgradeSegments = []upgradeSegmentCase{
 	{name: "legacy-empty"},
 	{name: "legacy-one", entries: 1},
 	{name: "legacy-footer", entries: 2, stopAfter: "footer"},
-	{name: "legacy-conflict", stopAfter: "conflicting-footer"},
+	// The legacy client finalized [0, -1, -1] at 0. One copy covers the footer.
+	{name: "legacy-conflict", entries: 1, stopAfter: "conflicting-footer"},
 	{name: "legacy-extra-tail", entries: 1, stopAfter: "extra-tail"},
+	{name: "legacy-one-short-footer", entries: 2, stopAfter: "one-short-footer"},
+	{name: "legacy-two-short-footers", entries: 2, stopAfter: "two-short-footers"},
+	{name: "legacy-split-footers", stopAfter: "split-footers"},
 	{name: "pinned-empty", pinAfterUpgrade: true},
 	{name: "pinned-one", entries: 2, pinAfterUpgrade: true},
 	{name: "pinned-zero", entries: 1, stopAfter: "single-copy", pinAfterUpgrade: true},
@@ -195,8 +199,8 @@ func (tc upgradeSegmentCase) verify(t *testing.T, cluster *UpgradeCluster, clien
 	}
 
 	switch tc.stopAfter {
-	case "conflicting-footer":
-		// The full set of tails [0,-1,-1] conflicts with legacy footer 0.
+	case "split-footers":
+		// Both short replicas must be heard to select 0, and their footers disagree.
 		tc.requireUnpinnedFailure(t, ctx, h, werr.ErrFileWriterFenceFailed)
 		return
 	case "extra-tail":

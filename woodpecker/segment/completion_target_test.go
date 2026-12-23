@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/mock"
@@ -273,6 +274,7 @@ func TestCompletionTargetDefersConflictingLegacyFooter(t *testing.T) {
 			initial := &meta.SegmentMeta{Revision: 1, Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Active, LastEntryId: -1, Quorum: q}}
 			h.segmentMetaCache.Store(initial)
 
+			md.EXPECT().GetSegmentMetadata(mock.Anything, h.logName, h.segmentId).Return(initial, nil).Once()
 			_, err := h.FenceAndComplete(ctx)
 			require.ErrorIs(t, err, werr.ErrFileWriterFenceFailed)
 			require.Nil(t, h.segmentMetaCache.Load().Metadata.CompletionTargetLac)
@@ -287,6 +289,86 @@ func TestCompletionTargetDefersConflictingLegacyFooter(t *testing.T) {
 			for range clients {
 				require.Equal(t, tc.target, <-completeCalls)
 			}
+		})
+	}
+}
+
+// Force the short replicas to reply first. The ordinary fast path would
+// stop at their matching tails and never see the only covering copy.
+func TestCompletionTargetLegacyFooterCoverage(t *testing.T) {
+	const delay = 50 * time.Millisecond
+	zero, one := int64(0), int64(1)
+	for _, tc := range []struct {
+		name         string
+		otherFooter  *int64
+		pinned       bool
+		fiveReplicas bool
+		coverAfter   time.Duration
+		callerBudget time.Duration
+		wantWait     time.Duration
+		wantErr      error
+	}{
+		{name: "one short footer", coverAfter: delay, wantWait: delay},
+		{name: "two short footers", otherFooter: &one, coverAfter: delay, wantWait: delay},
+		{name: "fourth reply covers without fifth", fiveReplicas: true, coverAfter: delay, wantWait: delay},
+		{name: "pinned target skips extra wait", pinned: true},
+		{name: "split footers require verification", otherFooter: &zero, wantErr: werr.ErrFileWriterFenceFailed},
+		{name: "missing coverage", wantWait: legacyFooterCoverageWait, wantErr: werr.ErrSegmentNoQualifiedReplica},
+		{name: "caller deadline", callerBudget: delay, wantWait: delay, wantErr: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				short := func(context.Context) (int64, error) { return 0, nil }
+				release := make(chan struct{})
+				defer close(release)
+				stalled := func(context.Context) (int64, error) { <-release; return -1, errors.New("offline") }
+				clients := []*quorumFastClient{
+					{fence: short, finalizedLAC: &one},
+					{fence: short, finalizedLAC: tc.otherFooter},
+					{fence: stalled},
+				}
+				if tc.coverAfter > 0 {
+					clients[2].fence = func(context.Context) (int64, error) {
+						time.Sleep(tc.coverAfter)
+						return 1, nil
+					}
+				}
+				if tc.fiveReplicas {
+					clients = append(clients, &quorumFastClient{fence: short}, &quorumFastClient{fence: stalled})
+				}
+				h, q := newQuorumFastHandle(clients, "service")
+				md := mocks_meta.NewMetadataProvider(t)
+				h.metadata, h.quorumInfo = md, q
+				initial := &meta.SegmentMeta{Revision: 1, Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Active, LastEntryId: -1, Quorum: q}}
+				h.segmentMetaCache.Store(initial)
+				ctx := t.Context()
+				switch {
+				case tc.callerBudget > 0:
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tc.callerBudget)
+					defer cancel()
+				case tc.pinned:
+					initial.Metadata.CompletionTargetLac = &one
+				default:
+					md.EXPECT().GetSegmentMetadata(mock.Anything, h.logName, h.segmentId).Return(initial, nil).Once()
+					if tc.wantErr == nil {
+						expectCompletionTarget(md, h, one)
+					}
+				}
+				start := time.Now()
+				lac, err := h.fenceForCompletion(ctx, q, returnOnSafeQuorum)
+				require.Equal(t, tc.wantWait, time.Since(start))
+				require.ErrorIs(t, err, tc.wantErr)
+				got := h.segmentMetaCache.Load().Metadata
+				require.Equal(t, proto.SegmentState_Active, got.State)
+				if tc.wantErr != nil {
+					require.Nil(t, got.CompletionTargetLac)
+					return
+				}
+				require.Equal(t, one, lac)
+				require.Equal(t, &one, got.CompletionTargetLac)
+				require.EqualValues(t, -1, h.confirmedLAC())
+			})
 		})
 	}
 }

@@ -33,7 +33,11 @@ import (
 	"github.com/zilliztech/woodpecker/proto"
 )
 
-const openWriterReplicaGracePeriod = 30 * time.Second
+const (
+	openWriterReplicaGracePeriod = 30 * time.Second
+	// Bound only the extra foreground wait for a copy covering a legacy footer.
+	legacyFooterCoverageWait = time.Second
+)
 
 var errReplicaGracePeriodExpired = errors.New("replica grace period expired after OpenWriter quorum")
 
@@ -47,8 +51,26 @@ const (
 // Keep the physical tails used to resolve lac separate from decisions made
 // by earlier clients that may already have written immutable footers.
 type fenceQuorumResult struct {
-	lac           int64
-	finalizedLACs []int64
+	lac            int64
+	maxLastEntryID int64
+	successCount   int
+	finalizedLACs  []int64
+}
+
+func (f fenceQuorumResult) footersMatch(target int64) bool {
+	for _, lac := range f.finalizedLACs {
+		if lac != target {
+			return false
+		}
+	}
+	return true
+}
+
+// Identical physical tails fix the Fence result, but the remaining RPCs
+// may still find the only copy covering an earlier completion decision.
+func (f fenceQuorumResult) needsCoverage() bool {
+	return len(f.finalizedLACs) > 0 && f.finalizedLACs[0] > f.maxLastEntryID &&
+		f.footersMatch(f.finalizedLACs[0])
 }
 
 type replicaRPCResult struct {
