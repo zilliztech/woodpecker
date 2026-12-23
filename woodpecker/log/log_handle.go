@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	"github.com/zilliztech/woodpecker/common/config"
@@ -117,6 +118,11 @@ type logHandleImpl struct {
 	cancel      context.CancelFunc
 	cleanupWg   sync.WaitGroup
 	cleanupDone chan struct{}
+
+	// The log handle lock serializes creates. Preserve the identity of an
+	// ambiguous create across retries, including a retry by the other path.
+	createSegmentID int64
+	createToken     string
 
 	// select quorumNode
 	selectQuorumFunc func(context.Context) (*proto.QuorumInfo, error)
@@ -787,14 +793,18 @@ func (l *logHandleImpl) createNewSegmentMetaWithID(ctx context.Context, segmentN
 }
 
 func (l *logHandleImpl) storeNewSegmentMeta(ctx context.Context, segmentNo int64, quorumInfo *proto.QuorumInfo) (*meta.SegmentMeta, error) {
-	// construct new segment metadata
+	if l.createToken == "" || l.createSegmentID != segmentNo {
+		l.createSegmentID = segmentNo
+		l.createToken = uuid.NewString()
+	}
 	newSegmentMetadata := &proto.SegmentMetadata{
-		SegNo:       segmentNo,
-		CreateTime:  time.Now().UnixMilli(),
-		State:       proto.SegmentState_Active,
-		LastEntryId: -1,
-		Size:        0,
-		Quorum:      quorumInfo,
+		CreationToken: l.createToken,
+		SegNo:         segmentNo,
+		CreateTime:    time.Now().UnixMilli(),
+		State:         proto.SegmentState_Active,
+		LastEntryId:   -1,
+		Size:          0,
+		Quorum:        quorumInfo,
 	}
 	segMeta := &meta.SegmentMeta{
 		Metadata: newSegmentMetadata,
@@ -806,6 +816,7 @@ func (l *logHandleImpl) storeNewSegmentMeta(ctx context.Context, segmentNo int64
 		return nil, err
 	}
 
+	l.createToken = ""
 	return segMeta, nil
 }
 
@@ -1236,6 +1247,7 @@ func (l *logHandleImpl) Close(ctx context.Context) error {
 	l.Lock()
 	defer l.Unlock()
 
+	l.createToken = ""
 	lastError := l.completeAllSegmentHandlesUnsafe(ctx)
 
 	// Clear the segment handles map to prevent memory leaks

@@ -1083,6 +1083,9 @@ func (e *metadataProviderEtcd) StoreSegmentMetadata(ctx context.Context, logName
 	).Then(
 		// Create segmentKey with segmentMetadata
 		clientv3.OpPut(segmentKey, string(segmentMetadata)),
+	).Else(
+		clientv3.OpGet(e.keyBuilder.BuildLogKey(logName), clientv3.WithKeysOnly()),
+		clientv3.OpGet(segmentKey),
 	).Commit()
 	if err != nil {
 		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "store_segment_metadata", "error").Inc()
@@ -1091,14 +1094,10 @@ func (e *metadataProviderEtcd) StoreSegmentMetadata(ctx context.Context, logName
 		return werr.ErrMetadataCreateSegment.WithCauseErr(err)
 	}
 
-	if !txnResp.Succeeded {
+	if !txnResp.Succeeded && !recoverSegmentCreate(txnResp, segmentMeta) {
 		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "store_segment_metadata", "error").Inc()
 		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "store_segment_metadata", "error").Observe(float64(time.Since(startTime).Milliseconds()))
-		// The txn guards two conditions: the parent log exists AND the segment does not
-		// exist yet. Disambiguate (cheap read on this rare error path) so the returned
-		// error is accurate — the resurrection guard rejects writes whose parent log was
-		// deleted, which is NOT "segment already exists".
-		if logResp, getErr := e.client.Get(ctx1, e.keyBuilder.BuildLogKey(logName)); getErr == nil && len(logResp.Kvs) == 0 {
+		if len(txnResp.Responses[0].GetResponseRange().Kvs) == 0 {
 			logger.Ctx(ctx).Warn("reject segment store: parent log no longer exists",
 				zap.String("logName", logName), zap.Int64("segmentId", segmentMeta.Metadata.GetSegNo()))
 			return werr.ErrMetadataKeyNotExists.WithCauseErrMsg(
@@ -1110,14 +1109,37 @@ func (e *metadataProviderEtcd) StoreSegmentMetadata(ctx context.Context, logName
 			fmt.Sprintf("segment metadata already exists for logName:%s segmentId:%d", logName, segmentMeta.Metadata.GetSegNo()),
 		)
 	}
-	// update revision
-	segmentMeta.Revision = txnResp.Header.Revision
+	if txnResp.Succeeded {
+		segmentMeta.Revision = txnResp.Header.Revision
+	}
 	metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "store_segment_metadata", "success").Inc()
 	metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "store_segment_metadata", "success").Observe(float64(time.Since(startTime).Milliseconds()))
 	// Update segment state metric: new segment created
 	logIdStr := strconv.FormatInt(logId, 10)
 	metrics.WpClientSegmentState.WithLabelValues(e.logNs, logIdStr, segmentMeta.Metadata.State.String()).Inc()
 	return nil
+}
+
+// Read the winner at the same revision as the failed compare. A token
+// identifies a create, not continuing ownership. Only an unmodified Active
+// record can be adopted, with the original quorum and revision.
+func recoverSegmentCreate(resp *clientv3.TxnResponse, segment *SegmentMeta) bool {
+	want := segment.Metadata
+	if want.CreationToken == "" || want.State != proto.SegmentState_Active || len(resp.Responses[0].GetResponseRange().Kvs) == 0 {
+		return false
+	}
+	kvs := resp.Responses[1].GetResponseRange().Kvs
+	if len(kvs) == 0 || kvs[0].CreateRevision != kvs[0].ModRevision {
+		return false
+	}
+	var existing proto.SegmentMetadata
+	if err := pb.Unmarshal(kvs[0].Value, &existing); err != nil || existing.CreationToken != want.CreationToken ||
+		existing.SegNo != want.SegNo || existing.State != proto.SegmentState_Active {
+		return false
+	}
+	segment.Metadata = &existing
+	segment.Revision = kvs[0].ModRevision
+	return true
 }
 
 func (e *metadataProviderEtcd) UpdateSegmentMetadata(ctx context.Context, logName string, logId int64, segmentMeta *SegmentMeta, oldState proto.SegmentState) error {
