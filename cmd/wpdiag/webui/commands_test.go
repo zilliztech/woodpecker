@@ -27,10 +27,16 @@ func TestPhysicalCommandsRequireExplicitStorageNamespace(t *testing.T) {
 		_, err = commandArguments(q, def, browserSession{})
 		require.Error(t, err)
 		q.Flags["root-path"] = json.RawMessage(`"wal-root"`)
+		if name == "segment inspect" {
+			q.Flags["target-lac"] = json.RawMessage(`"-1"`)
+		}
 		args, err := commandArguments(q, def, browserSession{})
 		require.NoError(t, err)
 		require.Contains(t, strings.Join(args, " "), "--bucket=bucket-a")
 		require.Contains(t, strings.Join(args, " "), "--root-path=wal-root")
+		if name == "segment inspect" {
+			require.Contains(t, args, "--target-lac=-1")
+		}
 	}
 }
 

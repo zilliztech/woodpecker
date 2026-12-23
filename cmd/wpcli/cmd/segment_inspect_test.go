@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -616,6 +617,7 @@ func TestSegmentInspectInvalidTargetOptions(t *testing.T) {
 		{"--target-lac=-2", "--bucket=a", "--root-path=b"},
 		{"--target-lac=0", "--from-block=1", "--bucket=a", "--root-path=b"},
 		{"--target-lac=0"}, {"--target-lac=-1", "--bucket=a"},
+		{"--target-lac=0", "--max-blocks=-1", "--bucket=a", "--root-path=b"},
 	} {
 		cmd := newSegmentInspectCommand()
 		cmd.SetArgs(append([]string{"mylog", "3"}, args...))
@@ -687,4 +689,86 @@ func TestSegmentInspectTargetWildcardListener(t *testing.T) {
 	req := inspectRequest{logID: 7, segmentID: 3, checkTarget: true, location: scanLocation{"tenant", "wal"}}
 	require.True(t, req.readPage(srv.URL, client.Member{ID: "node-1"}).answered())
 	require.False(t, req.readPage(srv.URL, client.Member{ID: "node-2"}).answered())
+}
+
+func TestSegmentInspectTargetPages(t *testing.T) {
+	inspectTestGlobals(t)
+	Globals.Timeout = 30 * time.Second
+	for _, tc := range []struct {
+		name   string
+		budget int64
+		exit   int
+	}{
+		{"default", 0, 0}, {"above server limit", 100000, 0}, {"exact budget", 4097, 0}, {"limited", 4096, 8},
+		{"no progress", 0, 8}, {"repeated page", 0, 8}, {"changed footer", 0, 8},
+		{"changed file", 0, 8}, {"changed tenant", 0, 8}, {"unavailable", 0, 8}, {"no footer", 0, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const total = int64(4097)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				from, _ := strconv.ParseInt(q.Get("from_block"), 10, 64)
+				limit, _ := strconv.ParseInt(q.Get("max_blocks"), 10, 64)
+				if q.Get("bucket_name") != "tenant" || q.Get("root_path") != "wal" || from > total {
+					http.Error(w, "invalid request", http.StatusBadRequest)
+					return
+				}
+				if limit <= 0 || limit > 4096 {
+					limit = 4096
+				}
+				end := min(from+limit, total)
+				root, size, lac := "wal", int64(8192), total-1
+				sealed, known := true, total
+				if tc.name == "no footer" {
+					sealed, known, lac = false, -1, -1
+				}
+				if from != 0 {
+					switch tc.name {
+					case "no progress":
+						end = from
+					case "repeated page":
+						from = 0
+						end = 4096
+					case "changed footer":
+						lac--
+					case "changed file":
+						size++
+					case "changed tenant":
+						root = "foreign"
+					case "unavailable":
+						http.Error(w, "offline", http.StatusServiceUnavailable)
+						return
+					}
+				}
+				blocks := make([]inspectBlock, 0, end-from)
+				for i := from; i < end; i++ {
+					blocks = append(blocks, inspectBlock{Number: i, Status: blockStatusOK, FirstEntryID: i, LastEntryID: i, LastGoodEntryID: i, RecordsOK: 1})
+				}
+				stop := surveyStopEnd
+				if end < total {
+					stop = surveyStopBound
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"node_id": "n1", "log_id": 7, "segment_id": 3, "source": "local_staged",
+					"bucket_name": "tenant", "root_path": root, "local": map[string]any{"data_log_bytes": size},
+					"survey": map[string]any{"sealed": sealed, "lac": lac, "total_blocks_known": known, "index_usable": sealed,
+						"blocks": blocks, "stop_reason": stop, "stopped_early": end < total},
+				})
+			}))
+			t.Cleanup(srv.Close)
+			ac := client.New(srv.URL, client.ClientOpts{NodeAdminURLs: map[string]string{"n1": srv.URL}})
+			members := &client.Memberlist{Members: []client.Member{{ID: "n1"}}}
+			req := inspectRequest{logID: 7, segmentID: 3, checkTarget: true, maxBlocks: tc.budget, location: scanLocation{"tenant", "wal"}}
+			nodes := inspectEachNode(ac, members, &proto.QuorumInfo{Nodes: []string{"n1"}}, req)
+			findings, err := inspectCompletion(nodes, 1, total-1)
+			require.Equal(t, tc.exit, wperrors.ExitCodeFor(err), findings)
+			if tc.name == "no footer" {
+				require.Contains(t, strings.Join(findings, " "), "verified local tail 4096")
+				require.Contains(t, strings.Join(findings, " "), "candidate for same-target completion")
+			}
+			if tc.budget == 4096 {
+				require.Len(t, nodes[0].Blocks, 4096)
+			}
+		})
+	}
 }

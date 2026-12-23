@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -33,14 +34,18 @@ func newSegmentInspectCommand() *cobra.Command {
 		Short: "Walk a segment's blocks on every replica and report what is wrong where",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if cmd.Flags().Changed("target-lac") && (targetLAC < -1 || fromBlock != 0) {
-				return wperrors.NewUsageError("--target-lac requires a target of at least -1 and a walk from block 0")
-			}
 			if (bucket == "") != (rootPath == "") {
 				return wperrors.NewUsageError("--bucket and --root-path must be provided together")
 			}
-			if cmd.Flags().Changed("target-lac") && bucket == "" {
-				return wperrors.NewUsageError("--target-lac requires --bucket and --root-path")
+			if cmd.Flags().Changed("target-lac") {
+				switch {
+				case targetLAC < -1 || fromBlock != 0:
+					return wperrors.NewUsageError("--target-lac requires a target of at least -1 and a walk from block 0")
+				case maxBlocks < 0:
+					return wperrors.NewUsageError("--target-lac requires a non-negative --max-blocks")
+				case bucket == "":
+					return wperrors.NewUsageError("--target-lac requires --bucket and --root-path")
+				}
 			}
 			segmentID, parseErr := strconv.ParseInt(args[1], 10, 64)
 			if parseErr != nil {
@@ -67,7 +72,7 @@ func newSegmentInspectCommand() *cobra.Command {
 	cmd.Flags().StringVar(&bucket, "bucket", "", "Storage bucket; pair with --root-path (otherwise discovered on each node)")
 	cmd.Flags().StringVar(&rootPath, "root-path", "", "Storage instance root path; pair with --bucket")
 	cmd.Flags().Int64Var(&fromBlock, "from-block", 0, "First block to walk (default: the start of the segment)")
-	cmd.Flags().Int64Var(&maxBlocks, "max-blocks", 0, "Stop after this many blocks per node (default: the node's own bound)")
+	cmd.Flags().Int64Var(&maxBlocks, "max-blocks", 0, "Limit blocks per node (default: one server page, or all pages with --target-lac)")
 	return cmd
 }
 
@@ -100,6 +105,7 @@ type inspectBlock struct {
 
 // inspectNode is one replica's survey, or the reason it has none.
 type inspectNode struct {
+	dataLogBytes int64          // Check for changes between pages of the same local file.
 	Node         string         `json:"node"`
 	NodeID       string         `json:"node_id,omitempty"`
 	State        string         `json:"state"`
@@ -256,11 +262,60 @@ func inspectEachNode(ac *client.Client, members *client.Memberlist, quorum *prot
 			continue
 		}
 		seen[origin] = true
-		n := req.readPage(adminURL, member)
+		n := req.readReplica(adminURL, member)
 		n.Node, n.NodeID = addr, member.ID
 		results = append(results, n)
 	}
 	return results
+}
+
+// Target inspection needs one continuous survey from block zero. The server
+// caps each page independently of the caller's total budget for this replica.
+func (req inspectRequest) readReplica(adminURL string, member client.Member) inspectNode {
+	if !req.checkTarget {
+		return req.readPage(adminURL, member)
+	}
+	started := time.Now()
+	budget := req.maxBlocks
+	req.maxBlocks = scanMaxBlocks
+	if budget > 0 {
+		req.maxBlocks = min(req.maxBlocks, budget)
+	}
+	n := req.readPage(adminURL, member)
+	for n.answered() && n.Source == "local_staged" && n.StopReason == surveyStopBound {
+		next := int64(len(n.Blocks))
+		if next <= req.fromBlock || n.Blocks[next-1].Number != next-1 {
+			n.State, n.Detail = posBadResponse, "block survey did not advance continuously"
+			break
+		}
+		if budget > 0 {
+			if next >= budget {
+				break
+			}
+			req.maxBlocks = min(scanMaxBlocks, budget-next)
+		}
+		if Globals.Timeout > 0 && time.Since(started) >= Globals.Timeout {
+			n.Detail = "survey exceeded the time budget, increase --timeout"
+			break
+		}
+		req.fromBlock = next
+		page := req.readPage(adminURL, member)
+		if !page.answered() {
+			return page
+		}
+		if page.Source != n.Source || page.Sealed != n.Sealed || page.LAC != n.LAC ||
+			page.IndexUsable != n.IndexUsable || page.TotalBlocks != n.TotalBlocks || page.dataLogBytes != n.dataLogBytes {
+			n.State, n.Detail = posBadResponse, "local file or footer changed during inspection"
+			break
+		}
+		if len(page.Blocks) == 0 || page.Blocks[0].Number != next {
+			n.State, n.Detail = posBadResponse, "missing or repeated block survey page"
+			break
+		}
+		n.Blocks = append(n.Blocks, page.Blocks...)
+		n.StoppedEarly, n.StopReason, n.StopOffset = page.StoppedEarly, page.StopReason, page.StopOffset
+	}
+	return n
 }
 
 func (req inspectRequest) readPage(adminURL string, member client.Member) inspectNode {
@@ -288,7 +343,10 @@ func (req inspectRequest) readPage(adminURL string, member client.Member) inspec
 		LogID     *int64 `json:"log_id"`
 		SegmentID *int64 `json:"segment_id"`
 		Source    string `json:"source"`
-		Survey    struct {
+		Local     struct {
+			DataLogBytes int64 `json:"data_log_bytes"`
+		} `json:"local"`
+		Survey struct {
 			Blocks           []inspectBlock `json:"blocks"`
 			Sealed           bool           `json:"sealed"`
 			TotalBlocksKnown int32          `json:"total_blocks_known"`
@@ -309,11 +367,16 @@ func (req inspectRequest) readPage(adminURL string, member client.Member) inspec
 			n.State, n.Detail = posBadResponse, "survey does not identify the requested storage instance, log and segment"
 			return n
 		}
+		if req.maxBlocks > 0 && int64(len(resp.Survey.Blocks)) > req.maxBlocks {
+			n.State, n.Detail = posBadResponse, "survey exceeded the requested block limit"
+			return n
+		}
 		if !matchesInspectMember(adminURL, member, resp.NodeID) {
 			n.State, n.Detail = posBadResponse, "survey does not identify the expected quorum member"
 			return n
 		}
 	}
+	n.dataLogBytes = resp.Local.DataLogBytes
 	n.State, n.Source = posOK, resp.Source
 	n.Blocks, n.Sealed, n.TotalBlocks = resp.Survey.Blocks, resp.Survey.Sealed, resp.Survey.TotalBlocksKnown
 	n.StoppedEarly, n.StopReason = resp.Survey.StoppedEarly, resp.Survey.StopReason

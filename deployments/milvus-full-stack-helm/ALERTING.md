@@ -109,9 +109,11 @@ Use the rule's node/log/reader labels to narrow the investigation; do not reset 
 
 C10 checks for an estimated increase of at least three `open_log_writer`
 operations with `fence_error` in five minutes and no observed success for
-the same log in that window. Lock errors are excluded. A successful reopen
-on a new pod suppresses the alert even when the first success sample is
-already positive. Scrape gaps and counter resets can hide failures.
+the same log in that window. Lock errors are excluded. A newly observed
+failure series contributes its highest sample, including the first scrape.
+Existing reporters contribute their increase. A success on another pod
+suppresses the alert even on its first sample. Scrape gaps and counter
+resets can skew the estimate.
 Use the client logs to distinguish transport, coverage and alignment errors.
 
 ## Email notification profiles

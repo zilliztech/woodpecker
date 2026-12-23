@@ -12307,7 +12307,7 @@
         {
           "name": "max-blocks",
           "type": "int",
-          "description": "Stop after this many blocks per node (default: the node's own bound)",
+          "description": "Limit blocks per node (default: one server page, or all pages with --target-lac)",
           "global": false,
           "default": "",
           "required": false
@@ -12334,6 +12334,14 @@
           "description": "Use explicit etcd settings only; requires --etcd and --meta-prefix, skips context and Admin discovery",
           "global": false,
           "default": "",
+          "required": false
+        },
+        {
+          "name": "target-lac",
+          "type": "int",
+          "description": "Compare service replica footers and verified local prefixes with an OpenWriter target (requires --bucket and --root-path, read-only) (default -1)",
+          "global": false,
+          "default": "-1",
           "required": false
         },
         {
@@ -12431,7 +12439,7 @@
       "execution": "process",
       "visual": "",
       "example": "wp segment inspect my-channel 1 --bucket milvus-bucket --root-path milvus/wp --etcd 127.0.0.1:32379 --meta-prefix milvus-prod/woodpecker",
-      "interpretation": "Walks local blocks and records to locate damage boundaries; it can report later recoverable entries despite a bad block. no_local_blocks says nothing about shared object integrity. Use actual timestamps/metadata separately; --max-blocks bounds the survey.",
+      "interpretation": "Walks local blocks and records to locate damage boundaries. no_local_blocks leaves shared object integrity unknown. Use --max-blocks to bound the survey. For a blocked service writer, pass --target-lac with the recorded Fence target to compare each local footer and verified prefix from block zero. This read-only check never changes a footer or metadata.",
       "reference": "https://zilliztech.github.io/woodpecker/docs.html#operations-cli-segment"
     },
     {

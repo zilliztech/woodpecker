@@ -507,10 +507,17 @@ groups:
 
   # Recovery happens before the new writer's Auditor starts. Group across
   # reporters so a successful handoff clears failures from the previous pod.
+  # CounterVec creates the series on its first failure. For new reporters
+  # use the observed count, including the first scrape. The left side of
+  # "or" wins per series so those failures are counted only once.
   - alert: WoodpeckerOpenWriterRecoveryBlocked
     expr: |
       sum by (cluster, namespace, woodpecker_id, log_ns, log_id) (
-        increase(woodpecker_client_log_handle_operations_total{ {{ include "wp.alertClient" . }},operation="open_log_writer",status="fence_error"}[5m])
+        (
+          max_over_time(woodpecker_client_log_handle_operations_total{ {{ include "wp.alertClient" . }},operation="open_log_writer",status="fence_error"}[5m])
+          unless woodpecker_client_log_handle_operations_total{ {{ include "wp.alertClient" . }},operation="open_log_writer",status="fence_error"} offset 5m
+        )
+        or increase(woodpecker_client_log_handle_operations_total{ {{ include "wp.alertClient" . }},operation="open_log_writer",status="fence_error"}[5m])
       ) >= 3
       unless
       sum by (cluster, namespace, woodpecker_id, log_ns, log_id) (

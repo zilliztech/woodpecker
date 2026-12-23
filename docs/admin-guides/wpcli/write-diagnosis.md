@@ -95,8 +95,9 @@ An existing Completed segment stalled in replay needs a separate investigation.
    With the coverage check installed, `Cannot publish completed segment`
    gives the finalized and qualified counts.
 3. A lock failure calls for checking writer ownership. A transport failure calls
-   for checking access to the original node with automatic opens paused. The OpenWriter histogram counts
-   for `operation="complete"` can help distinguish these other outcomes.
+   for checking access to the original node with automatic opens paused.
+   The OpenWriter histogram counts for `operation="complete"` can help
+   distinguish these other outcomes.
 
 | Metric and result | Interpretation |
 |---|---|
@@ -140,8 +141,12 @@ positions. Use the same explicit bucket and root path for every replica.
 Target inspection requires both flags and a separate admin endpoint for
 each member. Use direct pod addresses or one port-forward per pod. A node
 with a wildcard listener also needs a matching member ID from `/admin/node/status`.
-Inspection checks local staged files from block zero. A local footer can record
-a LAC past the end of the data. It does not establish object publication.
+Target inspection starts at block zero and follows server pages automatically.
+An explicit `--max-blocks` limits the total blocks inspected per replica.
+The CLI stops requesting new pages for a replica after `--timeout`. Changed
+files, missing pages and incomplete scans leave the result uncertain.
+A local footer can record a LAC past the end of the data. It does not
+establish object publication.
 Use `--target-lac=-1` only for a recorded empty target. Omitting the flag runs
 the normal reader inspection.
 
@@ -149,7 +154,7 @@ the normal reader inspection.
 |---|---|
 | At least Aq matching footers, including one verified prefix through the target | Check for a lost RPC reply or metadata update. Recheck metadata. Keep automatic opens paused until recovery can enforce the original target |
 | A full verified prefix with no readable footer | Preserve this volume. Escalate for recovery that enforces the original target before sending Complete |
-| Only short copies, unknown surveys or fewer than Aq finalizations | Restore access to the original replicas. Inspect incomplete scans again from block zero with a sufficient block budget. Check backups if the volume was lost |
+| Only short copies, unknown surveys or fewer than Aq finalizations | Restore access to the original replicas. Repeat incomplete scans without a block limit and increase `--timeout` if needed. Check backups if the volume was lost |
 | A conflicting footer or different targets across opens | Keep writes paused. Escalate with the metadata revisions, all attempts and volume snapshots before attempting another open |
 
 Exit 0 means the surveyed files satisfy the checks. Exit 8 means incomplete

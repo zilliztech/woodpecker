@@ -277,7 +277,7 @@ tests:
   input_series:
   - &blocked_writer
     series: woodpecker_client_log_handle_operations_total{cluster="local",namespace="milvus-stack",woodpecker_id="milvus",component="streamingnode",pod="sn-1",log_ns="tenant-a",log_id="8",operation="open_log_writer",status="fence_error"}
-    values: 0+1x24
+    values: _ 1+1x23
   - series: woodpecker_client_log_handle_operations_total{cluster="local",namespace="milvus-stack",woodpecker_id="milvus",component="streamingnode",pod="sn-2",log_ns="tenant-b",log_id="8",operation="open_log_writer",status="success"}
     values: 0+1x24
   - series: woodpecker_client_log_handle_operations_total{cluster="local",namespace="milvus-stack",woodpecker_id="milvus",component="streamingnode",log_ns="tenant-a",log_id="9",operation="open_log_writer",status="lock_error"}
@@ -332,3 +332,42 @@ tests:
     exp_samples:
     - labels: '{}'
       value: 0
+
+- name: Count first observed Fence failures once per reporter before grouping by log
+  interval: 15s
+  input_series:
+  - series: woodpecker_client_log_handle_operations_total{cluster="local",namespace="milvus-stack",woodpecker_id="milvus",component="streamingnode",pod="sn-1",log_ns="tenant-a",log_id="8",operation="open_log_writer",status="fence_error"}
+    values: _ 3+0x32
+  - series: woodpecker_client_log_handle_operations_total{cluster="local",namespace="milvus-stack",woodpecker_id="milvus",component="streamingnode",pod="sn-1",log_ns="tenant-a",log_id="9",operation="open_log_writer",status="fence_error"}
+    values: _ 1 2 3+0x30
+  - series: woodpecker_client_log_handle_operations_total{cluster="local",namespace="milvus-stack",woodpecker_id="milvus",component="streamingnode",pod="sn-1",log_ns="tenant-a",log_id="10",operation="open_log_writer",status="fence_error"}
+    values: _ 1+0x32
+  - series: woodpecker_client_log_handle_operations_total{cluster="local",namespace="milvus-stack",woodpecker_id="milvus",component="streamingnode",pod="sn-2",log_ns="tenant-a",log_id="10",operation="open_log_writer",status="fence_error"}
+    values: _ 1+0x32
+  - series: woodpecker_client_log_handle_operations_total{cluster="local",namespace="milvus-stack",woodpecker_id="milvus",component="streamingnode",pod="sn-3",log_ns="tenant-a",log_id="10",operation="open_log_writer",status="fence_error"}
+    values: _ 1+0x32
+  - series: woodpecker_client_log_handle_operations_total{cluster="local",namespace="milvus-stack",woodpecker_id="milvus",component="streamingnode",pod="sn-1",log_ns="tenant-a",log_id="11",operation="open_log_writer",status="fence_error"}
+    values: _ 1 2+0x31
+  - series: woodpecker_client_log_handle_operations_total{cluster="local",namespace="milvus-stack",woodpecker_id="milvus",component="streamingnode",pod="sn-1",log_ns="tenant-a",log_id="12",operation="open_log_writer",status="fence_error"}
+    values: 7+0x23 0 3+0x7
+  promql_expr_test:
+  - expr: count(ALERTS{rule_id="C10",alertstate="firing",log_id=~"8|9|10"}) or vector(0)
+    eval_time: 3m
+    exp_samples:
+    - labels: '{}'
+      value: 3
+  - expr: count(ALERTS{rule_id="C10",alertstate="firing",log_id="11"}) or vector(0)
+    eval_time: 3m
+    exp_samples:
+    - labels: '{}'
+      value: 0
+  - expr: count(ALERTS{rule_id="C10",alertstate="firing"}) or vector(0)
+    eval_time: 6m
+    exp_samples:
+    - labels: '{}'
+      value: 0
+  - expr: count(ALERTS{rule_id="C10",alertstate="firing",log_id="12"}) or vector(0)
+    eval_time: 8m
+    exp_samples:
+    - labels: '{}'
+      value: 1

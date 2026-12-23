@@ -150,9 +150,10 @@ def main():
         groups = request(PROM, "/api/v1/rules")["data"]["groups"]
         rules = [r for g in groups if g["name"] == "woodpecker-full-stack" for r in g["rules"]]
         alerts = [r for r in rules if r["type"] == "alerting"]
-        expected = {f"{prefix}{i}" for prefix, end in [("R",7),("F",9),("S",6),("C",10)] for i in range(1,end+1)}
+        sources = Path(__file__).resolve().parents[1] / "alerting-sources.json"
+        expected = set(json.loads(sources.read_text())["alert_rule_ids"])
         if {r["labels"].get("rule_id") for r in alerts} != expected:
-            raise RuntimeError("Unexpected Woodpecker alert rule IDs, expected the 31 reference alerts plus C10")
+            raise RuntimeError("Woodpecker alert rule IDs differ from alerting-sources.json")
         bad = [r["name"] for r in rules if r["health"] != "ok" or r.get("lastError")]
         if bad:
             raise RuntimeError("Rule evaluation errors: " + str(bad))
