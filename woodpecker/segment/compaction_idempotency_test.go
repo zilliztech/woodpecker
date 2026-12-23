@@ -33,6 +33,112 @@ import (
 	"github.com/zilliztech/woodpecker/proto"
 )
 
+func TestCompactionFinalizeFallbackGuards(t *testing.T) {
+	const lac = int64(10)
+	for _, tc := range []struct {
+		name       string
+		state      proto.SegmentState
+		last       int64
+		revision   int64
+		refreshErr error
+		wantErr    error
+	}{
+		{"truncated", proto.SegmentState_Truncated, lac, 2, nil, werr.ErrMetadataRevisionInvalid},
+		{"sealed elsewhere", proto.SegmentState_Sealed, lac, 2, nil, werr.ErrMetadataRevisionInvalid},
+		{"different boundary", proto.SegmentState_Completed, lac - 1, 2, nil, werr.ErrMetadataRevisionInvalid},
+		{"replaced", proto.SegmentState_Completed, lac, 2, nil, werr.ErrMetadataRevisionInvalid},
+		{"deleted", 0, 0, 0, werr.ErrSegmentNotFound, werr.ErrSegmentNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := config.NewConfiguration()
+			require.NoError(t, err)
+			cfg.Woodpecker.Storage.Type = "service"
+			md := mocks_meta.NewMetadataProvider(t)
+			pool := mocks_logstore_client.NewLogStoreClientPool(t)
+			node := mocks_logstore_client.NewLogStoreClient(t)
+			original := &meta.SegmentMeta{Metadata: &proto.SegmentMetadata{
+				SegNo: 1, State: proto.SegmentState_Completed, LastEntryId: lac,
+				Quorum: &proto.QuorumInfo{Nodes: []string{"tail"}},
+			}, Revision: 1}
+			latest := &meta.SegmentMeta{Metadata: &proto.SegmentMetadata{SegNo: 1, State: tc.state, LastEntryId: tc.last}, Revision: tc.revision}
+			md.EXPECT().GetSegmentMetadata(mock.Anything, "testLog", int64(1)).Return(original, nil).Once()
+			md.EXPECT().GetSegmentMetadata(mock.Anything, "testLog", int64(1)).Return(latest, tc.refreshErr).Once()
+			pool.EXPECT().GetLogStoreClient(mock.Anything, "tail").Return(node, nil).Once()
+			node.EXPECT().SegmentCompact(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), lac).
+				Return(nil, werr.ErrSegmentCompactionNeedsFinalize).Once()
+			// No Complete or metadata write is permitted after the snapshot changes.
+			handle := NewSegmentHandle(t.Context(), 1, "testLog", original, md, pool, cfg, false, nil)
+			require.ErrorIs(t, handle.Compact(t.Context()), tc.wantErr)
+		})
+	}
+}
+
+func TestCompactionFinalizeFallbackOrderAndRetry(t *testing.T) {
+	const lac = int64(10)
+	for _, tc := range []struct {
+		name         string
+		otherHealthy bool
+		localLast    int64
+		completeErr  error
+		wantErr      error
+	}{
+		{name: "later replica succeeds", otherHealthy: true},
+		{name: "repair and retry", localLast: lac},
+		{name: "lost complete response", localLast: -1, completeErr: context.DeadlineExceeded, wantErr: context.DeadlineExceeded},
+		{name: "replica fell behind", localLast: lac - 1, wantErr: werr.ErrSegmentCompactionDataBehind},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := config.NewConfiguration()
+			require.NoError(t, err)
+			cfg.Woodpecker.Storage.Type = "service"
+			md := mocks_meta.NewMetadataProvider(t)
+			pool := mocks_logstore_client.NewLogStoreClientPool(t)
+			tail := mocks_logstore_client.NewLogStoreClient(t)
+			other := mocks_logstore_client.NewLogStoreClient(t)
+			q := &proto.QuorumInfo{Nodes: []string{"tail", "other"}}
+			completed := &meta.SegmentMeta{Metadata: &proto.SegmentMetadata{
+				SegNo: 1, State: proto.SegmentState_Completed, LastEntryId: lac, Quorum: q,
+			}, Revision: 1}
+			handle := NewSegmentHandle(t.Context(), 1, "testLog", completed, md, pool, cfg, false, nil).(*segmentHandleImpl)
+			pool.EXPECT().GetLogStoreClient(mock.Anything, "tail").Return(tail, nil)
+			pool.EXPECT().GetLogStoreClient(mock.Anything, "other").Return(other, nil).Once()
+			tail.EXPECT().SegmentCompact(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), lac).
+				Return(nil, werr.ErrSegmentCompactionNeedsFinalize).Once()
+			sealed := &proto.SegmentMetadata{State: proto.SegmentState_Sealed, LastEntryId: lac}
+			second := other.EXPECT().SegmentCompact(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), lac)
+			if tc.otherHealthy {
+				second.Return(sealed, nil).Once()
+			} else {
+				second.Return(nil, werr.ErrSegmentCompactionDataBehind).Once()
+				md.EXPECT().GetSegmentMetadata(mock.Anything, "testLog", int64(1)).Return(completed, nil).Once()
+				tail.EXPECT().CompleteSegment(mock.MatchedBy(func(ctx context.Context) bool {
+					_, ok := ctx.Deadline()
+					return ok
+				}), mock.Anything, mock.Anything, int64(1), int64(1), lac).Return(tc.localLast, tc.completeErr).Once()
+				if tc.wantErr == nil {
+					tail.EXPECT().SegmentCompact(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), lac).Return(sealed, nil).Once()
+				}
+			}
+
+			got, err := handle.compactSegmentQuorum(t.Context(), q, completed)
+			require.ErrorIs(t, err, tc.wantErr)
+			if tc.wantErr == nil {
+				require.Equal(t, sealed, got)
+			}
+			if tc.completeErr == nil {
+				return
+			}
+			// The RPC succeeded on the server. The next auditor pass should
+			// compact normally without issuing another Complete.
+			tail.EXPECT().SegmentCompact(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), lac).
+				Return(sealed, nil).Once()
+			got, err = handle.compactSegmentQuorum(t.Context(), q, completed)
+			require.NoError(t, err)
+			require.Equal(t, sealed, got)
+		})
+	}
+}
+
 func TestCompactAlreadySealedIsIdempotent(t *testing.T) {
 	cfg, err := config.NewConfiguration()
 	require.NoError(t, err)

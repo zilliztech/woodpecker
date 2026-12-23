@@ -35,6 +35,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/zilliztech/woodpecker/common/channel"
 	"github.com/zilliztech/woodpecker/common/config"
 	"github.com/zilliztech/woodpecker/common/metrics"
 	storageclient "github.com/zilliztech/woodpecker/common/objectstorage"
@@ -223,6 +224,93 @@ func reblockAuditorReplica(t *testing.T, path string, groupSize, entries int) {
 	}
 	output.Write(codec.EncodeRecord(footer))
 	require.NoError(t, os.WriteFile(path, output.Bytes(), 0o644))
+}
+
+// Reproduce #572 after a writer lost one fence reply and the only replica
+// covering the published tail missed Complete. No manual repair or Compact RPC.
+func TestStagedStorageService_AuditorRecoversUnfinalizedTail(t *testing.T) {
+	cfg := corruptionE2EConfig(t)
+	cluster, cfg, _, nodes := utils.StartMiniClusterWithCfg(t, 3, t.TempDir(), cfg)
+	defer cluster.StopMultiNodeCluster(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	base := newCorruptionClient(t, ctx, cfg, nodes)
+	name := fmt.Sprintf("unfinalized-tail-%d", time.Now().UnixNano())
+	require.NoError(t, base.CreateLog(ctx, name))
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 20*time.Second)
+		defer stop()
+		_, _ = base.DeleteLogSync(cleanup, name)
+	}()
+	md := base.GetMetadataProvider()
+	lm, _, err := md.OpenLog(ctx, name)
+	require.NoError(t, err)
+	logID := lm.Metadata.LogId
+	bucket, root := cfg.Minio.BucketName, cfg.Minio.RootPath
+	send, recv, _, _ := cfg.Woodpecker.ResolveClientGRPCMessageSizes()
+	pool := client.NewLogStoreClientPool(send, recv)
+	defer pool.Close(context.Background())
+
+	// Only the two short replicas finalized at LAC 1. The tail holder
+	// flushed both entries and was fenced, but never wrote a footer.
+	for i, last := range []int64{-1, 1, 0} {
+		node, err := pool.GetLogStoreClient(ctx, nodes[i])
+		require.NoError(t, err)
+		for id := int64(0); id <= last; id++ {
+			payload, err := log.MarshalMessage(&log.WriteMessage{Payload: []byte(fmt.Sprintf("entry-%d", id))})
+			require.NoError(t, err)
+			ch := channel.NewRemoteResultChannel("seed-tail")
+			_, err = node.AppendEntry(ctx, bucket, root, logID, &proto.LogEntry{SegId: 0, EntryId: id, Values: payload}, ch)
+			require.NoError(t, err)
+			result, err := ch.ReadResult(ctx)
+			require.NoError(t, err)
+			require.NoError(t, result.Err)
+			require.NoError(t, ch.Close(ctx))
+		}
+		tail, err := node.FenceSegment(ctx, bucket, root, logID, 0)
+		require.NoError(t, err)
+		require.Equal(t, last, tail)
+		if i != 1 {
+			tail, err = node.CompleteSegment(ctx, bucket, root, logID, 0, 1)
+			require.NoError(t, err)
+			require.Equal(t, last, tail)
+		}
+	}
+	now := time.Now().UnixMilli()
+	require.NoError(t, md.StoreSegmentMetadata(ctx, name, logID, &meta.SegmentMeta{Metadata: &proto.SegmentMetadata{
+		SegNo: 0, State: proto.SegmentState_Completed, LastEntryId: 1, CreateTime: now, CompletionTime: now,
+		Quorum: &proto.QuorumInfo{Es: 3, Wq: 3, Aq: 2, Nodes: nodes},
+	}}))
+
+	handle, err := base.OpenLog(ctx, name)
+	require.NoError(t, err)
+	defer handle.Close(context.Background())
+	seg, err := handle.GetExistsReadonlySegmentHandle(ctx, 0)
+	require.NoError(t, err)
+	_, err = seg.ReadBatchAdv(ctx, 1, 1, nil)
+	require.ErrorIs(t, err, werr.ErrEntryNotFound)
+	reader, err := handle.OpenLogReader(ctx, &log.LogMessageId{SegmentId: 0, EntryId: 1}, "replay")
+	require.NoError(t, err)
+	defer reader.Close(context.Background())
+	writer, err := handle.OpenLogWriter(ctx)
+	require.NoError(t, err)
+	defer writer.Close(context.Background())
+	marker := writer.Write(ctx, &log.WriteMessage{Payload: []byte("next")})
+	require.NoError(t, marker.Err)
+	readCtx, stop := context.WithTimeout(ctx, 20*time.Second)
+	defer stop()
+	tail, err := reader.ReadNext(readCtx)
+	require.NoError(t, err)
+	require.Equal(t, &log.LogMessageId{SegmentId: 0, EntryId: 1}, tail.Id)
+	require.Equal(t, []byte("entry-1"), tail.Payload)
+	next, err := readEntry(ctx, reader)
+	require.NoError(t, err)
+	require.Equal(t, marker.LogMessageId, next.Id)
+	require.Equal(t, []byte("next"), next.Payload)
+	requireCompactedCleanupSegmentState(t, ctx, handle, 0, proto.SegmentState_Sealed, 20*time.Second)
+	sealed, err := md.GetSegmentMetadata(ctx, name, 0)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), sealed.Metadata.LastEntryId)
 }
 
 func TestStagedStorageService_ConcurrentAuditorsCompaction(t *testing.T) {

@@ -1649,8 +1649,10 @@ func (s *segmentHandleImpl) fenceSegmentOnNode(ctx context.Context, node string)
 
 // compactSegmentQuorum tries SegmentCompact on each quorum node sequentially
 // until one succeeds. Returns the result from the first successful node.
-func (s *segmentHandleImpl) compactSegmentQuorum(ctx context.Context, quorumInfo *proto.QuorumInfo, expectedLastEntryId int64) (*proto.SegmentMetadata, error) {
+func (s *segmentHandleImpl) compactSegmentQuorum(ctx context.Context, quorumInfo *proto.QuorumInfo, original *meta.SegmentMeta) (*proto.SegmentMetadata, error) {
+	expectedLastEntryId := original.Metadata.LastEntryId
 	var lastError error
+	var needsFinalize []string
 	nodeFailures := make([]string, 0, len(quorumInfo.Nodes))
 	failureReasons := make([]string, 0, len(quorumInfo.Nodes))
 	logIdStr := strconv.FormatInt(s.logId, 10)
@@ -1710,13 +1712,13 @@ func (s *segmentHandleImpl) compactSegmentQuorum(ctx context.Context, quorumInfo
 		// assembled programmatically can still carry. It must not become WithTimeout(ctx, 0):
 		// that expires immediately and would fail every attempt on every node rather than
 		// bounding one.
-		attemptCtx, cancelAttempt := ctx, context.CancelFunc(func() {})
-		if attemptTimeout := s.cfg.Woodpecker.Client.Auditor.CompactionAttemptTimeout.Duration.Duration(); attemptTimeout > 0 {
-			attemptCtx, cancelAttempt = context.WithTimeout(ctx, attemptTimeout)
-		}
+		attemptCtx, cancelAttempt := s.compactionAttemptContext(ctx)
 		compactSegMetaInfo, compactErr := cli.SegmentCompact(attemptCtx, s.bucketName, s.rootPath, s.logId, s.segmentId, expectedLastEntryId)
 		cancelAttempt()
 		if compactErr != nil {
+			if s.cfg.Woodpecker.Storage.IsStorageService() && errors.Is(compactErr, werr.ErrSegmentCompactionNeedsFinalize) {
+				needsFinalize = append(needsFinalize, node)
+			}
 			reason := classifyCompactionFailureReason(compactErr)
 			nodeFailures = append(nodeFailures, fmt.Sprintf("%s:%s", node, reason))
 			failureReasons = append(failureReasons, reason)
@@ -1746,6 +1748,30 @@ func (s *segmentHandleImpl) compactSegmentQuorum(ctx context.Context, quorumInfo
 		return compactSegMetaInfo, nil
 	}
 
+	// Prefer any already-finalized replica. Only after the ordinary walk failed
+	// may a replica that verified the whole prefix finish the interrupted Complete.
+	for _, node := range needsFinalize {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		latest, err := s.metadata.GetSegmentMetadata(ctx, s.logName, s.segmentId)
+		if err != nil {
+			return nil, err
+		}
+		if latest.Revision != original.Revision || latest.Metadata.State != proto.SegmentState_Completed ||
+			latest.Metadata.LastEntryId != expectedLastEntryId {
+			return nil, werr.ErrMetadataRevisionInvalid
+		}
+		result, err := s.finalizeAndCompact(ctx, node, expectedLastEntryId)
+		if err == nil {
+			return result, nil
+		}
+		logger.Ctx(ctx).Warn("Failed to recover unfinalized replica for compaction",
+			zap.Int64("logId", s.logId), zap.Int64("segmentId", s.segmentId),
+			zap.String("node", node), zap.Int64("targetLAC", expectedLastEntryId), zap.Error(err))
+		lastError = err
+	}
+
 	// All nodes failed
 	failureReason := summarizeCompactionFailureReasons(failureReasons)
 	metrics.WpSegmentCompactionFailuresTotal.WithLabelValues(s.logNs, logIdStr, failureReason).Inc()
@@ -1762,6 +1788,32 @@ func (s *segmentHandleImpl) compactSegmentQuorum(ctx context.Context, quorumInfo
 		return nil, lastError
 	}
 	return nil, werr.ErrSegmentHandleCompactionFailed.WithCauseErrMsg("all quorum nodes failed compaction")
+}
+
+func (s *segmentHandleImpl) compactionAttemptContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if timeout := s.cfg.Woodpecker.Client.Auditor.CompactionAttemptTimeout.Duration.Duration(); timeout > 0 {
+		return context.WithTimeout(ctx, timeout)
+	}
+	return ctx, func() {}
+}
+
+func (s *segmentHandleImpl) finalizeAndCompact(ctx context.Context, node string, lac int64) (*proto.SegmentMetadata, error) {
+	ctx, cancel := s.compactionAttemptContext(ctx)
+	defer cancel()
+	cli, err := s.ClientPool.GetLogStoreClient(ctx, node)
+	if err != nil {
+		return nil, err
+	}
+	last, err := cli.CompleteSegment(ctx, s.bucketName, s.rootPath, s.logId, s.segmentId, lac)
+	if err != nil {
+		return nil, err
+	}
+	// Complete records the boundary even on a short replica. It does not
+	// establish that the same data is still present after the first attempt.
+	if last < lac {
+		return nil, werr.ErrSegmentCompactionDataBehind
+	}
+	return cli.SegmentCompact(ctx, s.bucketName, s.rootPath, s.logId, s.segmentId, lac)
 }
 
 const (
@@ -2049,7 +2101,7 @@ func (s *segmentHandleImpl) Compact(ctx context.Context) error {
 
 	// Try compaction on each node sequentially until one succeeds. Pass the confirmed
 	// LastEntryId so a lagging node refuses instead of sealing a short segment.
-	compactSegMetaInfo, compactErr := s.compactSegmentQuorum(ctx, quorumInfo, currentSegmentMeta.Metadata.LastEntryId)
+	compactSegMetaInfo, compactErr := s.compactSegmentQuorum(ctx, quorumInfo, currentSegmentMeta)
 	if compactErr != nil {
 		logger.Ctx(ctx).Warn("All nodes failed compaction operation",
 			zap.String("logName", s.logName),

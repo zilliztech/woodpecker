@@ -3586,14 +3586,14 @@ func TestCompactSegmentQuorum_AllNodesFail(t *testing.T) {
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, "node2").Return(nil, errors.New("conn error"))
 
 	segmentMeta := &meta.SegmentMeta{
-		Metadata: &proto.SegmentMetadata{SegNo: 1, State: proto.SegmentState_Active, LastEntryId: -1},
+		Metadata: &proto.SegmentMetadata{SegNo: 1, State: proto.SegmentState_Completed, LastEntryId: -1},
 		Revision: 1,
 	}
 	sh := NewSegmentHandle(context.Background(), 1, "testLog", segmentMeta, mockMetadata, mockClientPool, cfg, false, nil)
 	impl := sh.(*segmentHandleImpl)
 
 	quorum := &proto.QuorumInfo{Id: 1, Nodes: []string{"node1", "node2"}}
-	_, err := impl.compactSegmentQuorum(context.Background(), quorum, int64(-1))
+	_, err := impl.compactSegmentQuorum(context.Background(), quorum, segmentMeta)
 	assert.Error(t, err)
 }
 
@@ -3621,7 +3621,7 @@ func TestCompactSegmentQuorum_AllNodesBehindFails(t *testing.T) {
 		Return(nil, werr.ErrSegmentCompactionDataBehind)
 
 	segmentMeta := &meta.SegmentMeta{
-		Metadata: &proto.SegmentMetadata{SegNo: 1, State: proto.SegmentState_Active, LastEntryId: -1},
+		Metadata: &proto.SegmentMetadata{SegNo: 1, State: proto.SegmentState_Completed, LastEntryId: expectedLAC},
 		Revision: 1,
 	}
 	sh := NewSegmentHandle(context.Background(), 1, "testLog", segmentMeta, mockMetadata, mockClientPool, cfg, false, nil)
@@ -3629,7 +3629,7 @@ func TestCompactSegmentQuorum_AllNodesBehindFails(t *testing.T) {
 	failuresBefore := testutil.ToFloat64(metrics.WpSegmentCompactionFailuresTotal.WithLabelValues(impl.logNs, "1", compactionFailureReasonDataBehind))
 
 	quorum := &proto.QuorumInfo{Id: 1, Nodes: []string{"node1", "node2"}}
-	result, err := impl.compactSegmentQuorum(context.Background(), quorum, expectedLAC)
+	result, err := impl.compactSegmentQuorum(context.Background(), quorum, segmentMeta)
 	assert.Nil(t, result)
 	assert.Error(t, err)
 	assert.True(t, werr.ErrSegmentCompactionDataBehind.Is(err), "surfaced error should be data-behind, got %v", err)
@@ -3659,7 +3659,7 @@ func TestCompactSegmentQuorum_SecondNodeSucceeds(t *testing.T) {
 	mockClient2.EXPECT().SegmentCompact(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), mock.Anything).Return(expectedMeta, nil)
 
 	segmentMeta := &meta.SegmentMeta{
-		Metadata: &proto.SegmentMetadata{SegNo: 1, State: proto.SegmentState_Active, LastEntryId: -1},
+		Metadata: &proto.SegmentMetadata{SegNo: 1, State: proto.SegmentState_Completed, LastEntryId: -1},
 		Revision: 1,
 	}
 	sh := NewSegmentHandle(context.Background(), 1, "testLog", segmentMeta, mockMetadata, mockClientPool, cfg, false, nil)
@@ -3667,7 +3667,7 @@ func TestCompactSegmentQuorum_SecondNodeSucceeds(t *testing.T) {
 	failuresBefore := testutil.ToFloat64(metrics.WpSegmentCompactionFailuresTotal.WithLabelValues(impl.logNs, "1", compactionFailureReasonOther))
 
 	quorum := &proto.QuorumInfo{Id: 1, Nodes: []string{"node1", "node2"}}
-	result, err := impl.compactSegmentQuorum(context.Background(), quorum, int64(-1))
+	result, err := impl.compactSegmentQuorum(context.Background(), quorum, segmentMeta)
 	assert.NoError(t, err)
 	assert.Equal(t, expectedMeta, result)
 	assert.Equal(t, failuresBefore,
@@ -3703,14 +3703,14 @@ func TestCompactSegmentQuorum_SkipsLaggingNode(t *testing.T) {
 		Return(fullMeta, nil)
 
 	segmentMeta := &meta.SegmentMeta{
-		Metadata: &proto.SegmentMetadata{SegNo: 1, State: proto.SegmentState_Active, LastEntryId: -1},
+		Metadata: &proto.SegmentMetadata{SegNo: 1, State: proto.SegmentState_Completed, LastEntryId: expectedLAC},
 		Revision: 1,
 	}
 	sh := NewSegmentHandle(context.Background(), 1, "testLog", segmentMeta, mockMetadata, mockClientPool, cfg, false, nil)
 	impl := sh.(*segmentHandleImpl)
 
 	quorum := &proto.QuorumInfo{Id: 1, Nodes: []string{"node1", "node2"}}
-	result, err := impl.compactSegmentQuorum(context.Background(), quorum, expectedLAC)
+	result, err := impl.compactSegmentQuorum(context.Background(), quorum, segmentMeta)
 	assert.NoError(t, err)
 	assert.Equal(t, fullMeta, result)
 	assert.Equal(t, expectedLAC, result.LastEntryId)
@@ -4961,7 +4961,8 @@ func TestCompactSegmentQuorum_AttemptDeadlineFailsOverToNextNode(t *testing.T) {
 	// The caller's context has no deadline at all, exactly as the auditor's does not: the bound
 	// under test has to come from the attempt itself.
 	quorum := &proto.QuorumInfo{Nodes: []string{"hung-node", "healthy-node"}}
-	segMeta, err := s.compactSegmentQuorum(context.Background(), quorum, 9)
+	completed := &meta.SegmentMeta{Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Completed, LastEntryId: 9}}
+	segMeta, err := s.compactSegmentQuorum(context.Background(), quorum, completed)
 	assert.NoError(t, err)
 	assert.NotNil(t, segMeta)
 }
@@ -4993,7 +4994,8 @@ func TestCompactSegmentQuorum_CancelledCallerDoesNotBlameUntriedNodes(t *testing
 	cancel()
 
 	quorum := &proto.QuorumInfo{Nodes: []string{"node-a", "node-b", "node-c"}}
-	segMeta, err := s.compactSegmentQuorum(ctx, quorum, 9)
+	completed := &meta.SegmentMeta{Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Completed, LastEntryId: 9}}
+	segMeta, err := s.compactSegmentQuorum(ctx, quorum, completed)
 	assert.Nil(t, segMeta)
 	assert.ErrorIs(t, err, context.Canceled)
 }
