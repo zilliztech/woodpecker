@@ -1207,12 +1207,12 @@ func (s *segmentHandleImpl) prepareComplete(ctx context.Context) (*proto.QuorumI
 // footer from an earlier Complete. Agree on one target before sending any RPC
 // that can write a footer, without publishing it as a confirmed entry.
 func (s *segmentHandleImpl) fenceForCompletion(ctx context.Context, quorum *proto.QuorumInfo, wait quorumWaitPolicy) (int64, error) {
-	fenceLAC, err := s.fenceSegmentQuorum(ctx, quorum, wait)
+	fence, err := s.fenceSegmentQuorum(ctx, quorum, wait)
 	if err != nil {
 		return -1, err
 	}
 	if !s.cfg.Woodpecker.Storage.IsStorageService() {
-		return s.preserveKnownCompletionLAC(ctx, fenceLAC), nil
+		return s.preserveKnownCompletionLAC(ctx, fence.lac), nil
 	}
 
 	current := s.segmentMetaCache.Load()
@@ -1221,7 +1221,20 @@ func (s *segmentHandleImpl) fenceForCompletion(ctx context.Context, quorum *prot
 		return -1, werr.ErrMetadataRevisionInvalid
 	}
 	if current.Metadata.CompletionTargetLac == nil {
-		current, err = s.pinCompletionTarget(ctx, current, s.preserveKnownCompletionLAC(ctx, fenceLAC))
+		// Legacy clients could finalize before publishing Completed. With a
+		// missing reply, physical tails [0, 1] suggest 1 even if the old
+		// decision was 0. Leave the target unset so the next Open can retry
+		// with more evidence. A footer alone cannot prove a lower tail safe.
+		candidate := s.preserveKnownCompletionLAC(ctx, fence.lac)
+		for _, finalized := range fence.finalizedLACs {
+			if finalized != candidate {
+				return -1, werr.ErrFileWriterFenceFailed.WithCauseErrMsg(
+					fmt.Sprintf("log %d segment %d fence target %d conflicts with finalized LAC %d, retry with all replicas available",
+						s.logId, s.segmentId, candidate, finalized),
+				)
+			}
+		}
+		current, err = s.pinCompletionTarget(ctx, current, candidate)
 		if err != nil {
 			return -1, err
 		}
@@ -1231,10 +1244,10 @@ func (s *segmentHandleImpl) fenceForCompletion(ctx context.Context, quorum *prot
 		return -1, werr.ErrInvalidLACAlignment.WithCauseErrMsg(
 			fmt.Sprintf("segment %d completion target %d conflicts with confirmed LAC %d", s.segmentId, target, confirmed))
 	}
-	if target != fenceLAC {
+	if target != fence.lac {
 		logger.Ctx(ctx).Info("Using persisted completion target after Fence",
 			zap.Int64("logId", s.logId), zap.Int64("segmentId", s.segmentId),
-			zap.Int64("fenceLAC", fenceLAC), zap.Int64("targetLAC", target))
+			zap.Int64("fenceLAC", fence.lac), zap.Int64("targetLAC", target))
 	}
 	return target, nil
 }
@@ -1309,7 +1322,10 @@ func (s *segmentHandleImpl) completeSegmentQuorum(ctx context.Context, quorumInf
 	}
 	canReturnEarly := wait.canReturnEarly(quorumInfo)
 	results, release := s.submitQuorumRPCs(ctx, quorumInfo, wait, "complete", &lac,
-		func(ctx context.Context, node string) (int64, error) { return s.completeSegmentOnNode(ctx, node, lac) })
+		func(ctx context.Context, node string) (int64, *int64, error) {
+			tail, err := s.completeSegmentOnNode(ctx, node, lac)
+			return tail, nil, err
+		})
 	defer release()
 
 	// Collect results from nodes
@@ -1614,7 +1630,8 @@ func (s *segmentHandleImpl) resolveFenceLAC(results []int64, writeQuorum, ackQuo
 
 // fenceSegmentQuorum sends FenceSegment requests to all quorum nodes
 // and calculates the Log All Committed (LAC) based on majority consensus
-func (s *segmentHandleImpl) fenceSegmentQuorum(ctx context.Context, quorumInfo *proto.QuorumInfo, wait quorumWaitPolicy) (lac int64, retErr error) {
+func (s *segmentHandleImpl) fenceSegmentQuorum(ctx context.Context, quorumInfo *proto.QuorumInfo, wait quorumWaitPolicy) (fence fenceQuorumResult, retErr error) {
+	fence.lac = -1
 	nodeCount := len(quorumInfo.Nodes)
 	ackQuorum := int(quorumInfo.Aq)
 	received := 0
@@ -1624,16 +1641,20 @@ func (s *segmentHandleImpl) fenceSegmentQuorum(ctx context.Context, quorumInfo *
 	}
 
 	if err := ctx.Err(); err != nil {
-		return -1, err
+		return fence, err
 	}
 	canReturnEarly := wait.canReturnEarly(quorumInfo)
-	results, release := s.submitQuorumRPCs(ctx, quorumInfo, wait, "fence", nil, s.fenceSegmentOnNode)
+	results, release := s.submitQuorumRPCs(ctx, quorumInfo, wait, "fence", nil,
+		func(ctx context.Context, node string) (int64, *int64, error) {
+			reply, err := s.fenceSegmentOnNode(ctx, node)
+			return reply.LastEntryID, reply.FinalizedLAC, err
+		})
 	defer release()
 
 	// Collect results from nodes
 	var successResults []int64
 	tailCounts := make(map[int64]int)
-	var lastError error
+	var fenceErrors []error
 
 collect:
 	for range nodeCount {
@@ -1641,13 +1662,16 @@ collect:
 		case result := <-results:
 			received++
 			if err := ctx.Err(); err != nil {
-				return -1, err
+				return fence, err
 			}
 			if result.err != nil {
-				lastError = result.err
+				fenceErrors = append(fenceErrors, result.err)
 				continue
 			}
 			successResults = append(successResults, result.lastEntryId)
+			if result.finalizedLAC != nil {
+				fence.finalizedLACs = append(fence.finalizedLACs, *result.finalizedLAC)
+			}
 			if canReturnEarly {
 				// When Aq is a majority of all Wq nodes, Aq identical tails fix the LAC.
 				tailCounts[result.lastEntryId]++
@@ -1656,7 +1680,7 @@ collect:
 				}
 			}
 		case <-ctx.Done():
-			return -1, ctx.Err()
+			return fence, ctx.Err()
 		}
 	}
 
@@ -1670,10 +1694,10 @@ collect:
 			zap.Int64("segmentId", s.segmentId),
 			zap.Int("successCount", len(successResults)),
 			zap.Int("requiredAckQuorum", ackQuorum))
-		if lastError != nil {
-			return -1, lastError
+		if len(fenceErrors) > 0 {
+			return fence, werr.Combine(fenceErrors...)
 		}
-		return -1, resolveErr
+		return fence, resolveErr
 	}
 
 	logger.Ctx(ctx).Info("Calculated LAC from quorum fence responses",
@@ -1687,14 +1711,15 @@ collect:
 		zap.Int("ackQuorum", ackQuorum),
 		zap.Int64s("receivedResults", successResults))
 
-	return lac, nil
+	fence.lac = lac
+	return fence, nil
 }
 
 // fenceSegmentOnNode sends FenceSegment request to a single node
-func (s *segmentHandleImpl) fenceSegmentOnNode(ctx context.Context, node string) (int64, error) {
+func (s *segmentHandleImpl) fenceSegmentOnNode(ctx context.Context, node string) (storage.FenceResult, error) {
 	cli, err := s.ClientPool.GetLogStoreClient(ctx, node)
 	if err != nil {
-		return -1, err
+		return storage.FenceResult{LastEntryID: -1}, err
 	}
 	return cli.FenceSegment(ctx, s.bucketName, s.rootPath, s.logId, s.segmentId)
 }

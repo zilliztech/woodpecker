@@ -44,10 +44,18 @@ const (
 	returnOnSafeQuorum
 )
 
+// Keep the physical tails used to resolve lac separate from decisions made
+// by earlier clients that may already have written immutable footers.
+type fenceQuorumResult struct {
+	lac           int64
+	finalizedLACs []int64
+}
+
 type replicaRPCResult struct {
-	node        string
-	lastEntryId int64
-	err         error
+	finalizedLAC *int64
+	node         string
+	lastEntryId  int64
+	err          error
 }
 
 func (wait quorumWaitPolicy) canReturnEarly(q *proto.QuorumInfo) bool {
@@ -151,7 +159,7 @@ func (s *segmentHandleImpl) nextReplicaTask(node string) func(string) {
 // submitQuorumRPCs sends the operation to every quorum member and buffers each reply.
 // Releasing the foreground wait after quorum gives unfinished tasks a bounded grace period.
 func (s *segmentHandleImpl) submitQuorumRPCs(parent context.Context, quorum *proto.QuorumInfo, wait quorumWaitPolicy, operation string, targetLAC *int64,
-	rpc func(context.Context, string) (int64, error),
+	rpc func(context.Context, string) (int64, *int64, error),
 ) (<-chan replicaRPCResult, func()) {
 	nodes := quorum.Nodes
 	ctx := parent
@@ -188,7 +196,7 @@ func (s *segmentHandleImpl) submitQuorumRPCs(parent context.Context, quorum *pro
 		result := replicaRPCResult{node: node, lastEntryId: -1, err: ctx.Err()}
 		skipped := result.err != nil
 		if !skipped {
-			result.lastEntryId, result.err = rpc(ctx, node)
+			result.lastEntryId, result.finalizedLAC, result.err = rpc(ctx, node)
 		}
 		elapsed := time.Since(submittedAt)
 		if wait == returnOnSafeQuorum {

@@ -48,14 +48,9 @@ const (
 	// back post-upgrade.
 	upgradeLogName = "upgrade-compat-test-log"
 
-	// numPreUpgradeEntries / entrySize are tuned together with the rolling
-	// policy so the dataset spans >=2 segments (8 entries * 4KiB = 32KiB with a
-	// 12KiB MaxSize forces several rolls).
-	numPreUpgradeEntries = 8
-	entrySize            = 4096
-	maxSegmentSize       = 12 * 1024 // 12KiB -> >=2 segments for the dataset above
-
+	numPreUpgradeEntries  = 8
 	numPostUpgradeEntries = 5
+	entrySize             = 4096
 )
 
 // entrySnapshot records the identity and payload fingerprint of one pre-upgrade
@@ -87,8 +82,8 @@ func deterministicPayload(i int) []byte {
 //	B. Ensure baseline image present (already-local, pull, or skip).
 //	C. Start the v0.1.30 cluster; assert /admin/log-health is 404 (soft proof the
 //	   baseline is genuinely v0.1.30).
-//	D. Close a deterministic dataset and leave legacy and pinned segments Active.
-//	E. Stop nodes, swap WOODPECKER_IMAGE -> target, RecreateAllNodes.
+//	D. Close a deterministic dataset with the legacy SDK and check that HEAD refuses legacy fences.
+//	E. Swap to HEAD, prepare pinned segments, then restart the nodes.
 //	F. Recover Active segments, verify pre-upgrade data byte/CRC/(SegmentId,EntryId) identical; continued
 //	   read+write with monotonic IDs + segment roll; LAC >= recorded; quorum read
 //	   with node4 absent; recovery (4 nodes + /healthz 200 + membership converges);
@@ -138,58 +133,46 @@ func TestUpgradeCompat_ServiceMode(t *testing.T) {
 			"(may indicate a backported baseline)", preStatus)
 	}
 
-	// ===== Phase D: write the deterministic dataset with the host (HEAD) client =====
-	t.Log("Phase D: writing deterministic dataset...")
-	cfg := cluster.NewConfig(t)
-	cfg.Woodpecker.Client.SegmentRollingPolicy.MaxSize = maxSegmentSize
-
-	wpClient, etcdCli, _ := cluster.NewClientManual(t, ctx)
-
-	require.NoError(t, wpClient.CreateLog(ctx, upgradeLogName), "CreateLog")
-	logHandle, err := wpClient.OpenLog(ctx, upgradeLogName)
-	require.NoError(t, err, "OpenLog")
-
-	logWriter, err := logHandle.OpenLogWriter(ctx)
-	require.NoError(t, err, "OpenLogWriter")
+	// ===== Phase D: the legacy SDK can close writers against the baseline. =====
+	t.Log("Phase D: writing deterministic dataset with the v0.1.30 client...")
+	legacy := buildLegacyClient(t)
+	messages := make([]log.WriteMessage, numPreUpgradeEntries)
+	for i := range messages {
+		messages[i] = log.WriteMessage{
+			Payload:    deterministicPayload(i),
+			Properties: map[string]string{"index": fmt.Sprintf("%d", i)},
+		}
+	}
+	dataset := filepath.Join(t.TempDir(), "messages.json")
+	data, err := json.Marshal(messages)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(dataset, data, 0o600))
+	framework.RunCommandNoFail(t, legacy, "-test.timeout=60s", "-log-name="+upgradeLogName, "-dataset="+dataset)
+	data, err = os.ReadFile(dataset + ".ids")
+	require.NoError(t, err)
+	var ids []log.LogMessageId
+	require.NoError(t, json.Unmarshal(data, &ids))
+	require.Len(t, ids, len(messages))
 
 	snapshots := make([]entrySnapshot, 0, numPreUpgradeEntries)
 	segmentsSeen := make(map[int64]struct{})
-	for i := 0; i < numPreUpgradeEntries; i++ {
-		payload := deterministicPayload(i)
-		result := logWriter.Write(ctx, &log.WriteMessage{
-			Payload: payload,
-			Properties: map[string]string{
-				"index": fmt.Sprintf("%d", i),
-			},
-		})
-		require.NoError(t, result.Err, "write entry %d", i)
-		require.NotNil(t, result.LogMessageId, "write entry %d returned nil id", i)
+	for i, id := range ids {
+		payload := messages[i].Payload
 		snapshots = append(snapshots, entrySnapshot{
-			segmentID: result.LogMessageId.SegmentId,
-			entryID:   result.LogMessageId.EntryId,
+			segmentID: id.SegmentId,
+			entryID:   id.EntryId,
 			payload:   payload,
 			crc32:     crc32.ChecksumIEEE(payload),
 		})
-		segmentsSeen[result.LogMessageId.SegmentId] = struct{}{}
+		segmentsSeen[id.SegmentId] = struct{}{}
 	}
-	require.NoError(t, logWriter.Close(ctx), "close pre-upgrade writer")
-	// In service mode the SERVER controls segment rolling (the baseline image's
-	// baked config defaults to maxSize 256MB), so a small client-side dataset stays
-	// in a single segment regardless of the client SegmentRollingPolicy. The
-	// sealed-segment compat path is still exercised: this segment is sealed on
-	// writer close / the upgrade restart and read back byte-exact in F1, and
-	// segment rolling across the upgrade is asserted in F2 (a brand-new segment
-	// must appear after the restart).
-	require.GreaterOrEqual(t, len(segmentsSeen), 1,
-		"dataset must produce at least one segment")
 	lastPreUpgradeID := snapshots[len(snapshots)-1]
 	t.Logf("Wrote %d entries across %d segments; last id seg=%d entry=%d",
 		len(snapshots), len(segmentsSeen), lastPreUpgradeID.segmentID, lastPreUpgradeID.entryID)
 
-	// Prepare every fixture before the swap, even for a filtered recovery subtest.
-	legacy := buildLegacyClient(t)
+	wpClient, etcdCli, _ := cluster.NewClientManual(t, ctx)
 	for _, tc := range upgradeSegments {
-		tc.prepare(t, cluster, wpClient, legacy)
+		tc.prepare(t, wpClient, legacy)
 	}
 
 	// Drop the pre-upgrade client before the swap (servers are about to restart).
@@ -210,19 +193,35 @@ func TestUpgradeCompat_ServiceMode(t *testing.T) {
 	}, 60*time.Second, 2*time.Second, "/admin/log-health must be 200 post-upgrade")
 	t.Log("confirmed: /admin/log-health is 200 post-upgrade")
 
+	// The durable Fence handshake only exists on the upgraded servers.
+	// Exercise a client crash after Complete and a server restart before Open.
+	pinClient, pinEtcd, _ := cluster.NewClientManual(t, ctx)
+	for _, tc := range upgradeSegments {
+		if tc.pinAfterUpgrade {
+			tc.pin(t, cluster, pinClient, legacy)
+		}
+	}
+	_ = pinClient.Close(ctx)
+	_ = pinEtcd.Close()
+	cluster.RecreateAllNodes(t, 2*time.Minute)
+
 	// ===== Phase F: verify post-upgrade integrity =====
 	t.Log("Phase F: verifying post-upgrade integrity...")
-	cfg2 := cluster.NewConfig(t)
-	cfg2.Woodpecker.Client.SegmentRollingPolicy.MaxSize = maxSegmentSize
 	wpClient2, etcdCli2, _ := cluster.NewClientManual(t, ctx)
 	defer func() {
 		_ = wpClient2.Close(ctx)
 		_ = etcdCli2.Close()
 	}()
 
+	t.Run("server-first", func(t *testing.T) {
+		// A pre-upgrade client must still be able to close a writer after the server upgrade.
+		tc := upgradeSegmentCase{name: "legacy-client-on-head", entries: 2, stopAfter: "close"}
+		tc.prepare(t, wpClient2, legacy)
+		tc.verify(t, cluster, wpClient2)
+	})
 	for _, tc := range upgradeSegments {
 		t.Run("recover-"+tc.name, func(t *testing.T) {
-			tc.verify(t, wpClient2)
+			tc.verify(t, cluster, wpClient2)
 		})
 	}
 
@@ -268,11 +267,7 @@ func TestUpgradeCompat_ServiceMode(t *testing.T) {
 	}
 	require.NoError(t, writer2.Close(ctx), "close post-upgrade writer")
 
-	// Segment rolling across the upgrade: the post-upgrade writes must land in at
-	// least one segment that did not exist pre-upgrade. The pre-upgrade segment was
-	// sealed by the writer close + the cluster restart, so the upgraded cluster
-	// rolls to a new segment. This is the service-mode proof that rolling still works
-	// (we cannot force >=2 pre-upgrade segments because the server controls rolling).
+	// The legacy client closed its writer, so the next writer must use a new segment.
 	rolledToNewSegment := false
 	for s := range postSegmentsSeen {
 		if _, existed := segmentsSeen[s]; !existed {

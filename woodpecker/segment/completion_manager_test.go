@@ -33,6 +33,7 @@ import (
 	"github.com/zilliztech/woodpecker/mocks/mocks_meta"
 	"github.com/zilliztech/woodpecker/mocks/mocks_woodpecker/mocks_logstore_client"
 	"github.com/zilliztech/woodpecker/proto"
+	"github.com/zilliztech/woodpecker/server/storage"
 )
 
 func newTestSegmentForCompletion(t *testing.T) (*segmentHandleImpl, *mocks_logstore_client.LogStoreClient) {
@@ -76,7 +77,7 @@ func newTestSegmentForCompletion(t *testing.T) (*segmentHandleImpl, *mocks_logst
 // TestCompletionManager_TriggerAndWait tests that triggering completion and waiting returns success.
 func TestCompletionManager_TriggerAndWait(t *testing.T) {
 	seg, mockClient := newTestSegmentForCompletion(t)
-	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(int64(5), nil)
+	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(storage.FenceResult{LastEntryID: 5, Durable: true}, nil)
 	mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), mock.Anything).Return(int64(5), nil)
 
 	seg.completionMgr.TriggerCompletion()
@@ -98,12 +99,12 @@ func TestCompletionManager_RetryOnFailureThenSucceed(t *testing.T) {
 	callCount := 0
 	// First call fails, second succeeds
 	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).
-		RunAndReturn(func(ctx context.Context, bucket, root string, logId, segId int64) (int64, error) {
+		RunAndReturn(func(ctx context.Context, bucket, root string, logId, segId int64) (storage.FenceResult, error) {
 			callCount++
 			if callCount == 1 {
-				return -1, assert.AnError
+				return storage.FenceResult{LastEntryID: -1}, assert.AnError
 			}
-			return int64(3), nil
+			return storage.FenceResult{LastEntryID: 3, Durable: true}, nil
 		})
 	mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), mock.Anything).Return(int64(3), nil).Maybe()
 
@@ -121,7 +122,7 @@ func TestCompletionManager_CompleteRetryKeepsFixedTargetLAC(t *testing.T) {
 
 	const targetLAC = int64(5)
 	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).
-		Return(targetLAC, nil).Once()
+		Return(storage.FenceResult{LastEntryID: targetLAC, Durable: true}, nil).Once()
 	mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), targetLAC).
 		Return(int64(-1), assert.AnError).Once()
 	mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), targetLAC).
@@ -141,7 +142,7 @@ func TestCompletionManager_AllRetriesExhausted(t *testing.T) {
 
 	// All fence calls fail
 	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).
-		Return(int64(-1), assert.AnError)
+		Return(storage.FenceResult{LastEntryID: -1}, assert.AnError)
 
 	invalidated := false
 	seg.SetWriterInvalidationNotifier(context.Background(), func(ctx context.Context, reason string) {
@@ -167,7 +168,7 @@ func TestCompletionManager_CompleteRetriesExhaustedDoesNotPublishCompleted(t *te
 
 	const targetLAC = int64(5)
 	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).
-		Return(targetLAC, nil).Once()
+		Return(storage.FenceResult{LastEntryID: targetLAC, Durable: true}, nil).Once()
 	mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), targetLAC).
 		Return(int64(-1), assert.AnError).Times(3)
 
@@ -192,7 +193,7 @@ func TestCompletionManager_NoCoverageLeavesSegmentActive(t *testing.T) {
 		seg.cfg.Woodpecker.Storage.Type = "service"
 		const targetLAC = int64(5)
 		mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).
-			Return(targetLAC, nil).Once()
+			Return(storage.FenceResult{LastEntryID: targetLAC, Durable: true}, nil).Once()
 		mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), targetLAC).
 			Return(targetLAC-1, nil).Times(3)
 		seg.completionMgr.TriggerCompletion()
@@ -216,10 +217,10 @@ func TestSegmentHandle_SetRollingReady_CompletionFailureInvalidatesWriter(t *tes
 			})
 			if failure == "fence" {
 				mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).
-					Return(int64(-1), assert.AnError).Times(3)
+					Return(storage.FenceResult{LastEntryID: -1}, assert.AnError).Times(3)
 			} else {
 				mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).
-					Return(int64(2), nil).Once()
+					Return(storage.FenceResult{LastEntryID: 2, Durable: true}, nil).Once()
 				if failure == "complete" {
 					mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), int64(2)).
 						Return(int64(-1), assert.AnError).Times(3)
@@ -253,9 +254,9 @@ func TestCompletionManager_MultipleTriggersCoalesce(t *testing.T) {
 
 	fenceCount := 0
 	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).
-		RunAndReturn(func(ctx context.Context, bucket, root string, logId, segId int64) (int64, error) {
+		RunAndReturn(func(ctx context.Context, bucket, root string, logId, segId int64) (storage.FenceResult, error) {
 			fenceCount++
-			return int64(2), nil
+			return storage.FenceResult{LastEntryID: 2, Durable: true}, nil
 		})
 	mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), mock.Anything).Return(int64(2), nil).Maybe()
 
@@ -273,7 +274,7 @@ func TestCompletionManager_MultipleTriggersCoalesce(t *testing.T) {
 // WaitForCompletion all get the same result.
 func TestCompletionManager_ConcurrentWaiters(t *testing.T) {
 	seg, mockClient := newTestSegmentForCompletion(t)
-	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(int64(4), nil)
+	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(storage.FenceResult{LastEntryID: 4, Durable: true}, nil)
 	mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), mock.Anything).Return(int64(4), nil)
 
 	numWaiters := 5
@@ -305,7 +306,7 @@ func TestCompletionManager_ContextCancellation(t *testing.T) {
 	mockClientPool := mocks_logstore_client.NewLogStoreClientPool(t)
 	mockClient := mocks_logstore_client.NewLogStoreClient(t)
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, mock.Anything).Return(mockClient, nil).Maybe()
-	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(int64(0), nil).Maybe()
+	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(storage.FenceResult{LastEntryID: 0, Durable: true}, nil).Maybe()
 	mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), mock.Anything).Return(int64(0), nil).Maybe()
 
 	cfg := &config.Configuration{

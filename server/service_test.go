@@ -36,6 +36,7 @@ import (
 	"github.com/zilliztech/woodpecker/common/membership"
 	"github.com/zilliztech/woodpecker/common/werr"
 	"github.com/zilliztech/woodpecker/proto"
+	"github.com/zilliztech/woodpecker/server/storage"
 )
 
 // createTestServer creates a minimal Server instance for testing without
@@ -437,7 +438,7 @@ func (m *mockServerStream) RecvMsg(interface{}) error    { return nil }
 type fakeLogStore struct {
 	addEntryFn        func(ctx context.Context, bucketName, rootPath string, logId int64, entry *proto.LogEntry, syncedResultCh channel.ResultChannel) (int64, error)
 	getBatchFn        func(ctx context.Context, bucketName, rootPath string, logId int64, segmentId, fromEntryId, maxEntries int64, lastReadState *proto.LastReadState) (*proto.BatchReadResult, error)
-	fenceFn           func(ctx context.Context, bucketName, rootPath string, logId int64, segmentId int64) (int64, error)
+	fenceFn           func(ctx context.Context, bucketName, rootPath string, logId int64, segmentId int64) (storage.FenceResult, error)
 	completeFn        func(ctx context.Context, bucketName, rootPath string, logId int64, segmentId, lac int64) (int64, error)
 	compactFn         func(ctx context.Context, bucketName, rootPath string, logId int64, segmentId int64, expectedLastEntryId int64) (*proto.SegmentMetadata, error)
 	getLACFn          func(ctx context.Context, bucketName, rootPath string, logId int64, segmentId int64) (int64, error)
@@ -477,7 +478,7 @@ func (f *fakeLogStore) GetBatchEntriesAdv(ctx context.Context, bucketName, rootP
 	return f.getBatchFn(ctx, bucketName, rootPath, logId, segmentId, fromEntryId, maxEntries, lastReadState)
 }
 
-func (f *fakeLogStore) FenceSegment(ctx context.Context, bucketName, rootPath string, logId int64, segmentId int64) (int64, error) {
+func (f *fakeLogStore) FenceSegment(ctx context.Context, bucketName, rootPath string, logId int64, segmentId int64) (storage.FenceResult, error) {
 	return f.fenceFn(ctx, bucketName, rootPath, logId, segmentId)
 }
 
@@ -615,8 +616,8 @@ func TestServer_GetBatchEntriesAdv_Error(t *testing.T) {
 
 func TestServer_FenceSegment_Success(t *testing.T) {
 	fake := &fakeLogStore{
-		fenceFn: func(ctx context.Context, bn, rp string, logId, segId int64) (int64, error) {
-			return 42, nil
+		fenceFn: func(ctx context.Context, bn, rp string, logId, segId int64) (storage.FenceResult, error) {
+			return storage.FenceResult{LastEntryID: 42}, nil
 		},
 	}
 	s := createTestServerWithFakeLogStore(fake)
@@ -628,12 +629,14 @@ func TestServer_FenceSegment_Success(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, int32(0), resp.Status.Code)
 	assert.Equal(t, int64(42), resp.LastEntryId)
+	require.NotNil(t, resp.DurableFence)
+	assert.False(t, resp.GetDurableFence())
 }
 
 func TestServer_FenceSegment_Error(t *testing.T) {
 	fake := &fakeLogStore{
-		fenceFn: func(ctx context.Context, bn, rp string, logId, segId int64) (int64, error) {
-			return -1, assert.AnError
+		fenceFn: func(ctx context.Context, bn, rp string, logId, segId int64) (storage.FenceResult, error) {
+			return storage.FenceResult{}, assert.AnError
 		},
 	}
 	s := createTestServerWithFakeLogStore(fake)
@@ -644,6 +647,7 @@ func TestServer_FenceSegment_Error(t *testing.T) {
 	})
 	assert.NoError(t, err)
 	assert.NotEqual(t, int32(0), resp.Status.Code)
+	assert.Nil(t, resp.DurableFence)
 }
 
 func TestServer_CompleteSegment_Success(t *testing.T) {

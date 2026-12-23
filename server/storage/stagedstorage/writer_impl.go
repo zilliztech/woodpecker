@@ -1352,8 +1352,15 @@ func (w *StagedFileWriter) Close(ctx context.Context) error {
 	return nil
 }
 
-// Fence marks the writer as fenced
-func (w *StagedFileWriter) Fence(ctx context.Context) (_ int64, retErr error) {
+// Fence implements storage.Writer.
+func (w *StagedFileWriter) Fence(ctx context.Context) (int64, error) {
+	result, err := w.FenceWithResult(ctx)
+	return result.LastEntryID, err
+}
+
+// FenceWithResult snapshots the footer under the same lock as Finalize.
+// A successful fence survives restarts via the marker or a compacted tombstone.
+func (w *StagedFileWriter) FenceWithResult(ctx context.Context) (_ storage.FenceResult, retErr error) {
 	ctx, sp := logger.NewIntentCtxWithParent(ctx, WriterScope, "Fence")
 	defer sp.End()
 	startTime := time.Now()
@@ -1370,6 +1377,23 @@ func (w *StagedFileWriter) Fence(ctx context.Context) (_ int64, retErr error) {
 	// setting fenced so it includes any append already past its second check.
 	w.finalizeMu.Lock()
 	defer w.finalizeMu.Unlock()
+	last, err := w.fenceLocked(ctx)
+	result := storage.FenceResult{LastEntryID: last}
+	if err != nil {
+		return result, err
+	}
+	if w.finalized.Load() {
+		if w.recoveredFooter == nil {
+			return result, werr.ErrInvalidLACAlignment.WithCauseErrMsg("finalized writer has no footer")
+		}
+		lac := w.recoveredFooter.LAC
+		result.FinalizedLAC = &lac
+	}
+	result.Durable = true
+	return result, nil
+}
+
+func (w *StagedFileWriter) fenceLocked(ctx context.Context) (int64, error) {
 	w.fenced.Store(true)
 
 	if w.compacted.Load() {

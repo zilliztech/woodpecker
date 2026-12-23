@@ -42,18 +42,21 @@ import (
 	"github.com/zilliztech/woodpecker/mocks/mocks_meta"
 	"github.com/zilliztech/woodpecker/mocks/mocks_objectstorage"
 	"github.com/zilliztech/woodpecker/proto"
+	"github.com/zilliztech/woodpecker/server/storage"
 	"github.com/zilliztech/woodpecker/server/storage/stagedstorage"
 	"github.com/zilliztech/woodpecker/woodpecker/client"
 )
 
 type quorumFastClient struct {
 	client.LogStoreClient
-	fence    func(context.Context) (int64, error)
-	complete func(context.Context, int64) (int64, error)
+	fence        func(context.Context) (int64, error)
+	finalizedLAC *int64
+	complete     func(context.Context, int64) (int64, error)
 }
 
-func (c *quorumFastClient) FenceSegment(ctx context.Context, _, _ string, _, _ int64) (int64, error) {
-	return c.fence(ctx)
+func (c *quorumFastClient) FenceSegment(ctx context.Context, _, _ string, _, _ int64) (storage.FenceResult, error) {
+	tail, err := c.fence(ctx)
+	return storage.FenceResult{LastEntryID: tail, Durable: err == nil, FinalizedLAC: c.finalizedLAC}, err
 }
 
 func (c *quorumFastClient) CompleteSegment(ctx context.Context, _, _ string, _, _, lac int64) (int64, error) {
@@ -176,9 +179,9 @@ func TestFenceQuorumEqualTailsLetSlowReplicaFinish(t *testing.T) {
 				h, q := newQuorumFastHandle(clients, "service")
 				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 				defer cancel()
-				lac, err := h.fenceSegmentQuorum(ctx, q, returnOnSafeQuorum)
+				fence, err := h.fenceSegmentQuorum(ctx, q, returnOnSafeQuorum)
 				require.NoError(t, err)
-				require.Equal(t, tail, lac)
+				require.Equal(t, tail, fence.lac)
 				require.NoError(t, ctx.Err(), "must not consume or cancel the caller budget")
 				cancel()
 				close(release)
@@ -224,7 +227,7 @@ func TestFenceQuorumUnequalTailsWaitForThirdResult(t *testing.T) {
 				err error
 			}
 			done := make(chan result, 1)
-			go func() { lac, err := h.fenceSegmentQuorum(ctx, q, returnOnSafeQuorum); done <- result{lac, err} }()
+			go func() { fence, err := h.fenceSegmentQuorum(ctx, q, returnOnSafeQuorum); done <- result{fence.lac, err} }()
 			fast.Wait()
 			select {
 			case got := <-done:
@@ -276,9 +279,9 @@ func TestFenceQuorumFiveReplicas(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				start := time.Now()
-				lac, err := h.fenceSegmentQuorum(ctx, q, tc.wait)
+				fence, err := h.fenceSegmentQuorum(ctx, q, tc.wait)
 				require.NoError(t, err)
-				require.Equal(t, tc.wantLAC, lac)
+				require.Equal(t, tc.wantLAC, fence.lac)
 				require.Equal(t, time.Duration(tc.wantReplies)*time.Second, time.Since(start))
 				cancel()
 				for range clients {
@@ -397,8 +400,9 @@ func TestCompleteQuorumMixedTailsCanCompactEmptyTarget(t *testing.T) {
 			complete: nonEmpty.Finalize,
 		},
 	}, "service")
-	lac, err := h.fenceSegmentQuorum(ctx, q, returnOnSafeQuorum)
+	fence, err := h.fenceSegmentQuorum(ctx, q, returnOnSafeQuorum)
 	require.NoError(t, err)
+	lac := fence.lac
 	require.EqualValues(t, -1, lac)
 	close(allowFenceC)
 	require.NoError(t, h.completeSegmentQuorum(ctx, q, lac, returnOnSafeQuorum))
@@ -451,7 +455,8 @@ func TestCompleteQuorumWaitsForOnlyReplicaThatCanCompact(t *testing.T) {
 	var lac int64
 	synctest.Test(t, func(t *testing.T) {
 		check := trackRecoveryMetrics(t)
-		lac, err = h.fenceSegmentQuorum(t.Context(), q, returnOnSafeQuorum)
+		fence, err := h.fenceSegmentQuorum(t.Context(), q, returnOnSafeQuorum)
+		lac = fence.lac
 		require.NoError(t, err)
 		require.EqualValues(t, 1, lac)
 		// Virtual time advances to A's reply after the fast replies have arrived.

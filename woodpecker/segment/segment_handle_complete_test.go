@@ -31,6 +31,7 @@ import (
 	"github.com/zilliztech/woodpecker/mocks/mocks_meta"
 	"github.com/zilliztech/woodpecker/mocks/mocks_woodpecker/mocks_logstore_client"
 	"github.com/zilliztech/woodpecker/proto"
+	"github.com/zilliztech/woodpecker/server/storage"
 )
 
 type completeNodeResponse struct {
@@ -138,7 +139,7 @@ func TestPrepareComplete_DoesNotLowerKnownConfirmedLAC(t *testing.T) {
 	}
 
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, "node1").Return(mockClient, nil)
-	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(int64(4), nil)
+	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(storage.FenceResult{LastEntryID: 4, Durable: true}, nil)
 
 	segmentMeta := &meta.SegmentMeta{
 		Metadata: &proto.SegmentMetadata{

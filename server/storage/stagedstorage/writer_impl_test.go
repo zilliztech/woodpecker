@@ -2401,9 +2401,12 @@ func TestCompactedWriter_TombstoneOpen_NoResurrection(t *testing.T) {
 	assert.True(t, os.IsNotExist(statErr), "opening the writer must NOT resurrect data.log")
 
 	// The idempotent tail converges from the remote footer.
-	lac, err := writer.Fence(context.Background())
+	fence, err := writer.FenceWithResult(context.Background())
 	require.NoError(t, err)
-	assert.Equal(t, int64(4), lac, "fence answers with the remote footer's LAC")
+	require.True(t, fence.Durable)
+	require.NotNil(t, fence.FinalizedLAC)
+	assert.Equal(t, int64(4), fence.LastEntryID, "fence answers with the remote footer's LAC")
+	assert.Equal(t, int64(4), *fence.FinalizedLAC)
 	last, err := writer.Finalize(context.Background(), 4)
 	require.NoError(t, err)
 	assert.Equal(t, int64(4), last)

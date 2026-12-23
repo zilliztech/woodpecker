@@ -38,6 +38,7 @@ import (
 	"github.com/zilliztech/woodpecker/mocks/mocks_server/mocks_segment"
 	"github.com/zilliztech/woodpecker/proto"
 	"github.com/zilliztech/woodpecker/server/processor"
+	"github.com/zilliztech/woodpecker/server/storage"
 )
 
 const (
@@ -548,16 +549,16 @@ func TestLogStore_FenceSegment_Success(t *testing.T) {
 	store.stopped.Store(false)
 
 	mockProcessor := mocks_segment.NewSegmentProcessor(t)
-	mockProcessor.EXPECT().Fence(mock.Anything).Return(int64(10), nil).Once()
+	mockProcessor.EXPECT().Fence(mock.Anything).Return(storage.FenceResult{LastEntryID: 10}, nil).Once()
 
 	logKey := GetLogKey(testBucketName, testRootPath, testLogId)
 	store.segmentProcessors[logKey] = map[int64]processor.SegmentProcessor{
 		0: mockProcessor,
 	}
 
-	lastEntry, err := store.FenceSegment(context.Background(), testBucketName, testRootPath, testLogId, 0)
+	result, err := store.FenceSegment(context.Background(), testBucketName, testRootPath, testLogId, 0)
 	assert.NoError(t, err)
-	assert.Equal(t, int64(10), lastEntry)
+	assert.Equal(t, int64(10), result.LastEntryID)
 }
 
 func TestLogStore_FenceSegment_Error(t *testing.T) {
@@ -565,7 +566,7 @@ func TestLogStore_FenceSegment_Error(t *testing.T) {
 	store.stopped.Store(false)
 
 	mockProcessor := mocks_segment.NewSegmentProcessor(t)
-	mockProcessor.EXPECT().Fence(mock.Anything).Return(int64(-1), assert.AnError).Once()
+	mockProcessor.EXPECT().Fence(mock.Anything).Return(storage.FenceResult{LastEntryID: -1}, assert.AnError).Once()
 
 	logKey := GetLogKey(testBucketName, testRootPath, testLogId)
 	store.segmentProcessors[logKey] = map[int64]processor.SegmentProcessor{

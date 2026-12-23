@@ -19,6 +19,7 @@
 package upgrade
 
 import (
+	"encoding/json"
 	"flag"
 	"os"
 	"testing"
@@ -39,6 +40,7 @@ var (
 	entries   = flag.Int("entries", 0, "entries to append")
 	stopAfter = flag.String("stop-after", "", "optional legacy completion step")
 	roundTrip = flag.String("round-trip", "", "re-encode the existing segment to this file")
+	dataset   = flag.String("dataset", "", "JSON messages to write and close, returning IDs in <dataset>.ids")
 )
 
 func TestLegacyClient(t *testing.T) {
@@ -63,18 +65,45 @@ func TestLegacyClient(t *testing.T) {
 	require.NoError(t, err)
 	w, err := h.OpenLogWriter(ctx)
 	require.NoError(t, err)
+	if *dataset != "" {
+		data, err := os.ReadFile(*dataset)
+		require.NoError(t, err)
+		var messages []*log.WriteMessage
+		require.NoError(t, json.Unmarshal(data, &messages))
+		ids := make([]log.LogMessageId, 0, len(messages))
+		for i, msg := range messages {
+			r := w.Write(ctx, msg)
+			require.NoError(t, r.Err, "write entry %d", i)
+			require.NotNil(t, r.LogMessageId)
+			ids = append(ids, *r.LogMessageId)
+		}
+		require.NoError(t, w.Close(ctx))
+		encoded, err := json.Marshal(ids)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(*dataset+".ids", encoded, 0o600))
+		return
+	}
 	// The writer creates the first segment lazily, including for the empty case.
 	seg, err := h.GetOrCreateWritableSegmentHandle(ctx, nil)
 	require.NoError(t, err)
 	require.Zero(t, seg.GetId(ctx))
-	if *stopAfter == "single-copy" || *stopAfter == "conflicting-footer" {
-		// Simulate a crash after just one replica received the first append.
+	switch *stopAfter {
+	case "single-copy", "conflicting-footer", "extra-tail":
 		q, err := seg.GetQuorumInfo(ctx)
 		require.NoError(t, err)
 		require.Len(t, q.Nodes, 3)
-		appendToOneReplica(t, cfg, h.GetId(), q.Nodes[0])
-		if *stopAfter == "conflicting-footer" {
-			// v0.1.30 ignores empty tails and selects 0 for [0, -1, -1].
+		if *stopAfter == "extra-tail" {
+			// Ensure the physical tails are exactly [0, 0, 1], regardless of
+			// which replicas normally deliver the first two write acks.
+			for _, addr := range q.Nodes {
+				appendToOneReplica(t, cfg, h.GetId(), addr, 0)
+			}
+			appendToOneReplica(t, cfg, h.GetId(), q.Nodes[2], 1)
+		} else {
+			appendToOneReplica(t, cfg, h.GetId(), q.Nodes[0], 0)
+		}
+		if *stopAfter != "single-copy" {
+			// v0.1.30 selects 0 for [0, 0, 1] and ignores empty tails in [0, -1, -1].
 			lac, err := seg.Complete(ctx)
 			require.NoError(t, err)
 			require.Zero(t, lac)
@@ -101,7 +130,7 @@ func TestLegacyClient(t *testing.T) {
 	}
 }
 
-func appendToOneReplica(t *testing.T, cfg *config.Configuration, logID int64, addr string) {
+func appendToOneReplica(t *testing.T, cfg *config.Configuration, logID int64, addr string, entryID int64) {
 	t.Helper()
 	ctx := t.Context()
 	grpc := cfg.Woodpecker.Logstore.GRPCConfig
@@ -111,13 +140,13 @@ func appendToOneReplica(t *testing.T, cfg *config.Configuration, logID int64, ad
 	require.NoError(t, err)
 	ch := channel.NewRemoteResultChannel("unconfirmed")
 	defer ch.Close(ctx)
-	data, err := log.MarshalMessage(&log.WriteMessage{Payload: []byte{0}})
+	data, err := log.MarshalMessage(&log.WriteMessage{Payload: []byte{byte(entryID)}})
 	require.NoError(t, err)
 	_, err = node.AppendEntry(ctx, cfg.Minio.BucketName, cfg.Minio.RootPath, logID,
-		&proto.LogEntry{SegId: 0, EntryId: 0, Values: data}, ch)
+		&proto.LogEntry{SegId: 0, EntryId: entryID, Values: data}, ch)
 	require.NoError(t, err)
 	synced, err := ch.ReadResult(ctx)
 	require.NoError(t, err)
 	require.NoError(t, synced.Err)
-	require.Zero(t, synced.SyncedId)
+	require.Equal(t, entryID, synced.SyncedId)
 }

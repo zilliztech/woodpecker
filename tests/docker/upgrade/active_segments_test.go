@@ -35,14 +35,13 @@ import (
 	"github.com/zilliztech/woodpecker/woodpecker/log"
 )
 
-// Exercise both crash windows around Complete. A legacy writer can leave an
-// Active segment with or without footers. A current client also pins the LAC
-// before sending Complete, even while the servers are still on the baseline.
+// A legacy writer can leave an Active segment with or without footers.
+// Only the upgraded servers can confirm the durable fence needed to pin a target.
 type upgradeSegmentCase struct {
-	name          string
-	entries       int
-	stopAfter     string
-	pinBeforeSwap bool
+	name            string
+	entries         int
+	stopAfter       string
+	pinAfterUpgrade bool
 }
 
 var upgradeSegments = []upgradeSegmentCase{
@@ -51,9 +50,10 @@ var upgradeSegments = []upgradeSegmentCase{
 	{name: "legacy-one", entries: 1},
 	{name: "legacy-footer", entries: 2, stopAfter: "footer"},
 	{name: "legacy-conflict", stopAfter: "conflicting-footer"},
-	{name: "pinned-empty", pinBeforeSwap: true},
-	{name: "pinned-one", entries: 2, pinBeforeSwap: true},
-	{name: "pinned-zero", entries: 1, stopAfter: "single-copy", pinBeforeSwap: true},
+	{name: "legacy-extra-tail", entries: 1, stopAfter: "extra-tail"},
+	{name: "pinned-empty", pinAfterUpgrade: true},
+	{name: "pinned-one", entries: 2, pinAfterUpgrade: true},
+	{name: "pinned-zero", entries: 1, stopAfter: "single-copy", pinAfterUpgrade: true},
 }
 
 func buildLegacyClient(t *testing.T) string {
@@ -71,7 +71,7 @@ func buildLegacyClient(t *testing.T) string {
 	return binary
 }
 
-func (tc upgradeSegmentCase) prepare(t *testing.T, cluster *UpgradeCluster, client woodpecker.Client, legacy string) {
+func (tc upgradeSegmentCase) prepare(t *testing.T, client woodpecker.Client, legacy string) {
 	t.Helper()
 	t.Logf("Preparing %s with the v0.1.30 client", tc.name)
 	framework.RunCommandNoFail(t, legacy, "-test.timeout=60s", "-log-name="+tc.name,
@@ -86,20 +86,55 @@ func (tc upgradeSegmentCase) prepare(t *testing.T, cluster *UpgradeCluster, clie
 		return
 	}
 	requireActiveSegment(t, before.Metadata, nil)
-	if !tc.pinBeforeSwap {
+	if !tc.pinAfterUpgrade {
 		return
 	}
 
+	// A new client must fail before pinning a target on the old cluster.
+	h, err := client.OpenLog(ctx, tc.name)
+	require.NoError(t, err)
+	defer h.Close(ctx)
+	tc.requireUnpinnedFailure(t, ctx, h, werr.ErrUnsupportedVersionError)
+}
+
+func (tc upgradeSegmentCase) requireUnpinnedFailure(t *testing.T, ctx context.Context, h log.LogHandle, cause error) {
+	t.Helper()
+	w, err := h.OpenLogWriter(ctx)
+	require.Nil(t, w)
+	require.ErrorIs(t, err, werr.ErrLogHandleFenceFailed)
+	require.ErrorIs(t, err, cause)
+	if cause == werr.ErrUnsupportedVersionError {
+		require.ErrorContains(t, err, "v0.1.51")
+	}
+	after, err := h.GetMetadataProvider().GetSegmentMetadata(ctx, tc.name, 0)
+	require.NoError(t, err)
+	requireActiveSegment(t, after.Metadata, nil)
+}
+
+func stopReplica(t *testing.T, cluster *UpgradeCluster, seg *proto.SegmentMetadata, index int) func() {
+	t.Helper()
+	nodes := seg.GetQuorum().GetNodes()
+	require.Len(t, nodes, 3)
+	idx := slices.Index(cluster.ServiceSeeds(len(cluster.Nodes)), nodes[index])
+	require.NotEqual(t, -1, idx, "unknown quorum member %s", nodes[index])
+	node := cluster.Nodes[idx].ContainerName
+	cluster.StopNode(t, node)
+	return func() {
+		cluster.StartNode(t, node)
+		cluster.WaitForClusterReady(t, 2*time.Minute)
+	}
+}
+
+func (tc upgradeSegmentCase) pin(t *testing.T, cluster *UpgradeCluster, client woodpecker.Client, legacy string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	md := client.GetMetadataProvider()
 	if tc.stopAfter == "single-copy" {
-		// Hide one empty replica during Fence. The two replies [0, -1]
-		// select 0. After the swap [0, -1, -1] would select -1.
-		nodes := before.Metadata.GetQuorum().GetNodes()
-		require.Len(t, nodes, 3)
-		idx := slices.Index(cluster.ServiceSeeds(len(cluster.Nodes)), nodes[1])
-		require.NotEqual(t, -1, idx, "unknown quorum member %s", nodes[1])
-		node := cluster.Nodes[idx].ContainerName
-		cluster.StopNode(t, node)
-		defer cluster.StartNode(t, node)
+		// [0,-1] selects 0. On restart [0,-1,-1] must reuse that 0.
+		before, err := md.GetSegmentMetadata(ctx, tc.name, 0)
+		require.NoError(t, err)
+		defer stopReplica(t, cluster, before.Metadata, 1)()
 	}
 
 	// Stop after the RPC phase, before publishing Completed. The next
@@ -140,9 +175,9 @@ func requireCompletedSegment(t *testing.T, seg *proto.SegmentMetadata, lac int64
 	require.Nil(t, seg.CompletionTargetLac)
 }
 
-func (tc upgradeSegmentCase) verify(t *testing.T, client woodpecker.Client) {
+func (tc upgradeSegmentCase) verify(t *testing.T, cluster *UpgradeCluster, client woodpecker.Client) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	h, err := client.OpenLog(ctx, tc.name)
 	require.NoError(t, err)
@@ -153,24 +188,26 @@ func (tc upgradeSegmentCase) verify(t *testing.T, client woodpecker.Client) {
 	require.NoError(t, err)
 	if tc.stopAfter == "close" {
 		requireCompletedSegment(t, before.Metadata, wantLAC)
-	} else if tc.pinBeforeSwap {
+	} else if tc.pinAfterUpgrade {
 		requireActiveSegment(t, before.Metadata, &wantLAC)
 	} else {
 		requireActiveSegment(t, before.Metadata, nil)
 	}
 
-	w, err := h.OpenLogWriter(ctx)
-	if tc.stopAfter == "conflicting-footer" {
-		// HEAD counts the two empty tails and selects -1. The old
-		// immutable footers at 0 prevent a matching finalized quorum.
-		require.ErrorIs(t, err, werr.ErrLogHandleFenceFailed)
-		require.ErrorIs(t, err, werr.ErrAppendOpQuorumFailed)
-		require.Nil(t, w)
-		blocked, err := md.GetSegmentMetadata(ctx, tc.name, 0)
-		require.NoError(t, err)
-		requireActiveSegment(t, blocked.Metadata, &wantLAC)
+	switch tc.stopAfter {
+	case "conflicting-footer":
+		// The full set of tails [0,-1,-1] conflicts with legacy footer 0.
+		tc.requireUnpinnedFailure(t, ctx, h, werr.ErrFileWriterFenceFailed)
 		return
+	case "extra-tail":
+		// [0,1] selects 1 while the old footers are 0. With all
+		// three nodes back, [0,0,1] will select the original 0.
+		func() {
+			defer stopReplica(t, cluster, before.Metadata, 0)()
+			tc.requireUnpinnedFailure(t, ctx, h, werr.ErrFileWriterFenceFailed)
+		}()
 	}
+	w, err := h.OpenLogWriter(ctx)
 	require.NoError(t, err)
 	recovered, err := md.GetSegmentMetadata(ctx, tc.name, 0)
 	require.NoError(t, err)

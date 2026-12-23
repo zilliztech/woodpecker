@@ -39,6 +39,7 @@ import (
 	"github.com/zilliztech/woodpecker/mocks/mocks_woodpecker/mocks_logstore_client"
 	"github.com/zilliztech/woodpecker/mocks/mocks_woodpecker/mocks_segment_handle"
 	"github.com/zilliztech/woodpecker/proto"
+	"github.com/zilliztech/woodpecker/server/storage"
 	"github.com/zilliztech/woodpecker/woodpecker/segment"
 )
 
@@ -468,15 +469,15 @@ func TestWriterRollingAndCloseWaitForAllReplicaReplies(t *testing.T) {
 				})
 			replica.EXPECT().UpdateLastAddConfirmed(mock.Anything, mock.Anything, mock.Anything, h.Id, mock.Anything, mock.Anything).Return(nil).Maybe()
 			replica.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, h.Id, int64(0)).
-				RunAndReturn(func(context.Context, string, string, int64, int64) (int64, error) {
+				RunAndReturn(func(context.Context, string, string, int64, int64) (storage.FenceResult, error) {
 					if node == "A" {
 						<-fenceA
 					} else {
 						healthyFences <- struct{}{}
 					}
-					return 0, nil
+					return storage.FenceResult{LastEntryID: 0, Durable: true}, nil
 				}).Once()
-			replica.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, h.Id, int64(1)).Return(int64(0), nil).Once()
+			replica.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, h.Id, int64(1)).Return(storage.FenceResult{LastEntryID: 0, Durable: true}, nil).Once()
 			replica.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, h.Id, mock.Anything, int64(0)).
 				RunAndReturn(func(_ context.Context, _, _ string, _, segID, _ int64) (int64, error) {
 					if node != "A" {
@@ -2984,7 +2985,7 @@ func TestWriterCloseRequiresAppendQuorum(t *testing.T) {
 					if node == "N0" {
 						fenceErr = errors.New("fence reply lost")
 					}
-					cli.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, h.Id, int64(0)).Return(tail, fenceErr).Once()
+					cli.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, h.Id, int64(0)).Return(storage.FenceResult{LastEntryID: tail, Durable: fenceErr == nil}, fenceErr).Once()
 					cli.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, h.Id, int64(0), int64(1)).Return(tail, tc.completeErr)
 				}
 				writer := NewInternalLogWriter(ctx, h, h.cfg)

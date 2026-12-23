@@ -35,6 +35,7 @@ import (
 	"github.com/zilliztech/woodpecker/mocks/mocks_meta"
 	"github.com/zilliztech/woodpecker/mocks/mocks_objectstorage"
 	"github.com/zilliztech/woodpecker/proto"
+	"github.com/zilliztech/woodpecker/server/storage"
 	"github.com/zilliztech/woodpecker/server/storage/stagedstorage"
 )
 
@@ -139,7 +140,7 @@ func TestCompletionManagerPublishesPinnedEmptySegment(t *testing.T) {
 	md := mocks_meta.NewMetadataProvider(t)
 	s.metadata = md
 	expectCompletionTarget(md, s, -1)
-	c.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, s.logId, s.segmentId).Return(-1, nil).Once()
+	c.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, s.logId, s.segmentId).Return(storage.FenceResult{LastEntryID: -1, Durable: true}, nil).Once()
 	c.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, s.logId, s.segmentId, int64(-1)).Return(-1, nil).Once()
 	md.EXPECT().UpdateSegmentMetadata(mock.Anything, s.logName, s.logId, mock.MatchedBy(func(m *meta.SegmentMeta) bool {
 		return m.Revision == 2 && m.Metadata.State == proto.SegmentState_Completed && m.Metadata.LastEntryId == -1 && m.Metadata.CompletionTargetLac == nil
@@ -231,4 +232,87 @@ func TestCompletionTargetFailsClosed(t *testing.T) {
 			require.Equal(t, tc.confirmed, h.confirmedLAC())
 		})
 	}
+}
+
+// A legacy client may have persisted the decision on only some replicas before
+// crashing with Active metadata. The first reopen cannot see one short tail.
+// A retry after that replica returns must still be able to select the old LAC.
+func TestCompletionTargetDefersConflictingLegacyFooter(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		target    int64
+		finalized [3]bool
+	}{
+		{"all finalized", 0, [3]bool{true, true, true}},
+		{"one legacy footer", 0, [3]bool{false, true, false}},
+		{"two short replicas finalized", 0, [3]bool{true, true, false}},
+		{"empty footer", -1, [3]bool{true, true, true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			md := mocks_meta.NewMetadataProvider(t)
+			var clients []*quorumFastClient
+			completeCalls := make(chan int64, 3)
+			for i, tail := range []int64{tc.target, tc.target, tc.target + 1} {
+				c := &quorumFastClient{
+					fence: func(context.Context) (int64, error) { return tail, nil },
+					complete: func(_ context.Context, lac int64) (int64, error) {
+						completeCalls <- lac
+						return tail, nil
+					},
+				}
+				if tc.finalized[i] {
+					c.finalizedLAC = &tc.target
+				}
+				clients = append(clients, c)
+			}
+			online := clients[0].fence
+			clients[0].fence = func(context.Context) (int64, error) { return -1, errors.New("offline") }
+			h, q := newQuorumFastHandle(clients, "service")
+			h.metadata, h.quorumInfo = md, q
+			initial := &meta.SegmentMeta{Revision: 1, Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Active, LastEntryId: -1, Quorum: q}}
+			h.segmentMetaCache.Store(initial)
+
+			_, err := h.FenceAndComplete(ctx)
+			require.ErrorIs(t, err, werr.ErrFileWriterFenceFailed)
+			require.Nil(t, h.segmentMetaCache.Load().Metadata.CompletionTargetLac)
+			require.Empty(t, completeCalls)
+
+			clients[0].fence = online
+			expectCompletionTarget(md, h, tc.target)
+			lac, err := h.Complete(ctx)
+			require.NoError(t, err)
+			require.Equal(t, tc.target, lac)
+			require.Len(t, completeCalls, 3)
+			for range clients {
+				require.Equal(t, tc.target, <-completeCalls)
+			}
+		})
+	}
+}
+
+// A version error must survive an unrelated failure on a different node.
+// Once a durable quorum is available the same Active segment can complete.
+func TestCompletionTargetRequiresDurableFenceQuorum(t *testing.T) {
+	ctx := t.Context()
+	old := func(context.Context) (int64, error) { return -1, werr.ErrUnsupportedVersionError }
+	offline := func(context.Context) (int64, error) { return -1, errors.New("node offline") }
+	ready := func(context.Context) (int64, error) { return -1, nil }
+	done := func(context.Context, int64) (int64, error) { return -1, nil }
+	clients := []*quorumFastClient{{fence: ready, complete: done}, {fence: old, complete: done}, {fence: offline, complete: done}}
+	h, q := newQuorumFastHandle(clients, "service")
+	md := mocks_meta.NewMetadataProvider(t)
+	h.metadata, h.quorumInfo = md, q
+	h.segmentMetaCache.Store(&meta.SegmentMeta{Revision: 1, Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Active, LastEntryId: -1, Quorum: q}})
+	_, err := h.FenceAndComplete(ctx)
+	require.ErrorIs(t, err, werr.ErrUnsupportedVersionError)
+	require.ErrorContains(t, err, "node offline")
+	require.Nil(t, h.segmentMetaCache.Load().Metadata.CompletionTargetLac)
+
+	clients[2].fence = ready
+	expectCompletionTarget(md, h, -1)
+	lac, err := h.Complete(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, -1, lac)
+	require.NotNil(t, h.segmentMetaCache.Load().Metadata.CompletionTargetLac)
 }
