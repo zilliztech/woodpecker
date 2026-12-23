@@ -572,13 +572,16 @@ func TestInspectCompletionSurveys(t *testing.T) {
 	require.Equal(t, 8, wperrors.ExitCodeFor(err), "duplicate responses cannot establish quorum")
 }
 
+func targetSurvey(i int) string {
+	return fmt.Sprintf(`{"bucket_name":"tenant","root_path":"wal","log_id":7,"segment_id":3,"node_id":"127.0.0.1:1808%d","source":"local_staged","survey":{"sealed":true,"lac":0,"index_usable":true,"total_blocks_known":1,"stop_reason":"end_of_segment","blocks":[{"block":0,"status":"ok","first_entry_id":0,"last_entry_id":0,"last_good_entry_id":0,"records_ok":1}]}}`, i)
+}
+
 func TestSegmentInspectOpenWriterTarget(t *testing.T) {
 	inspectTestGlobals(t)
 	cli := startTestEtcd(t)
 	kb := meta.NewKeyBuilder("wptest")
-	body := `{"source":"local_staged","survey":{"sealed":true,"lac":0,"index_usable":true,"total_blocks_known":1,"stop_reason":"end_of_segment","blocks":[{"block":0,"status":"ok","first_entry_id":0,"last_entry_id":0,"last_good_entry_id":0,"records_ok":1}]}}`
 	ac, members := inspectFixture(t, cli, kb, []probeAnswer{
-		{http.StatusOK, body}, {http.StatusOK, body}, {http.StatusOK, strings.Replace(body, `"lac":0,`, "", 1)},
+		{http.StatusOK, targetSurvey(0)}, {http.StatusOK, targetSurvey(1)}, {http.StatusOK, strings.Replace(targetSurvey(2), `"lac":0,`, "", 1)},
 	})
 	key := kb.BuildSegmentInstanceKey("mylog", "3")
 	segment := &proto.SegmentMetadata{}
@@ -595,7 +598,7 @@ func TestSegmentInspectOpenWriterTarget(t *testing.T) {
 	var out bytes.Buffer
 	cmd.SetOut(&out)
 	Globals.Output = "json"
-	err = runSegmentInspect(cmd, cli, kb, ac, members, "mylog", 3, 0, 0)
+	err = runSegmentInspect(cmd, cli, kb, ac, members, "mylog", 3, 0, 0, scanLocation{"tenant", "wal"})
 	require.Equal(t, 8, wperrors.ExitCodeFor(err))
 	var payload map[string]any
 	require.NoError(t, json.Unmarshal(out.Bytes(), &payload))
@@ -609,11 +612,79 @@ func TestSegmentInspectOpenWriterTarget(t *testing.T) {
 }
 
 func TestSegmentInspectInvalidTargetOptions(t *testing.T) {
-	for _, args := range [][]string{{"--target-lac=-2"}, {"--target-lac=0", "--from-block=1"}} {
+	for _, args := range [][]string{
+		{"--target-lac=-2", "--bucket=a", "--root-path=b"},
+		{"--target-lac=0", "--from-block=1", "--bucket=a", "--root-path=b"},
+		{"--target-lac=0"}, {"--target-lac=-1", "--bucket=a"},
+	} {
 		cmd := newSegmentInspectCommand()
 		cmd.SetArgs(append([]string{"mylog", "3"}, args...))
 		cmd.SilenceUsage = true
 		cmd.SilenceErrors = true
 		require.Equal(t, 2, wperrors.ExitCodeFor(cmd.Execute()))
 	}
+}
+
+func TestSegmentInspectTargetIdentity(t *testing.T) {
+	inspectTestGlobals(t)
+	cli := startTestEtcd(t)
+	kb := meta.NewKeyBuilder("wptest")
+	location := scanLocation{"tenant", "wal"}
+	for _, tc := range []struct {
+		name, old, replacement string
+		exit                   int
+	}{
+		{"matching", "", "", 0},
+		{"different bucket", "tenant", "other", 8},
+		{"different root", "wal", "other", 8},
+		{"different log", `"log_id":7`, `"log_id":8`, 8},
+		{"missing segment", `"segment_id":3,`, "", 8},
+		{"different node", "18081", "18080", 8},
+		{"missing node", `"node_id":"127.0.0.1:18081",`, "", 8},
+		{"foreign conflict", `"bucket_name":"tenant"`, `"bucket_name":"other"`, 8},
+		{"shared admin URL", "", "", 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := strings.Replace(targetSurvey(1), tc.old, tc.replacement, 1)
+			if tc.name == "foreign conflict" {
+				body = strings.Replace(body, `"lac":0`, `"lac":1`, 1)
+			}
+			ac, members := inspectFixture(t, cli, kb, []probeAnswer{
+				{http.StatusOK, targetSurvey(0)}, {http.StatusOK, body},
+				{http.StatusOK, strings.Replace(targetSurvey(2), `"sealed":true`, `"sealed":false`, 1)},
+			})
+			if tc.name == "shared admin URL" {
+				members.Members[1].Tags = members.Members[0].Tags
+			}
+			cmd := newSegmentInspectCommand()
+			require.NoError(t, cmd.Flags().Set("target-lac", "0"))
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			err := runSegmentInspect(cmd, cli, kb, ac, members, "mylog", 3, 0, 0, location)
+			require.Equal(t, tc.exit, wperrors.ExitCodeFor(err), out.String())
+			if tc.exit == 8 {
+				require.Contains(t, out.String(), "Matching finalizations 1, covering copies 1, unknown surveys 1")
+				require.NotContains(t, out.String(), "conflicting footer")
+			}
+		})
+	}
+}
+
+func TestSegmentInspectTargetWildcardListener(t *testing.T) {
+	inspectTestGlobals(t)
+	// Each pod listens on the same address. Only its member ID identifies it.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/admin/node/status":
+			fmt.Fprint(w, `{"node_id":"node-1","address":"[::]:18080"}`)
+		case "/admin/logstore/segment/inspect":
+			fmt.Fprint(w, strings.Replace(targetSurvey(0), "127.0.0.1:18080", "[::]:18080", 1))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	req := inspectRequest{logID: 7, segmentID: 3, checkTarget: true, location: scanLocation{"tenant", "wal"}}
+	require.True(t, req.readPage(srv.URL, client.Member{ID: "node-1"}).answered())
+	require.False(t, req.readPage(srv.URL, client.Member{ID: "node-2"}).answered())
 }

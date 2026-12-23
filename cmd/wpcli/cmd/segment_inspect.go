@@ -3,6 +3,7 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"sort"
 	"strconv"
@@ -38,6 +39,9 @@ func newSegmentInspectCommand() *cobra.Command {
 			if (bucket == "") != (rootPath == "") {
 				return wperrors.NewUsageError("--bucket and --root-path must be provided together")
 			}
+			if cmd.Flags().Changed("target-lac") && bucket == "" {
+				return wperrors.NewUsageError("--target-lac requires --bucket and --root-path")
+			}
 			segmentID, parseErr := strconv.ParseInt(args[1], 10, 64)
 			if parseErr != nil {
 				return wperrors.NewUsageError(fmt.Sprintf("invalid segmentId %q", args[1]))
@@ -59,7 +63,7 @@ func newSegmentInspectCommand() *cobra.Command {
 		},
 	}
 	flags.register(cmd)
-	cmd.Flags().Int64Var(&targetLAC, "target-lac", -1, "Compare service replica footers and verified local prefixes with an OpenWriter target (read-only)")
+	cmd.Flags().Int64Var(&targetLAC, "target-lac", -1, "Compare service replica footers and verified local prefixes with an OpenWriter target (requires --bucket and --root-path, read-only)")
 	cmd.Flags().StringVar(&bucket, "bucket", "", "Storage bucket; pair with --root-path (otherwise discovered on each node)")
 	cmd.Flags().StringVar(&rootPath, "root-path", "", "Storage instance root path; pair with --bucket")
 	cmd.Flags().Int64Var(&fromBlock, "from-block", 0, "First block to walk (default: the start of the segment)")
@@ -135,10 +139,17 @@ func runSegmentInspect(cmd *cobra.Command, cli *clientv3.Client, kb *meta.KeyBui
 		))
 	}
 
-	results := inspectEachNode(ac, members, quorum, logMeta.LogId, segmentID, fromBlock, maxBlocks, location...)
+	checkTarget := cmd.Flags().Changed("target-lac")
+	req := inspectRequest{
+		logID: logMeta.LogId, segmentID: segmentID, fromBlock: fromBlock, maxBlocks: maxBlocks,
+		checkTarget: checkTarget,
+	}
+	if len(location) > 0 {
+		req.location = location[0]
+	}
+	results := inspectEachNode(ac, members, quorum, req)
 	var findings []string
 	var findingErr error
-	checkTarget := cmd.Flags().Changed("target-lac")
 	var target int64
 	if checkTarget {
 		var err error
@@ -220,69 +231,116 @@ func runSegmentInspect(cmd *cobra.Command, cli *clientv3.Client, kb *meta.KeyBui
 	return findingErr
 }
 
+type inspectRequest struct {
+	logID, segmentID     int64
+	fromBlock, maxBlocks int64
+	location             scanLocation
+	checkTarget          bool
+}
+
 // inspectEachNode asks each node the segment's quorum names to walk its own copy.
-func inspectEachNode(ac *client.Client, members *client.Memberlist, quorum *proto.QuorumInfo,
-	logID, segmentID, fromBlock, maxBlocks int64, location ...scanLocation,
-) []inspectNode {
+func inspectEachNode(ac *client.Client, members *client.Memberlist, quorum *proto.QuorumInfo, req inspectRequest) []inspectNode {
 	results := make([]inspectNode, 0, len(quorum.Nodes))
+	seen := make(map[string]bool)
 	for _, addr := range quorum.Nodes {
-		n := inspectNode{Node: addr, State: posUnreachable, TotalBlocks: -1}
 		member, found := ac.QuorumMember(members, addr)
 		if !found {
-			n.State = posUnknownNode
-			results = append(results, n)
+			results = append(results, inspectNode{Node: addr, State: posUnknownNode, TotalBlocks: -1})
 			continue
 		}
-		n.NodeID = member.ID
-
-		path := fmt.Sprintf("/admin/logstore/segment/inspect?log_id=%d&segment_id=%d&from_block=%d",
-			logID, segmentID, fromBlock)
-		if len(location) > 0 && location[0].bucket != "" {
-			path += "&bucket_name=" + url.QueryEscape(location[0].bucket) + "&root_path=" + url.QueryEscape(location[0].rootPath)
-		}
-		if maxBlocks > 0 {
-			path += fmt.Sprintf("&max_blocks=%d", maxBlocks)
-		}
-		body, status, err := fetchAdminJSONWithStatus(ac.PeerAdminURL(member), path)
-		switch {
-		case err != nil:
-			n.State, n.Detail = posUnreachable, err.Error()
-			results = append(results, n)
-			continue
-		case status != 200:
-			n.State, n.Detail = probeStateCannotAnswer, adminErrorText(body, status)
-			results = append(results, n)
+		adminURL := ac.PeerAdminURL(member)
+		// Host mappings and the default admin port can map several members to one origin.
+		origin := strings.ToLower(strings.TrimSuffix(adminURL, "/"))
+		if req.checkTarget && seen[origin] {
+			results = append(results, inspectNode{Node: addr, NodeID: member.ID, State: posBadResponse, TotalBlocks: -1, Detail: "shared admin endpoint, use a separate mapping for each replica"})
 			continue
 		}
-		var resp struct {
-			Source string `json:"source"`
-			Survey struct {
-				Blocks           []inspectBlock `json:"blocks"`
-				Sealed           bool           `json:"sealed"`
-				TotalBlocksKnown int32          `json:"total_blocks_known"`
-				IndexUsable      bool           `json:"index_usable"`
-				LAC              *int64         `json:"lac"`
-				StoppedEarly     bool           `json:"stopped_early"`
-				StopReason       string         `json:"stop_reason"`
-				StopOffset       int64          `json:"stop_offset"`
-			} `json:"survey"`
-		}
-		if jsonErr := json.Unmarshal(body, &resp); jsonErr != nil || (resp.Survey.Sealed && resp.Survey.LAC == nil) {
-			n.State = posBadResponse
-			results = append(results, n)
-			continue
-		}
-		n.State, n.Source = posOK, resp.Source
-		n.Blocks, n.Sealed, n.TotalBlocks = resp.Survey.Blocks, resp.Survey.Sealed, resp.Survey.TotalBlocksKnown
-		n.StoppedEarly, n.StopReason = resp.Survey.StoppedEarly, resp.Survey.StopReason
-		n.StopOffset = resp.Survey.StopOffset
-		n.IndexUsable = resp.Survey.IndexUsable
-		if resp.Survey.LAC != nil {
-			n.LAC = *resp.Survey.LAC
-		}
+		seen[origin] = true
+		n := req.readPage(adminURL, member)
+		n.Node, n.NodeID = addr, member.ID
 		results = append(results, n)
 	}
 	return results
+}
+
+func (req inspectRequest) readPage(adminURL string, member client.Member) inspectNode {
+	n := inspectNode{TotalBlocks: -1}
+	path := fmt.Sprintf("/admin/logstore/segment/inspect?log_id=%d&segment_id=%d&from_block=%d", req.logID, req.segmentID, req.fromBlock)
+	if req.location.bucket != "" {
+		path += "&bucket_name=" + url.QueryEscape(req.location.bucket) + "&root_path=" + url.QueryEscape(req.location.rootPath)
+	}
+	if req.maxBlocks > 0 {
+		path += fmt.Sprintf("&max_blocks=%d", req.maxBlocks)
+	}
+	body, status, err := fetchAdminJSONWithStatus(adminURL, path)
+	switch {
+	case err != nil:
+		n.State, n.Detail = posUnreachable, err.Error()
+		return n
+	case status != 200:
+		n.State, n.Detail = probeStateCannotAnswer, adminErrorText(body, status)
+		return n
+	}
+	var resp struct {
+		NodeID    string `json:"node_id"`
+		Bucket    string `json:"bucket_name"`
+		RootPath  string `json:"root_path"`
+		LogID     *int64 `json:"log_id"`
+		SegmentID *int64 `json:"segment_id"`
+		Source    string `json:"source"`
+		Survey    struct {
+			Blocks           []inspectBlock `json:"blocks"`
+			Sealed           bool           `json:"sealed"`
+			TotalBlocksKnown int32          `json:"total_blocks_known"`
+			IndexUsable      bool           `json:"index_usable"`
+			LAC              *int64         `json:"lac"`
+			StoppedEarly     bool           `json:"stopped_early"`
+			StopReason       string         `json:"stop_reason"`
+			StopOffset       int64          `json:"stop_offset"`
+		} `json:"survey"`
+	}
+	if jsonErr := json.Unmarshal(body, &resp); jsonErr != nil || (resp.Survey.Sealed && resp.Survey.LAC == nil) {
+		n.State = posBadResponse
+		return n
+	}
+	if req.checkTarget {
+		if resp.Bucket != req.location.bucket || resp.RootPath != req.location.rootPath ||
+			resp.LogID == nil || *resp.LogID != req.logID || resp.SegmentID == nil || *resp.SegmentID != req.segmentID {
+			n.State, n.Detail = posBadResponse, "survey does not identify the requested storage instance, log and segment"
+			return n
+		}
+		if !matchesInspectMember(adminURL, member, resp.NodeID) {
+			n.State, n.Detail = posBadResponse, "survey does not identify the expected quorum member"
+			return n
+		}
+	}
+	n.State, n.Source = posOK, resp.Source
+	n.Blocks, n.Sealed, n.TotalBlocks = resp.Survey.Blocks, resp.Survey.Sealed, resp.Survey.TotalBlocksKnown
+	n.StoppedEarly, n.StopReason = resp.Survey.StoppedEarly, resp.Survey.StopReason
+	n.StopOffset = resp.Survey.StopOffset
+	n.IndexUsable = resp.Survey.IndexUsable
+	if resp.Survey.LAC != nil {
+		n.LAC = *resp.Survey.LAC
+	}
+	return n
+}
+
+// The service normally reports the gRPC listener in node_id. A wildcard bind
+// address is shared by many pods, so verify the member ID at the same endpoint.
+func matchesInspectMember(adminURL string, member client.Member, reported string) bool {
+	if reported == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(reported)
+	if err != nil || !net.ParseIP(host).IsUnspecified() {
+		return reported == member.ServiceAddr || reported == member.ID
+	}
+	if member.ID == "" {
+		return false
+	}
+	body, err := fetchAdminJSON(adminURL, "/admin/node/status")
+	var status nodeStatusDTO
+	return err == nil && json.Unmarshal(body, &status) == nil && status.Address == reported && status.NodeID == member.ID
 }
 
 // entryRange is an inclusive range of entry ids. Replicas are compared by these rather than by

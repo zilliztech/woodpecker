@@ -95,7 +95,7 @@ An existing Completed segment stalled in replay needs a separate investigation.
    With the coverage check installed, `Cannot publish completed segment`
    gives the finalized and qualified counts.
 3. A lock failure calls for checking writer ownership. A transport failure calls
-   for restoring access to the original node. The OpenWriter histogram counts
+   for checking access to the original node with automatic opens paused. The OpenWriter histogram counts
    for `operation="complete"` can help distinguish these other outcomes.
 
 | Metric and result | Interpretation |
@@ -113,6 +113,10 @@ ensure only one writer can resume. Preserve the original volumes, metadata
 revisions and logs before replacing pods or disks. Run the following read-only
 commands with the application's metadata prefix, WP context and storage location.
 Use the actual target from the failed attempt. The example uses LAC 1.
+Keep automatic opens paused while restoring connectivity. A fresh OpenWriter
+can choose and send a different target before an operator can intervene.
+If the original target is unknown or attempts disagree, preserve the files
+and escalate before reopening.
 
 ```bash
 LOG=my-channel
@@ -123,8 +127,8 @@ wp_meta() {
   wp --context "$WP_CONTEXT" "$@" --etcd "$ETCD_ENDPOINTS" --meta-prefix "$META_PREFIX"
 }
 wp_meta meta segment show "$LOG" "$SEG"
-wp_meta logstore lac "$LOG" "$SEG"
-wp_meta segment probe "$LOG" "$SEG" --from-entry 0 --max-entries 2
+wp_meta segment probe "$LOG" "$SEG" --from-entry 0 --max-entries 2 \
+  --bucket "$BUCKET" --root-path "$ROOT_PATH"
 wp_meta segment inspect "$LOG" "$SEG" --target-lac="$TARGET" \
   --bucket "$BUCKET" --root-path "$ROOT_PATH" -o json
 wp_meta meta segment show "$LOG" "$SEG"
@@ -132,7 +136,10 @@ wp_meta meta segment show "$LOG" "$SEG"
 
 Compare both revisions and repeat the survey if metadata changed. Probe the
 suspect entry separately for a longer segment. The probe measures readable
-positions. A live LAC sample can differ from the original Fence decision.
+positions. Use the same explicit bucket and root path for every replica.
+Target inspection requires both flags and a separate admin endpoint for
+each member. Use direct pod addresses or one port-forward per pod. A node
+with a wildcard listener also needs a matching member ID from `/admin/node/status`.
 Inspection checks local staged files from block zero. A local footer can record
 a LAC past the end of the data. It does not establish object publication.
 Use `--target-lac=-1` only for a recorded empty target. Omitting the flag runs
@@ -140,8 +147,8 @@ the normal reader inspection.
 
 | Evidence | Action |
 |---|---|
-| At least Aq matching footers, including one verified prefix through the target | Check for a lost RPC reply or metadata update. Check the latest metadata and allow a single controlled retry if the decision remains compatible |
-| A full verified prefix with no readable footer | Preserve this volume. Restore access and let normal same-target Complete validate and finalize the copy |
+| At least Aq matching footers, including one verified prefix through the target | Check for a lost RPC reply or metadata update. Recheck metadata. Keep automatic opens paused until recovery can enforce the original target |
+| A full verified prefix with no readable footer | Preserve this volume. Escalate for recovery that enforces the original target before sending Complete |
 | Only short copies, unknown surveys or fewer than Aq finalizations | Restore access to the original replicas. Inspect incomplete scans again from block zero with a sufficient block budget. Check backups if the volume was lost |
 | A conflicting footer or different targets across opens | Keep writes paused. Escalate with the metadata revisions, all attempts and volume snapshots before attempting another open |
 
@@ -157,11 +164,14 @@ If the volume is gone, validate the identity, range, checksums and recorded
 decision of a backup in isolation before coordinating restoration. Escalate
 if no verified source exists. Keep the original evidence intact.
 
-The client's bounded retries within one open reuse the same target. **A fresh
-open runs Fence again.** Check that previously frozen footers remain compatible.
-Stop on a new target or alignment error. Never lower LAC based on the remaining
-pair, edit footers, force metadata to Completed or use a reader skip to open
-a writer.
+Only bounded Complete retries within one open reuse the original target.
+**A fresh OpenWriter runs Fence again.** With two short replicas finalized
+at 1, a fresh open might finalize the only full copy at 0 before returning
+an alignment error. Even exit 0 cannot authorize a fresh open. If a prior
+Complete may have reached any replica, escalate before reopening unless
+the recovery path enforces the original target before sending any Complete.
+Never lower LAC based on the remaining pair, edit footers, force metadata
+to Completed or use a reader skip to open a writer.
 
 After recovery, confirm one successful open, replay through the target,
 a successful append and read in the next segment, and eventual sealing at
