@@ -542,7 +542,7 @@ func (l *logBatchReaderImpl) isEntryInCurrentSegment(ctx context.Context) bool {
 
 // GC records successful cleanup before deleting segment metadata in a later
 // pass. A reader waiting for that pass could itself prevent it from running.
-// List once per scan so crossing a backlog does not cost one RPC per segment.
+// List once per scan so completed cleanups need no per-segment lookup.
 func (l *logBatchReaderImpl) completedSegmentCleanups(ctx context.Context) (map[int64]bool, error) {
 	statuses, err := l.logHandle.GetMetadataProvider().ListSegmentCleanupStatus(ctx, l.logId)
 	if err != nil {
@@ -592,6 +592,17 @@ func (l *logBatchReaderImpl) findNextReadableSegment(ctx context.Context, segmen
 			}
 			if cleaned[nextSegmentId] {
 				m = nil
+			} else {
+				// GC can delete the segment and then its cleanup record between
+				// GetSegments and the cleanup listing. Recheck the segment before
+				// either cache can return a handle from the stale snapshot.
+				exists, err := l.logHandle.GetMetadataProvider().CheckSegmentExists(ctx, l.logName, nextSegmentId)
+				if err != nil {
+					return nil, -1, -1, err
+				}
+				if !exists {
+					m = nil
+				}
 			}
 		}
 
