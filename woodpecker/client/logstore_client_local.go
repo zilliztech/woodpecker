@@ -22,6 +22,7 @@ import (
 	"github.com/zilliztech/woodpecker/common/channel"
 	"github.com/zilliztech/woodpecker/proto"
 	"github.com/zilliztech/woodpecker/server"
+	"github.com/zilliztech/woodpecker/server/storage"
 )
 
 var _ LogStoreClient = (*logStoreClientLocal)(nil)
@@ -59,7 +60,7 @@ func (l *logStoreClientLocal) ReadEntriesBatchAdv(ctx context.Context, bucketNam
 	return l.store.GetBatchEntriesAdv(ctx, bucketName, rootPath, logId, segmentId, fromEntryId, maxEntries, lastReadState)
 }
 
-func (l *logStoreClientLocal) FenceSegment(ctx context.Context, bucketName string, rootPath string, logId int64, segmentId int64) (int64, error) {
+func (l *logStoreClientLocal) FenceSegment(ctx context.Context, bucketName string, rootPath string, logId int64, segmentId int64) (storage.FenceResult, error) {
 	return l.store.FenceSegment(ctx, bucketName, rootPath, logId, segmentId)
 }
 

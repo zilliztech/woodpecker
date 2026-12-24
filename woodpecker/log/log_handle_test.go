@@ -39,6 +39,7 @@ import (
 	"github.com/zilliztech/woodpecker/mocks/mocks_woodpecker/mocks_logstore_client"
 	"github.com/zilliztech/woodpecker/mocks/mocks_woodpecker/mocks_segment_handle"
 	"github.com/zilliztech/woodpecker/proto"
+	"github.com/zilliztech/woodpecker/server/storage"
 	"github.com/zilliztech/woodpecker/woodpecker/segment"
 )
 
@@ -438,8 +439,18 @@ func TestWriterRollingAndCloseWaitForAllReplicaReplies(t *testing.T) {
 		h.selectQuorumFunc = func(context.Context) (*proto.QuorumInfo, error) { return q, nil }
 		pool := mocks_logstore_client.NewLogStoreClientPool(t)
 		h.ClientPool = pool
-		md.EXPECT().StoreSegmentMetadata(mock.Anything, h.Name, h.Id, mock.Anything).Return(nil).Twice()
-		md.EXPECT().UpdateSegmentMetadata(mock.Anything, h.Name, h.Id, mock.Anything, proto.SegmentState_Active).Return(nil).Twice()
+		md.EXPECT().StoreSegmentMetadata(mock.Anything, h.Name, h.Id, mock.Anything).
+			Run(func(_ context.Context, _ string, _ int64, m *meta.SegmentMeta) { m.Revision = 1 }).Return(nil).Twice()
+		md.EXPECT().UpdateSegmentMetadata(mock.Anything, h.Name, h.Id, mock.MatchedBy(func(m *meta.SegmentMeta) bool {
+			return m.Metadata.State == proto.SegmentState_Active && m.Metadata.LastEntryId == -1 &&
+				m.Metadata.CompletionTargetLac != nil && *m.Metadata.CompletionTargetLac == 0
+		}), proto.SegmentState_Active).Run(func(_ context.Context, _ string, _ int64, m *meta.SegmentMeta, _ proto.SegmentState) {
+			m.Revision = 2
+		}).Return(nil).Twice()
+		md.EXPECT().UpdateSegmentMetadata(mock.Anything, h.Name, h.Id, mock.MatchedBy(func(m *meta.SegmentMeta) bool {
+			return m.Revision == 2 && m.Metadata.State == proto.SegmentState_Completed &&
+				m.Metadata.LastEntryId == 0 && m.Metadata.CompletionTargetLac == nil
+		}), proto.SegmentState_Active).Return(nil).Twice()
 
 		fenceA, completeA := make(chan struct{}), make(chan struct{})
 		releaseFence := sync.OnceFunc(func() { close(fenceA) })
@@ -458,15 +469,15 @@ func TestWriterRollingAndCloseWaitForAllReplicaReplies(t *testing.T) {
 				})
 			replica.EXPECT().UpdateLastAddConfirmed(mock.Anything, mock.Anything, mock.Anything, h.Id, mock.Anything, mock.Anything).Return(nil).Maybe()
 			replica.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, h.Id, int64(0)).
-				RunAndReturn(func(context.Context, string, string, int64, int64) (int64, error) {
+				RunAndReturn(func(context.Context, string, string, int64, int64) (storage.FenceResult, error) {
 					if node == "A" {
 						<-fenceA
 					} else {
 						healthyFences <- struct{}{}
 					}
-					return 0, nil
+					return storage.FenceResult{LastEntryID: 0, Durable: true}, nil
 				}).Once()
-			replica.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, h.Id, int64(1)).Return(int64(0), nil).Once()
+			replica.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, h.Id, int64(1)).Return(storage.FenceResult{LastEntryID: 0, Durable: true}, nil).Once()
 			replica.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, h.Id, mock.Anything, int64(0)).
 				RunAndReturn(func(_ context.Context, _, _ string, _, segID, _ int64) (int64, error) {
 					if node != "A" {
@@ -501,12 +512,14 @@ func TestWriterRollingAndCloseWaitForAllReplicaReplies(t *testing.T) {
 		synctest.Wait()
 		require.Len(t, healthyFences, 2)
 		require.Empty(t, healthyCompletes[0], "two matching Fence replies must not start Complete during rolling")
+		require.Nil(t, old.GetMetadata(ctx).Metadata.CompletionTargetLac)
 		require.Empty(t, closed)
 
 		releaseFence()
 		synctest.Wait()
 		require.Len(t, healthyCompletes[0], 2)
 		require.Equal(t, proto.SegmentState_Active, old.GetMetadata(ctx).Metadata.State)
+		require.NotNil(t, old.GetMetadata(ctx).Metadata.CompletionTargetLac)
 		require.Empty(t, closed, "Close must wait for A even though B and C finalized the target")
 
 		releaseComplete()
@@ -2937,10 +2950,18 @@ func TestWriterCloseRequiresAppendQuorum(t *testing.T) {
 				h.selectQuorumFunc = func(context.Context) (*proto.QuorumInfo, error) { return q, nil }
 				pool := mocks_logstore_client.NewLogStoreClientPool(t)
 				h.ClientPool = pool
-				md.EXPECT().StoreSegmentMetadata(mock.Anything, h.Name, h.Id, mock.Anything).Return(nil).Once()
+				md.EXPECT().StoreSegmentMetadata(mock.Anything, h.Name, h.Id, mock.Anything).
+					Run(func(_ context.Context, _ string, _ int64, m *meta.SegmentMeta) { m.Revision = 1 }).Return(nil).Once()
+				md.EXPECT().UpdateSegmentMetadata(mock.Anything, h.Name, h.Id, mock.MatchedBy(func(m *meta.SegmentMeta) bool {
+					return m.Revision == 1 && m.Metadata.State == proto.SegmentState_Active &&
+						m.Metadata.LastEntryId == -1 && m.Metadata.GetCompletionTargetLac() == 1
+				}), proto.SegmentState_Active).Run(func(_ context.Context, _ string, _ int64, m *meta.SegmentMeta, _ proto.SegmentState) {
+					m.Revision = 2
+				}).Return(nil).Once()
 				if tc.completeErr == nil {
 					md.EXPECT().UpdateSegmentMetadata(mock.Anything, h.Name, h.Id, mock.MatchedBy(func(m *meta.SegmentMeta) bool {
-						return m.Metadata.State == proto.SegmentState_Completed && m.Metadata.LastEntryId == 1
+						return m.Revision == 2 && m.Metadata.State == proto.SegmentState_Completed &&
+							m.Metadata.LastEntryId == 1 && m.Metadata.CompletionTargetLac == nil
 					}), proto.SegmentState_Active).Return(nil).Once()
 				}
 				synced := make(chan string, 3)
@@ -2964,7 +2985,7 @@ func TestWriterCloseRequiresAppendQuorum(t *testing.T) {
 					if node == "N0" {
 						fenceErr = errors.New("fence reply lost")
 					}
-					cli.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, h.Id, int64(0)).Return(tail, fenceErr).Once()
+					cli.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, h.Id, int64(0)).Return(storage.FenceResult{LastEntryID: tail, Durable: fenceErr == nil}, fenceErr).Once()
 					cli.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, h.Id, int64(0), int64(1)).Return(tail, tc.completeErr)
 				}
 				writer := NewInternalLogWriter(ctx, h, h.cfg)

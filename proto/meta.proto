@@ -45,6 +45,9 @@ message SegmentMetadata{
   int64 size = 7;
   int64 sealedTime = 8;
   QuorumInfo quorum = 9;
+  // Fixed before the first service Complete RPC. An empty target (-1) is
+  // distinct from no decision. Completed publishes it as lastEntryId.
+  optional int64 completion_target_lac = 10;
 }
 
 /**

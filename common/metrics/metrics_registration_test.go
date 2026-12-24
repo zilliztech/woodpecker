@@ -116,7 +116,7 @@ func TestRegisterOpenWriterRecoveryHistograms(t *testing.T) {
 		}
 		require.Equal(t, dto.MetricType_HISTOGRAM, family.GetType())
 		require.Contains(t, family.GetHelp(), "milliseconds")
-		require.Len(t, family.Metric, 10, "each bounded series starts with a baseline")
+		require.Len(t, family.Metric, 11, "each bounded series starts with a baseline")
 		for _, sample := range family.Metric {
 			labels := make(map[string]string)
 			for _, label := range sample.Label {

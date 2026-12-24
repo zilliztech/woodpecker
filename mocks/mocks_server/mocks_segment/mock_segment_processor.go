@@ -355,22 +355,22 @@ func (_c *SegmentProcessor_Complete_Call) RunAndReturn(run func(context.Context,
 }
 
 // Fence provides a mock function with given fields: ctx
-func (_m *SegmentProcessor) Fence(ctx context.Context) (int64, error) {
+func (_m *SegmentProcessor) Fence(ctx context.Context) (storage.FenceResult, error) {
 	ret := _m.Called(ctx)
 
 	if len(ret) == 0 {
 		panic("no return value specified for Fence")
 	}
 
-	var r0 int64
+	var r0 storage.FenceResult
 	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context) (int64, error)); ok {
+	if rf, ok := ret.Get(0).(func(context.Context) (storage.FenceResult, error)); ok {
 		return rf(ctx)
 	}
-	if rf, ok := ret.Get(0).(func(context.Context) int64); ok {
+	if rf, ok := ret.Get(0).(func(context.Context) storage.FenceResult); ok {
 		r0 = rf(ctx)
 	} else {
-		r0 = ret.Get(0).(int64)
+		r0 = ret.Get(0).(storage.FenceResult)
 	}
 
 	if rf, ok := ret.Get(1).(func(context.Context) error); ok {
@@ -400,12 +400,12 @@ func (_c *SegmentProcessor_Fence_Call) Run(run func(ctx context.Context)) *Segme
 	return _c
 }
 
-func (_c *SegmentProcessor_Fence_Call) Return(_a0 int64, _a1 error) *SegmentProcessor_Fence_Call {
+func (_c *SegmentProcessor_Fence_Call) Return(_a0 storage.FenceResult, _a1 error) *SegmentProcessor_Fence_Call {
 	_c.Call.Return(_a0, _a1)
 	return _c
 }
 
-func (_c *SegmentProcessor_Fence_Call) RunAndReturn(run func(context.Context) (int64, error)) *SegmentProcessor_Fence_Call {
+func (_c *SegmentProcessor_Fence_Call) RunAndReturn(run func(context.Context) (storage.FenceResult, error)) *SegmentProcessor_Fence_Call {
 	_c.Call.Return(run)
 	return _c
 }
