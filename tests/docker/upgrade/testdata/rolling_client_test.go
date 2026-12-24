@@ -86,8 +86,13 @@ func check(ctx context.Context, r log.LogReader, name string, seq int, id log.Lo
 	if m == nil || m.Id == nil {
 		return fmt.Errorf("%s read #%d returned no record", name, seq)
 	}
-	if *m.Id != id || !bytes.Equal(m.Payload, data(name, seq)) {
-		return fmt.Errorf("%s read #%d expected id %v, received id %v with %d bytes", name, seq, id, m.Id, len(m.Payload))
+	if len(m.Payload) != payloadBytes {
+		return fmt.Errorf("%s read #%d expected id %v, received id %v with %d bytes", name, seq, id, *m.Id, len(m.Payload))
+	}
+	payloadMatches := bytes.Equal(m.Payload, data(name, seq))
+	if *m.Id != id || !payloadMatches {
+		return fmt.Errorf("%s read #%d expected id %v, received id %v with payload seq=%d, payload matches=%t",
+			name, seq, id, *m.Id, binary.LittleEndian.Uint64(m.Payload[32:40]), payloadMatches)
 	}
 	return nil
 }
@@ -190,7 +195,18 @@ func TestLiveClient(t *testing.T) {
 			if i > 0 && i%128 == 0 {
 				<-pace.C
 			}
-			require.NoError(t, check(ctx, reader, name, i, id))
+			if err := check(ctx, reader, name, i, id); err != nil {
+				// Keep the ACKs and segment boundaries in the worker's failure output.
+				nearby := history[max(0, i-1):min(len(history), i+2)]
+				bounds := make(map[int64]string)
+				for _, ack := range nearby {
+					if segment := segments[ack.SegmentId]; segment != nil {
+						m := segment.Metadata
+						bounds[ack.SegmentId] = fmt.Sprintf("%s(last=%d)", m.State, m.LastEntryId)
+					}
+				}
+				require.NoError(t, err, "nearby ACKs %v, segments before replay %v", nearby, bounds)
+			}
 		}
 		return
 	}
