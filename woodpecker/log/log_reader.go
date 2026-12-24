@@ -418,11 +418,11 @@ func (l *logBatchReaderImpl) Close(ctx context.Context) error {
 }
 
 func (l *logBatchReaderImpl) getNextSegHandleAndIDs(ctx context.Context) (segment.SegmentHandle, int64, int64, error) {
-	// Get latest segment ID first
-	nextSegmentId, err := l.logHandle.GetNextSegmentId(ctx)
-	latestSegmentId := nextSegmentId - 1
+	// Keep the snapshot we already need for the tail. Both the current handle
+	// and the log's handle cache can outlive the segment they refer to.
+	segments, err := l.logHandle.GetSegments(ctx)
 	if err != nil {
-		logger.Ctx(ctx).Warn("get next segment id error",
+		logger.Ctx(ctx).Warn("get segments error",
 			zap.String("logName", l.logName),
 			zap.Int64("logId", l.logId),
 			zap.String("readerName", l.readerName),
@@ -430,9 +430,9 @@ func (l *logBatchReaderImpl) getNextSegHandleAndIDs(ctx context.Context) (segmen
 		return nil, -1, -1, err
 	}
 
-	// Case 1: Tail read - if pending segment ID is the latest and the first time to read
+	// Resolve Latest once, on the first read.
 	if l.pendingReadSegmentId == LatestLogMessageID().SegmentId {
-		segHandle, segmentId, entryId, tailErr := l.handleTailRead(ctx, latestSegmentId)
+		segHandle, segmentId, entryId, tailErr := l.handleTailRead(ctx, latestSegmentID(segments))
 		// handleTailRead turns the sentinel into a real position - the tail of the
 		// last segment, or the start of one that does not exist yet. This is where
 		// a tail reader gets a frontier at all, since the position it was opened
@@ -442,15 +442,7 @@ func (l *logBatchReaderImpl) getNextSegHandleAndIDs(ctx context.Context) (segmen
 		return segHandle, segmentId, entryId, tailErr
 	}
 
-	// Case 2: Check if current exists segment handle contains the target entry
-	if l.currentSegmentHandle != nil && l.currentSegmentHandle.GetId(context.Background()) == l.pendingReadSegmentId {
-		if l.isEntryInCurrentSegment(ctx) {
-			return l.currentSegmentHandle, l.pendingReadSegmentId, l.pendingReadEntryId, nil
-		}
-	}
-
-	// Case 3: Find next readable segment
-	return l.findNextReadableSegment(ctx, latestSegmentId)
+	return l.findNextReadableSegment(ctx, segments)
 }
 
 // handleTailRead handles the case where we want to read from the latest active segment
@@ -548,12 +540,24 @@ func (l *logBatchReaderImpl) isEntryInCurrentSegment(ctx context.Context) bool {
 	return true
 }
 
+// GC records successful cleanup before deleting segment metadata in a later
+// pass. A reader waiting for that pass could itself prevent it from running.
+// List once per scan so crossing a backlog does not cost one RPC per segment.
+func (l *logBatchReaderImpl) completedSegmentCleanups(ctx context.Context) (map[int64]bool, error) {
+	statuses, err := l.logHandle.GetMetadataProvider().ListSegmentCleanupStatus(ctx, l.logId)
+	if err != nil {
+		return nil, err
+	}
+	completed := make(map[int64]bool)
+	for _, status := range statuses {
+		if status.State == proto.SegmentCleanupState_CLEANUP_COMPLETED {
+			completed[status.SegmentId] = true
+		}
+	}
+	return completed, nil
+}
+
 // findNextReadableSegment finds the next segment that can be read from.
-//
-// A segment that is logically Truncated but still physically present is readable:
-// truncation only adjusts the start position at open time (see
-// logHandleImpl.adjustPendingReadPointIfTruncated). The only thing that forces a
-// runtime position move is physical GC, detected via ErrSegmentNotFound. (issue #209)
 //
 // When a segment is missing we distinguish "GC'd" from "not written yet" using the
 // truncation point: a missing segment whose id <= truncatedSegmentId has been GC'd
@@ -563,32 +567,55 @@ func (l *logBatchReaderImpl) isEntryInCurrentSegment(ctx context.Context) bool {
 // not written yet, so we stop and let the caller wait. When the log was never
 // truncated (truncatedSegmentId < 0) there is no GC region, so a missing segment is
 // always treated as not-yet-written.
-func (l *logBatchReaderImpl) findNextReadableSegment(ctx context.Context, latestSegmentId int64) (segment.SegmentHandle, int64, int64, error) {
-	// Start searching from the next segment (entry ID will be 0)
+func (l *logBatchReaderImpl) findNextReadableSegment(ctx context.Context, segments map[int64]*meta.SegmentMeta) (segment.SegmentHandle, int64, int64, error) {
+	latestSegmentId := latestSegmentID(segments)
 	nextSegmentId := l.pendingReadSegmentId
 	nextEntryId := l.pendingReadEntryId
 
-	// truncatedSegmentId is fetched lazily, only on the first ErrSegmentNotFound, so
+	// truncatedSegmentId is fetched lazily, only on the first missing segment, so
 	// that idle tail readers (pending > latest, loop body never runs) do not read meta
 	// on every poll (cf. #189/#190).
 	var truncatedSegmentId int64 = -1
 	truncatedFetched := false
 
+	var cleaned map[int64]bool
 	for nextSegmentId <= latestSegmentId {
-		segHandle, err := l.logHandle.GetExistsReadonlySegmentHandle(context.Background(), nextSegmentId)
-		if err != nil && !werr.ErrSegmentNotFound.Is(err) {
-			logger.Ctx(ctx).Warn("get segment handle error",
-				zap.String("logName", l.logName),
-				zap.Int64("logId", l.logId),
-				zap.Int64("segmentId", nextSegmentId),
-				zap.String("readerName", l.readerName),
-				zap.Error(err))
-			return nil, -1, -1, err
+		m := segments[nextSegmentId]
+		// Truncation alone must not hide a retained segment (#209).
+		if m != nil && m.Metadata.State == proto.SegmentState_Truncated {
+			if cleaned == nil {
+				var err error
+				cleaned, err = l.completedSegmentCleanups(ctx)
+				if err != nil {
+					return nil, -1, -1, err
+				}
+			}
+			if cleaned[nextSegmentId] {
+				m = nil
+			}
 		}
 
-		if err != nil && werr.ErrSegmentNotFound.Is(err) {
-			// Segment metadata is gone. Decide whether it was physically GC'd (skip
-			// forward) or simply not written yet (stop and let the caller wait).
+		var segHandle segment.SegmentHandle
+		if m != nil {
+			if nextSegmentId == l.pendingReadSegmentId && l.currentSegmentHandle != nil &&
+				l.currentSegmentHandle.GetId(ctx) == nextSegmentId && l.isEntryInCurrentSegment(ctx) {
+				return l.currentSegmentHandle, nextSegmentId, nextEntryId, nil
+			}
+			var err error
+			segHandle, err = l.logHandle.GetExistsReadonlySegmentHandle(ctx, nextSegmentId)
+			if err != nil && !werr.ErrSegmentNotFound.Is(err) {
+				logger.Ctx(ctx).Warn("get segment handle error",
+					zap.String("logName", l.logName),
+					zap.Int64("logId", l.logId),
+					zap.Int64("segmentId", nextSegmentId),
+					zap.String("readerName", l.readerName),
+					zap.Error(err))
+				return nil, -1, -1, err
+			}
+		}
+
+		if segHandle == nil {
+			// Missing in the snapshot, already cleaned, or removed during lookup.
 			if !truncatedFetched {
 				truncatedSegmentId = l.fetchTruncatedSegmentIdForSkip(ctx)
 				truncatedFetched = true
@@ -604,38 +631,28 @@ func (l *logBatchReaderImpl) findNextReadableSegment(ctx context.Context, latest
 			break
 		}
 
-		// assert segHandle != nil
-		if segHandle != nil {
-			m := segHandle.GetMetadata(context.Background())
-
-			// NOTE: a Truncated-but-still-present segment is readable and must NOT be
-			// skipped here; logical truncation is enforced only at open time. (#209)
-			logger.Ctx(ctx).Debug("found readable segment",
+		logger.Ctx(ctx).Debug("found readable segment",
+			zap.String("logName", l.logName),
+			zap.Int64("logId", l.logId),
+			zap.Int64("segmentId", nextSegmentId),
+			zap.String("state", m.Metadata.State.String()),
+			zap.String("readerName", l.readerName))
+		if nextSegmentId > l.pendingReadSegmentId {
+			// We advanced past one or more physically cleaned (GC'd) segments to
+			// satisfy this read. Surface the forced position move for audit. (#209)
+			logger.Ctx(ctx).Warn("requested read position is in a cleaned(GC'd) range, skipping forward to the oldest available segment",
 				zap.String("logName", l.logName),
 				zap.Int64("logId", l.logId),
-				zap.Int64("segmentId", segHandle.GetId(ctx)),
-				zap.String("state", m.Metadata.State.String()),
-				zap.String("readerName", l.readerName))
-			if nextSegmentId > l.pendingReadSegmentId {
-				// We advanced past one or more physically cleaned (GC'd) segments to
-				// satisfy this read. Surface the forced position move for audit. (#209)
-				logger.Ctx(ctx).Warn("requested read position is in a cleaned(GC'd) range, skipping forward to the oldest available segment",
-					zap.String("logName", l.logName),
-					zap.Int64("logId", l.logId),
-					zap.String("readerName", l.readerName),
-					zap.Int64("requestedSegmentId", l.pendingReadSegmentId),
-					zap.Int64("requestedEntryId", l.pendingReadEntryId),
-					zap.Int64("resumeSegmentId", nextSegmentId),
-					zap.String("resumeSegmentState", m.Metadata.State.String()))
-				metrics.WpLogReaderGCSkipsTotal.WithLabelValues(l.logNs, l.logIdStr).Inc()
-				// move to nextSegment's first entryId
-				nextEntryId = 0
-			}
-			return segHandle, nextSegmentId, nextEntryId, nil
+				zap.String("readerName", l.readerName),
+				zap.Int64("requestedSegmentId", l.pendingReadSegmentId),
+				zap.Int64("requestedEntryId", l.pendingReadEntryId),
+				zap.Int64("resumeSegmentId", nextSegmentId),
+				zap.String("resumeSegmentState", m.Metadata.State.String()))
+			metrics.WpLogReaderGCSkipsTotal.WithLabelValues(l.logNs, l.logIdStr).Inc()
+			// move to nextSegment's first entryId
+			nextEntryId = 0
 		}
-
-		// Move to next segment
-		nextSegmentId++
+		return segHandle, nextSegmentId, nextEntryId, nil
 	}
 
 	// No existing segment found, wait for future segment (silent: this is the

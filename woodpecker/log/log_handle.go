@@ -844,21 +844,21 @@ func (l *logHandleImpl) invalidateWriterAndReturnLockLost(ctx context.Context, w
 	return werr.ErrLogWriterLockLost.WithCauseErr(cause)
 }
 
-// TODO To be optimized, reduce meta access, maybe use a param to indicate whether to refresh lastSegmentId, most of the time, the lastSegmentId is not changed
-// GetNextSegmentId get the next id according to max seq No
+// GetNextSegmentId returns the next sequence number after the last known segment.
 func (l *logHandleImpl) GetNextSegmentId(ctx context.Context) (int64, error) {
-	// try get dynamic max seqNo
-	existsSeg, err := l.GetSegments(ctx)
+	segments, err := l.GetSegments(ctx)
 	if err != nil {
 		return -1, err
 	}
-	maxSegNo := int64(-1)
-	for _, seg := range existsSeg {
-		if maxSegNo < seg.Metadata.SegNo {
-			maxSegNo = seg.Metadata.SegNo
-		}
+	return latestSegmentID(segments) + 1, nil
+}
+
+func latestSegmentID(segments map[int64]*meta.SegmentMeta) int64 {
+	latest := int64(-1)
+	for _, seg := range segments {
+		latest = max(latest, seg.Metadata.SegNo)
 	}
-	return maxSegNo + 1, nil
+	return latest
 }
 
 func (l *logHandleImpl) OpenLogReader(ctx context.Context, from *LogMessageId, readerBaseName string) (LogReader, error) {
