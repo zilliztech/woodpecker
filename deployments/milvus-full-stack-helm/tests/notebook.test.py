@@ -107,14 +107,19 @@ class NotebookTests(unittest.TestCase):
             lab = self.lab(folder)
             targets = {"data": {"activeTargets": [{"labels": {"namespace": "test-namespace", "woodpecker_id": "milvus",
                        "component": "woodpecker" if i < 3 else "proxy"}, "health": "up"} for i in range(8)]}}
-            rules = [{"name": f"{prefix}{i}", "type": "alerting", "labels": {"rule_id": f"{prefix}{i}"}, "health": "ok"}
-                     for prefix, count in (("R", 7), ("F", 9), ("S", 6), ("C", 9)) for i in range(1, count + 1)]
+            ids = json.loads((ROOT / "alerting-sources.json").read_text())["alert_rule_ids"]
+            self.assertIn("C10", ids)
+            rules = [{"name": rid, "type": "alerting", "labels": {"rule_id": rid}, "health": "ok"} for rid in ids]
+            missing = {"data": {"groups": [{"name": "woodpecker-full-stack",
+                                            "rules": [r for r in rules if r["name"] != "C10"]}]}}
             good = {"data": {"groups": [{"name": "woodpecker-full-stack", "rules": rules}]}}
             bad = json.loads(json.dumps(good))
             bad["data"]["groups"][0]["rules"][0].update(health="err", lastError="temporary rollout conflict")
-            with patch.object(lab, "get_json", side_effect=[targets, bad, targets, good, targets, good]), \
-                    patch.object(helpers.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            with patch.object(lab, "get_json", side_effect=[targets, bad, targets, missing, targets, good, targets, good]) as get_json, \
+                    patch.object(helpers.time, "sleep"), patch.object(helpers.time, "monotonic", side_effect=[0, 0, 5, 10, 15, 200]), \
+                    contextlib.redirect_stdout(io.StringIO()):
                 lab.wait_monitoring()
+                self.assertEqual(get_json.call_count, 8)
             with patch.object(lab, "get_json", side_effect=[targets, bad]), \
                     patch.object(helpers.time, "sleep"), patch.object(helpers.time, "monotonic", side_effect=[0, 0, 181]), \
                     contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(TimeoutError, "temporary rollout conflict"):

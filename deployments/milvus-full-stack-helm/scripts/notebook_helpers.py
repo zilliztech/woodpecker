@@ -172,7 +172,8 @@ class StackLab:
         deadline = time.monotonic() + timeout
         consecutive = 0
         last = None
-        expected_ids = {f"{prefix}{i}" for prefix, count in (("R", 7), ("F", 9), ("S", 6), ("C", 9)) for i in range(1, count + 1)}
+        sources = Path(__file__).resolve().parents[1] / "alerting-sources.json"
+        expected_ids = set(json.loads(sources.read_text())["alert_rule_ids"])
         while time.monotonic() < deadline:
             try:
                 targets = self.get_json("PROMETHEUS", "/api/v1/targets")["data"]["activeTargets"]
