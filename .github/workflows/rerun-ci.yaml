@@ -51,6 +51,7 @@ jobs:
           WORKFLOW_MAP["/rerun-upgrade-local"]="integration-test-upgrade-local.yaml"
           WORKFLOW_MAP["/rerun-upgrade-objectstorage"]="integration-test-upgrade-objectstorage.yaml"
           WORKFLOW_MAP["/rerun-upgrade-service"]="integration-test-upgrade-service.yaml"
+          WORKFLOW_MAP["/rerun-rolling-upgrade-service"]="integration-test-rolling-upgrade-service.yaml"
           WORKFLOW_MAP["/rerun-component-test"]="integration-test-components.yaml"
           WORKFLOW_MAP["/rerun-chaos"]="integration-test-chaos.yaml"
           WORKFLOW_MAP["/rerun-service-stability-process"]="integration-test-service-stability-process.yaml"

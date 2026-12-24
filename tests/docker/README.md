@@ -12,6 +12,10 @@ tests/docker/
 ├── framework/
 │   ├── cluster.go         # DockerCluster: shared cluster management
 │   └── helpers.go         # WriteEntries, ReadAllEntries helpers
+├── upgrade/
+│   ├── upgrade_compat_test.go    # Offline compatibility and recovery
+│   ├── rolling_load_test.go      # Rolling server and client upgrades under load
+│   └── testdata/rolling_client_test.go  # Worker compiled against each SDK
 ├── chaos/
 │   ├── chaos_cluster.go   # ChaosCluster (embeds framework.DockerCluster)
 │   ├── chaos_test.go      # Chaos test scenarios (node kill, partition, etc.)
@@ -53,6 +57,44 @@ cd tests/docker/monitor
 # Clean up resources only (no tests)
 ./run_chaos_tests.sh --cleanup
 ```
+
+## Rolling Upgrade Service
+
+This independent PR and nightly check upgrades a four-node service cluster from
+v0.1.50 to the checkout. Four processes write to separate WALs and tail them
+through independent readers. Each writer submits batches of 64 × 16 KiB with
+a target of 12.5 MiB/s per WAL. Reported rates count application payload bytes
+once. Actual throughput depends on the runner.
+
+1. Replace one server at a time while all four release clients keep working.
+   Verify the image on every node, wait for health and membership convergence,
+   and check that every WAL makes progress. Each WAL must roll during this phase.
+2. Close one release writer at a time and resume its WAL in a new SDK process.
+   Check the last acknowledged message at each handoff. Keep the other WALs
+   active and require a segment roll from each new writer.
+3. Check every acknowledged ID and payload online, drain the readers, and
+   replay each WAL from the beginning with a fresh client. Compare the final
+   record count with the ACK history. Cold replay is sequential and rate limited.
+
+This exercises graceful ownership transfers. Forced termination during an
+unfinished write and Milvus channel reassignment are outside this test.
+
+Use a dedicated Docker environment with the Compose ports and names free.
+From the repository root with Git tags available, run
+
+```bash
+baseline=$(mktemp -d)/wp-baseline
+git worktree add --detach "$baseline" refs/tags/v0.1.50
+(cd "$baseline" && ./build/build_image.sh ubuntu22.04 auto -t woodpecker:rolling-baseline)
+./build/build_image.sh ubuntu22.04 auto -t woodpecker:current
+go test -v -count=1 -timeout=20m -run '^TestRollingUpgradeLive_ServiceMode$' \
+  ./tests/docker/upgrade -args -rolling-baseline-dir="$baseline"
+git worktree remove --force "$baseline"
+```
+
+Use `/rerun-rolling-upgrade-service` on a PR to rerun this check. The job
+uploads the Go test log, including per-stage throughput and handoff timings.
+The existing v0.1.30 compatibility test runs separately.
 
 ## Prerequisites
 

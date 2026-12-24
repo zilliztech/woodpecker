@@ -1,0 +1,68 @@
+name: Rolling Upgrade Service
+
+on:
+  pull_request:
+    branches: [master, dev]
+    paths:
+      - "**.go"
+      - "go.mod"
+      - "go.sum"
+      - "proto/**"
+      - "config/**"
+      - "tests/docker/upgrade/**"
+      - "tests/docker/framework/**"
+      - "deployments/docker-compose.yaml"
+      - "build/**"
+      - ".github/workflows/integration-test-rolling-upgrade-service.yaml"
+  workflow_call:
+  workflow_dispatch:
+
+concurrency:
+  group: rolling-upgrade-service-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rolling-upgrade-service:
+    name: Rolling Upgrade Service
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: true
+
+      - name: Build release and current servers
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/wp-baseline" refs/tags/v0.1.50
+          (cd "$RUNNER_TEMP/wp-baseline" && ./build/build_image.sh ubuntu22.04 auto -t woodpecker:rolling-baseline)
+          ./build/build_image.sh ubuntu22.04 auto -t woodpecker:current
+          bash build/ci_docker.sh compose -f deployments/docker-compose.yaml pull etcd minio jaeger
+
+      - name: Roll servers and then clients under concurrent reads and writes
+        shell: bash
+        run: |
+          go test -v -count=1 -timeout=20m -run '^TestRollingUpgradeLive_ServiceMode$' \
+            ./tests/docker/upgrade -args -rolling-baseline-dir="$RUNNER_TEMP/wp-baseline" \
+            | tee rolling-upgrade.log
+          grep -q '^--- PASS: TestRollingUpgradeLive_ServiceMode ' rolling-upgrade.log
+
+      - name: Upload rolling upgrade log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rolling-upgrade-service
+          path: rolling-upgrade.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Clean up test cluster and release checkout
+        if: always()
+        run: |
+          docker compose -p woodpecker-upgrade -f deployments/docker-compose.yaml \
+            -f tests/docker/upgrade/docker-compose.upgrade.yaml down -v
+          git worktree remove --force "$RUNNER_TEMP/wp-baseline" 2>/dev/null || true
