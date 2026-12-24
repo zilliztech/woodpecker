@@ -361,8 +361,9 @@ func TestCompleteQuorumMixedTailsCanCompactEmptyTarget(t *testing.T) {
 	cfg.Woodpecker.Storage.RootPath = os.TempDir()
 	store := mocks_objectstorage.NewObjectStorage(t)
 	const footer = "root/1/0/footer.blk"
-	missing := errors.New("remote footer missing")
+	missing := errors.New("object missing")
 	store.EXPECT().StatObject(mock.Anything, "bucket", footer, mock.Anything, mock.Anything).Return(0, false, missing)
+	store.EXPECT().StatObject(mock.Anything, "bucket", "root/1/0/m_0.blk", mock.Anything, mock.Anything).Return(0, false, missing).Once()
 	store.EXPECT().IsObjectNotExistsError(missing).Return(true)
 	store.EXPECT().PutObject(mock.Anything, "bucket", footer, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
 
@@ -421,8 +422,9 @@ func TestCompleteQuorumWaitsForOnlyReplicaThatCanCompact(t *testing.T) {
 	require.NoError(t, err)
 	cfg.Woodpecker.Storage.RootPath = os.TempDir()
 	store := mocks_objectstorage.NewObjectStorage(t)
-	missing := errors.New("remote footer missing")
+	missing := errors.New("object missing")
 	store.EXPECT().StatObject(mock.Anything, "bucket", "root/1/0/footer.blk", mock.Anything, mock.Anything).Return(0, false, missing)
+	store.EXPECT().StatObject(mock.Anything, "bucket", "root/1/0/m_1.blk", mock.Anything, mock.Anything).Return(0, false, missing).Once()
 	store.EXPECT().IsObjectNotExistsError(missing).Return(true)
 	store.EXPECT().PutObject(mock.Anything, "bucket", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 	covering, err := stagedstorage.NewStagedFileWriter(ctx, "bucket", "root", t.TempDir(), 1, 0, store, cfg)

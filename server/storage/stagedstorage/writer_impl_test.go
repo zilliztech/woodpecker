@@ -1121,6 +1121,49 @@ func TestStagedFileWriter_RecoverBlocksFromFooter(t *testing.T) {
 
 // --- Compact full flow ---
 
+// A one-block output probes for a prior footer and the first unindexed key.
+func expectCleanCompaction(store *mocks_objectstorage.ObjectStorage, w *StagedFileWriter) {
+	for _, key := range []string{w.getFooterBlockKey(), w.getCompactedBlockKey(1)} {
+		store.EXPECT().StatObject(mock.Anything, "test-bucket", key, mock.Anything, mock.Anything).
+			Return(int64(0), false, errCompactionObjectMissing).Once()
+	}
+	store.EXPECT().IsObjectNotExistsError(errCompactionObjectMissing).Return(true).Twice()
+}
+
+func TestCompactionTailRechecksRemoteFooter(t *testing.T) {
+	footerData, _ := compactedSingleBlockFixture(t) // LAC 4
+	footer, err := codec.ParseFooterFromBytes(footerData)
+	require.NoError(t, err)
+	for _, expected := range []int64{4, 3} {
+		t.Run(fmt.Sprintf("expected_%d", expected), func(t *testing.T) {
+			store := mocks_objectstorage.NewObjectStorage(t)
+			records := compactionPayloads(11, 11, 11, 11, 11)
+			w := newCompactionReplica(t, store, compactionConfig(t, 100), records, []int{5}, expected)
+			// The remote footer appears between the initial check and cleanup.
+			// Only m_0 may be uploaded. Neither DELETE nor a footer PUT is allowed.
+			store.EXPECT().StatObject(mock.Anything, "test-bucket", w.getFooterBlockKey(), mock.Anything, mock.Anything).
+				Return(int64(0), false, errCompactionObjectMissing).Once()
+			store.EXPECT().IsObjectNotExistsError(errCompactionObjectMissing).Return(true).Once()
+			store.EXPECT().PutObject(mock.Anything, "test-bucket", w.getCompactedBlockKey(0), mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+				Return(nil).Once()
+			store.EXPECT().StatObject(mock.Anything, "test-bucket", w.getCompactedBlockKey(1), mock.Anything, mock.Anything).
+				Return(int64(123), false, nil).Once()
+			store.EXPECT().StatObject(mock.Anything, "test-bucket", w.getFooterBlockKey(), mock.Anything, mock.Anything).
+				Return(int64(len(footerData)), false, nil).Once()
+			store.EXPECT().GetObject(mock.Anything, "test-bucket", w.getFooterBlockKey(), int64(0), int64(len(footerData)), mock.Anything, mock.Anything).
+				Return(&readerMockFileReader{data: footerData}, nil).Once()
+
+			size, err := w.Compact(t.Context(), expected)
+			if expected != footer.LAC {
+				require.True(t, werr.ErrInvalidLACAlignment.Is(err), "got %v", err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, int64(footer.TotalSize)+int64(len(footerData)), size)
+		})
+	}
+}
+
 func TestStagedFileWriter_Compact_FullFlow(t *testing.T) {
 	dir := t.TempDir()
 	cfg := newTestConfig(t)
@@ -1143,11 +1186,7 @@ func TestStagedFileWriter_Compact_FullFlow(t *testing.T) {
 	_, err = writer.Finalize(context.Background(), 9)
 	require.NoError(t, err)
 
-	// readRemoteFooter: footer does not exist yet
-	notFoundErr := fmt.Errorf("object not found")
-	mockStorage.EXPECT().StatObject(mock.Anything, "test-bucket", "test-root/1/0/footer.blk", mock.Anything, mock.Anything).
-		Return(int64(0), false, notFoundErr).Once()
-	mockStorage.EXPECT().IsObjectNotExistsError(notFoundErr).Return(true).Once()
+	expectCleanCompaction(mockStorage, writer)
 
 	// Mock PutObject for merged blocks and footer
 	mockStorage.EXPECT().PutObject(mock.Anything, "test-bucket", mock.MatchedBy(func(key string) bool {
@@ -1222,10 +1261,7 @@ func TestStagedFileWriter_Compact_RealWrites_ProceedsWhenCaughtUp(t *testing.T) 
 			_, err = writer.Finalize(context.Background(), expected)
 			require.NoError(t, err)
 
-			notFoundErr := fmt.Errorf("object not found")
-			mockStorage.EXPECT().StatObject(mock.Anything, "test-bucket", "test-root/1/0/footer.blk", mock.Anything, mock.Anything).
-				Return(int64(0), false, notFoundErr).Once()
-			mockStorage.EXPECT().IsObjectNotExistsError(notFoundErr).Return(true).Once()
+			expectCleanCompaction(mockStorage, writer)
 			mockStorage.EXPECT().PutObject(mock.Anything, "test-bucket", mock.MatchedBy(func(key string) bool {
 				return true
 			}), mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
@@ -1269,11 +1305,7 @@ func TestStagedFileWriter_Compact_MergedBlockFormat(t *testing.T) {
 	originalBlockCount := len(writer.blockIndexes)
 	require.Greater(t, originalBlockCount, 1, "test requires multiple blocks to verify merge")
 
-	// readRemoteFooter: footer does not exist yet → not-found
-	notFoundErr := fmt.Errorf("object not found")
-	mockStorage.EXPECT().StatObject(mock.Anything, "test-bucket", "test-root/1/0/footer.blk", mock.Anything, mock.Anything).
-		Return(int64(0), false, notFoundErr).Once()
-	mockStorage.EXPECT().IsObjectNotExistsError(notFoundErr).Return(true).Once()
+	expectCleanCompaction(mockStorage, writer)
 
 	// Capture uploaded merged block data
 	var capturedMergedBlockData []byte
@@ -1364,11 +1396,7 @@ func TestStagedFileWriter_Compact_FlagsPreserved(t *testing.T) {
 	originalFlags := uint16(0x0002) // bit 1 set (a hypothetical future flag)
 	writer.recoveredFooter.Flags = originalFlags
 
-	// readRemoteFooter: footer does not exist yet
-	notFoundErr := fmt.Errorf("object not found")
-	mockStorage.EXPECT().StatObject(mock.Anything, "test-bucket", "test-root/1/0/footer.blk", mock.Anything, mock.Anything).
-		Return(int64(0), false, notFoundErr).Once()
-	mockStorage.EXPECT().IsObjectNotExistsError(notFoundErr).Return(true).Once()
+	expectCleanCompaction(mockStorage, writer)
 
 	// Capture uploaded data to verify flags
 	var capturedMergedBlockData []byte
@@ -1462,12 +1490,7 @@ func TestStagedFileWriter_Compact_Idempotent(t *testing.T) {
 	require.NoError(t, err)
 
 	footerKey := "test-root/1/0/footer.blk"
-	notFoundErr := fmt.Errorf("object not found")
-
-	// First Compact: StatObject returns not-found for footer → full compaction runs.
-	mockStorage.EXPECT().StatObject(mock.Anything, "test-bucket", footerKey, mock.Anything, mock.Anything).
-		Return(int64(0), false, notFoundErr).Once()
-	mockStorage.EXPECT().IsObjectNotExistsError(notFoundErr).Return(true).Once()
+	expectCleanCompaction(mockStorage, writer)
 
 	// Capture the uploaded footer data so we can replay it for the second call.
 	var capturedFooterData []byte
@@ -1572,10 +1595,7 @@ func TestStagedFileWriter_Compact_CropsLocalTailToExpected(t *testing.T) {
 	require.Len(t, writer.blockIndexes, 1, "expected should fall inside this original block")
 	require.Equal(t, int64(9), writer.blockIndexes[0].LastEntryID)
 
-	notFoundErr := fmt.Errorf("object not found")
-	mockStorage.EXPECT().StatObject(mock.Anything, "test-bucket", "test-root/1/0/footer.blk", mock.Anything, mock.Anything).
-		Return(int64(0), false, notFoundErr).Once()
-	mockStorage.EXPECT().IsObjectNotExistsError(notFoundErr).Return(true).Once()
+	expectCleanCompaction(mockStorage, writer)
 
 	var capturedBlockData []byte
 	var capturedFooterData []byte
@@ -2524,11 +2544,7 @@ func TestCompact_UploadFooterFails(t *testing.T) {
 	require.NoError(t, err)
 	defer writer.Close(context.Background())
 
-	// readRemoteFooter: footer does not exist yet
-	notFoundErr := fmt.Errorf("object not found")
-	mockStorage.EXPECT().StatObject(mock.Anything, "test-bucket", "test-root/1/0/footer.blk", mock.Anything, mock.Anything).
-		Return(int64(0), false, notFoundErr).Once()
-	mockStorage.EXPECT().IsObjectNotExistsError(notFoundErr).Return(true).Once()
+	expectCleanCompaction(mockStorage, writer)
 
 	// Mock: PutObject succeeds for merged blocks but fails for footer
 	callCount := 0

@@ -1483,6 +1483,10 @@ func (w *StagedFileWriter) Compact(ctx context.Context, expectedLastEntryId int6
 		return -1, err
 	}
 
+	if totalSize, handled, err := w.trimCompactionTail(ctx, int64(len(newBlockIndexes)), expectedLastEntryId); handled {
+		return totalSize, err
+	}
+
 	// Create footer with compacted flag and the exact expected LAC, then upload.
 	footerSize, err := w.uploadCompactedFooter(ctx, newBlockIndexes, fileSizeAfterCompact, expectedLastEntryId)
 	if err != nil {
@@ -1536,6 +1540,41 @@ func (w *StagedFileWriter) compactRemoteFooterIfPresent(ctx context.Context, exp
 	return totalSize, true, nil
 }
 
+// Older direct readers probe consecutive merged keys past the footer. A shorter
+// retry must leave a gap at firstUnused before publication. Reclaim the rest of
+// the contiguous tail best effort, leaving anything beyond a gap to segment GC.
+// As in compactRemoteFooterIfPresent, handled means the caller must return.
+func (w *StagedFileWriter) trimCompactionTail(ctx context.Context, firstUnused, expectedLastEntryId int64) (int64, bool, error) {
+	for id := firstUnused; ; id++ {
+		if err := ctx.Err(); err != nil {
+			return -1, true, err
+		}
+		key := w.getCompactedBlockKey(id)
+		size, _, err := w.storageCli.StatObject(ctx, w.bucket, key, w.logNs, w.logIdStr)
+		if err == nil {
+			// Another attempt may have published while we uploaded. Check before
+			// each deletion. This does not fence a concurrent publisher.
+			if totalSize, handled, err := w.compactRemoteFooterIfPresent(ctx, expectedLastEntryId); handled {
+				return totalSize, true, err
+			}
+			err = w.storageCli.RemoveObject(ctx, w.bucket, key, w.logNs, w.logIdStr)
+		}
+		if err != nil {
+			if w.storageCli.IsObjectNotExistsError(err) {
+				break
+			}
+			if id == firstUnused || ctx.Err() != nil {
+				return -1, true, fmt.Errorf("trim merged block %s before footer publication: %w", key, err)
+			}
+			logger.Ctx(ctx).Warn("leaving remaining merged blocks to segment GC", zap.String("objectKey", key), zap.Error(err))
+			break
+		}
+		metrics.WpObjectStorageStoredBytes.WithLabelValues(metrics.NodeID, w.logNs, w.logIdStr).Sub(float64(size))
+		metrics.WpObjectStorageStoredObjects.WithLabelValues(metrics.NodeID, w.logNs, w.logIdStr).Dec()
+	}
+	return 0, false, nil
+}
+
 func (w *StagedFileWriter) requireFinalizedForCompact(ctx context.Context) error {
 	if w.finalized.Load() {
 		return nil
@@ -1570,6 +1609,9 @@ func (w *StagedFileWriter) compactEmptyFinalizedSegment(ctx context.Context, exp
 		return -1, werr.ErrInvalidLACAlignment.WithCauseErrMsg(
 			fmt.Sprintf("empty local segment footer LAC %d != expected -1", lac),
 		)
+	}
+	if totalSize, handled, err := w.trimCompactionTail(ctx, 0, expectedLastEntryId); handled {
+		return totalSize, err
 	}
 	logger.Ctx(ctx).Info("no blocks to compact; uploading an empty compacted footer",
 		zap.String("segmentFilePath", w.segmentFilePath))

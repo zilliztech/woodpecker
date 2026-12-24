@@ -17,6 +17,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -99,16 +100,33 @@ func TestDirectRead_CompactionRetryWithFewerBlocks(t *testing.T) {
 		return err
 	}
 
-	// The first attempt uploads 24 blocks. The retry publishes 17 for the
-	// same entries, leaving m_17.blk through m_23.blk in the bucket.
+	// The first attempt leaves 24 blocks. Save the first block that will fall
+	// outside the retry's 17-block footer for the legacy layout check below.
 	const entries int64 = 2048
 	require.ErrorContains(t, compact(failCompactionFooter{objects}, 7, entries, 88), "injected footer upload failure")
-	require.NoError(t, compact(objects, 7, entries, 121))
-	staleKey := fmt.Sprintf("%s/%d/7/m_17.blk", cfg.Minio.RootPath, logID)
-	size, _, err := objects.StatObject(ctx, cfg.Minio.BucketName, staleKey, name, fmt.Sprint(logID))
+	blockKey := func(id int) string { return fmt.Sprintf("%s/%d/7/m_%d.blk", cfg.Minio.RootPath, logID, id) }
+	logIDStr := fmt.Sprint(logID)
+	_, _, err = objects.StatObject(ctx, cfg.Minio.BucketName, blockKey(23), name, logIDStr)
+	require.NoError(t, err, "first attempt must have uploaded all 24 blocks")
+	size, _, err := objects.StatObject(ctx, cfg.Minio.BucketName, blockKey(17), name, logIDStr)
 	require.NoError(t, err)
-	require.Positive(t, size, "the first unindexed block must still exist")
+	require.Positive(t, size)
+	block, err := objects.GetObject(ctx, cfg.Minio.BucketName, blockKey(17), 0, size, name, logIDStr)
+	require.NoError(t, err)
+	staleData, err := io.ReadAll(block)
+	require.NoError(t, block.Close())
+	require.NoError(t, err)
+	require.Equal(t, size, int64(len(staleData)))
 
+	require.NoError(t, compact(objects, 7, entries, 121))
+	for id := 17; id < 24; id++ {
+		_, _, err := objects.StatObject(ctx, cfg.Minio.BucketName, blockKey(id), name, logIDStr)
+		require.True(t, objects.IsObjectNotExistsError(err), "expected block %d to be removed, got %v", id, err)
+	}
+
+	// Restore one overlapping block to exercise direct reads of segments
+	// already published by older servers, independent of the cleanup above.
+	require.NoError(t, objects.PutObject(ctx, cfg.Minio.BucketName, blockKey(17), bytes.NewReader(staleData), size, name, logIDStr))
 	require.NoError(t, compact(objects, 8, 1, 121))
 	for seg, last := range map[int64]int64{7: entries - 1, 8: 0} {
 		require.NoError(t, provider.StoreSegmentMetadata(ctx, name, logID, &meta.SegmentMeta{
