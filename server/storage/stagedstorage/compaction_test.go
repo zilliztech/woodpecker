@@ -61,10 +61,12 @@ type compactionPut struct {
 // The embedded nil interface deliberately rejects unexpected storage operations.
 type compactionObjectStore struct {
 	storageclient.ObjectStorage
-	mu      sync.RWMutex
-	objects map[string][]byte
-	puts    chan *compactionPut
-	read    compactionReadBarrier
+	mu           sync.RWMutex
+	objects      map[string][]byte
+	statErrors   map[string]error
+	removeErrors map[string]error
+	puts         chan *compactionPut
+	read         compactionReadBarrier
 }
 
 type compactionReadBarrier struct {
@@ -96,6 +98,9 @@ func (s *compactionObjectStore) snapshot() map[string][]byte {
 func (s *compactionObjectStore) StatObject(_ context.Context, _, key, _, _ string) (int64, bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if err := s.statErrors[key]; err != nil {
+		return 0, false, err
+	}
 	data, ok := s.objects[key]
 	if !ok {
 		return 0, false, errCompactionObjectMissing
@@ -166,6 +171,16 @@ func (s *compactionObjectStore) PutObject(ctx context.Context, _, key string, bo
 
 func (s *compactionObjectStore) IsObjectNotExistsError(err error) bool {
 	return errors.Is(err, errCompactionObjectMissing)
+}
+
+func (s *compactionObjectStore) RemoveObject(_ context.Context, _, key, _, _ string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.removeErrors[key]; err != nil {
+		return err
+	}
+	delete(s.objects, key)
+	return nil
 }
 
 func (s *compactionObjectStore) PutObjectIfNoneMatch(context.Context, string, string, io.Reader, int64, string, string) error {
@@ -321,6 +336,91 @@ func allowCompactionPut(t *testing.T, ctx context.Context, put *compactionPut, e
 	case <-put.done:
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+}
+
+func TestCompactionRetryTrimsContiguousTailBeforeFooter(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	objects := newCompactionObjectStore()
+	records := compactionPayloads(11, 11, 11, 11, 11, 11)
+	// Stop the first attempt after six block uploads. Leave a gap at m_4.
+	a := newCompactionReplica(t, objects, compactionConfig(t, 20), records, []int{6}, 5)
+	blocks, _, err := a.readLocalFileAndUploadToMinio(ctx, 20, 5)
+	require.NoError(t, err)
+	require.Len(t, blocks, 6)
+	delete(objects.objects, a.getCompactedBlockKey(4))
+	beyondGap := objects.snapshot()[a.getCompactedBlockKey(5)]
+	require.NotEmpty(t, beyondGap)
+
+	// The retry packs the same records into two blocks. Hold the footer PUT
+	// so an attempt that cleans up only after publication cannot pass.
+	b := newCompactionReplica(t, objects, compactionConfig(t, 60), records, []int{3, 3}, 5)
+	objects.puts = make(chan *compactionPut)
+	run := startCompaction(t, ctx, cancel, b, "retry", 5)
+	for {
+		select {
+		case put := <-objects.puts:
+			if put.key == b.getFooterBlockKey() {
+				snapshot := objects.snapshot()
+				require.NotContains(t, snapshot, b.getCompactedBlockKey(2))
+				require.NotContains(t, snapshot, b.getCompactedBlockKey(3))
+				require.Equal(t, beyondGap, snapshot[b.getCompactedBlockKey(5)])
+			}
+			allowCompactionPut(t, ctx, put, nil)
+		case <-run.done:
+			require.NoError(t, run.err)
+			require.Contains(t, objects.snapshot(), b.getFooterBlockKey())
+			assertCompactionReads(t, newCompactionObjectReader(t, objects), records, false)
+			return
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+}
+
+func TestCompactionTailCleanupFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		block int64
+		stat  bool
+	}{
+		{"first_stat", 1, true},
+		{"first_delete", 1, false},
+		{"later_stat", 2, true},
+		{"later_delete", 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objects := newCompactionObjectStore()
+			records := compactionPayloads(11, 11, 11)
+			w := newCompactionReplica(t, objects, compactionConfig(t, 60), records, []int{3}, 2)
+			first, second := w.getCompactedBlockKey(1), w.getCompactedBlockKey(2)
+			objects.objects[first] = []byte("stale")
+			objects.objects[second] = []byte("stale")
+			injected := errors.New("storage unavailable")
+			failure := map[string]error{w.getCompactedBlockKey(tc.block): injected}
+			if tc.stat {
+				objects.statErrors = failure
+			} else {
+				objects.removeErrors = failure
+			}
+			_, err := w.Compact(t.Context(), 2)
+			if tc.block == 1 {
+				require.ErrorIs(t, err, injected)
+				require.NotContains(t, objects.snapshot(), w.getFooterBlockKey())
+				require.Contains(t, objects.snapshot(), first)
+				clear(failure)
+				_, err = w.Compact(t.Context(), 2)
+				require.NoError(t, err)
+				require.NotContains(t, objects.snapshot(), second)
+			} else {
+				require.NoError(t, err)
+				require.Contains(t, objects.snapshot(), second)
+			}
+			require.NotContains(t, objects.snapshot(), first)
+			require.Contains(t, objects.snapshot(), w.getFooterBlockKey())
+			assertCompactionReads(t, newCompactionObjectReader(t, objects), records, false)
+		})
 	}
 }
 
@@ -514,9 +614,12 @@ func TestCompactionAllFlushPartitionsProduceIdenticalObjects(t *testing.T) {
 
 func TestCompactionEmptySegmentHasStableFooter(t *testing.T) {
 	var baseline []byte
-	for range 2 {
+	for i := range 2 {
 		objects := newCompactionObjectStore()
 		w := newCompactionReplica(t, objects, compactionConfig(t, 40), nil, nil, -1)
+		if i == 1 {
+			objects.objects[w.getCompactedBlockKey(0)] = []byte("stale")
+		}
 		_, err := w.Compact(t.Context(), -1)
 		require.NoError(t, err)
 		actual := objects.snapshot()
