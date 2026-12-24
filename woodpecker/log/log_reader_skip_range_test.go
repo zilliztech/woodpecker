@@ -239,7 +239,7 @@ func TestReadNextSkipsPastADeclaredRange(t *testing.T) {
 	}}
 
 	// The current segment handle holds the pending position, so resolution stops there.
-	mockLogHandle.On("GetNextSegmentId", mock.Anything).Return(int64(4), nil)
+	mockLogHandle.On("GetSegments", mock.Anything).Return(readerSegmentSnapshot(3), nil)
 	mockSegHandle.EXPECT().GetId(mock.Anything).Return(int64(3)).Maybe()
 	mockSegHandle.EXPECT().GetMetadata(mock.Anything).Return(&meta.SegmentMeta{
 		Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Active, LastEntryId: 100},
