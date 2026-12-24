@@ -154,7 +154,7 @@ go tool trace -http=127.0.0.1:8081 ./node-0-trace-TIMESTAMP.trace
 - `wp meta check <logName>` — validate metadata constraints and truncation bounds
 - `wp meta export --output-file <new-file>` — readable namespace snapshot with original bytes retained
 - `wp meta log patch <logName> --patch-file <json>` — preview a restricted log policy correction
-- `wp meta segment patch <logName> <segmentId> --patch-file <json>` — preview a correction to size, lifecycle timestamps, lastEntryId or state
+- `wp meta segment patch <logName> <segmentId> --patch-file <json>` — preview a correction to size, lifecycle timestamps, lastEntryId, state or the [pending completion target](../../docs/wp-meta-cli.md#correct-a-pending-completion-target)
 
 These commands accept `--etcd <endpoints>` and `--meta-prefix <complete-prefix>`.
 Inspection and checks cover metadata; they do not verify replica or object-storage
