@@ -131,18 +131,9 @@ func TestMinioFileReaderAdv_readDataBlocks_NoError_EOF_CompletedFile(t *testing.
 	}
 	reader.isCompleted.Store(true)
 
-	// Mock StatObject to return "not found" (no blocks to read)
-	mockClient.EXPECT().StatObject(mock.Anything, "test-bucket", mock.Anything, mock.Anything, mock.Anything).
-		Return(int64(0), false, mockNoSuchKeyError()).
-		Maybe()
-
-	// Mock IsObjectNotExistsError to return true for our mock error
-	mockClient.EXPECT().IsObjectNotExistsError(mock.Anything).
-		Return(true).
-		Maybe()
-
+	// An empty footer ends the read without probing any object.
 	opt := storage.ReaderOpt{
-		StartEntryID:    100,
+		StartEntryID:    0,
 		MaxBatchEntries: 10,
 	}
 
@@ -211,7 +202,7 @@ func TestMinioFileReaderAdv_readDataBlocks_WithStatError_ShouldReturnEntryNotFou
 		logIdStr:       "1",
 		maxBatchSize:   4 * 1024 * 1024, // 4MB
 		pool:           conc.NewPool[*BlockReadResult](4, conc.WithPreAlloc(true)),
-		footer:         &codec.FooterRecord{}, // Has footer = completed
+		footer:         &codec.FooterRecord{TotalBlocks: 1},
 	}
 	reader.isCompleted.Store(true) // File is completed
 
@@ -395,7 +386,7 @@ func TestMinioFileReaderAdv_ErrorHandling_MultipleScenarios(t *testing.T) {
 			hasFooter:               true,
 			hasReadError:            true,
 			objectNotFound:          false,
-			blockShouldExist:        false,
+			blockShouldExist:        true,
 			mockCompactionDetection: false,
 			expectEOF:               false,
 			expectNotFound:          true,
@@ -409,7 +400,7 @@ func TestMinioFileReaderAdv_ErrorHandling_MultipleScenarios(t *testing.T) {
 			hasFooter:               true,
 			hasReadError:            true,
 			objectNotFound:          false,
-			blockShouldExist:        false,
+			blockShouldExist:        true,
 			mockCompactionDetection: false,
 			expectEOF:               false,
 			expectNotFound:          true,
@@ -423,7 +414,7 @@ func TestMinioFileReaderAdv_ErrorHandling_MultipleScenarios(t *testing.T) {
 			hasFooter:               true,
 			hasReadError:            true,
 			objectNotFound:          false,
-			blockShouldExist:        false,
+			blockShouldExist:        true,
 			mockCompactionDetection: false,
 			expectEOF:               false,
 			expectNotFound:          true,
@@ -2028,6 +2019,62 @@ func TestMinioFileReaderAdv_ReadNextBatchAdv_TryReadFooterError(t *testing.T) {
 	batch, err := reader.ReadNextBatchAdv(ctx, opt, nil)
 	assert.Nil(t, batch)
 	assert.Error(t, err)
+}
+
+func TestMinioFileReaderAdv_ReadNextBatchAdv_CompactedFooterBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		staleFirst int64
+	}{
+		{"clean", -1},
+		{"overlapping entry", 3},
+		{"past LAC", 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := mocks_objectstorage.NewObjectStorage(t)
+			reader := newTestReader(client)
+			t.Cleanup(reader.pool.Release)
+			reader.asyncUpdateReaderState(t.Context(), &FooterAndIndex{
+				footer: &codec.FooterRecord{TotalBlocks: 2, LAC: 3, Version: codec.FormatVersion, Flags: codec.SetCompacted(0)},
+				blocks: []*codec.IndexRecord{
+					{BlockNumber: 0, FirstEntryID: 0, LastEntryID: 1},
+					{BlockNumber: 1, FirstEntryID: 2, LastEntryID: 3},
+				},
+			})
+
+			// A prior compaction can leave a valid object just past the published index.
+			addBlock := func(id, first int64, payloads ...[]byte) {
+				block := buildValidBlockData(t, id, first, payloads)
+				key := getMergedBlockKey(reader.segmentFileKey, id)
+				client.EXPECT().StatObject(mock.Anything, reader.bucket, key, reader.logNs, reader.logIdStr).
+					Return(int64(len(block)), false, nil).Maybe()
+				client.EXPECT().GetObject(mock.Anything, reader.bucket, key, int64(0), int64(len(block)), reader.logNs, reader.logIdStr).
+					Return(&mockFileReader{data: block}, nil).Maybe()
+			}
+			addBlock(1, 2, []byte("a"), []byte("b"))
+			if tc.staleFirst >= 0 {
+				addBlock(2, tc.staleFirst, []byte("stale"))
+			}
+			missing := mockNoSuchKeyError()
+			client.EXPECT().StatObject(mock.Anything, reader.bucket, mock.Anything, reader.logNs, reader.logIdStr).Return(int64(0), false, missing).Maybe()
+			client.EXPECT().IsObjectNotExistsError(missing).Return(true).Maybe()
+
+			batch, err := reader.ReadNextBatchAdv(t.Context(), storage.ReaderOpt{StartEntryID: 2}, nil)
+			require.NoError(t, err)
+			require.Len(t, batch.Entries, 2)
+			for i, want := range []string{"a", "b"} {
+				require.Equal(t, int64(2+i), batch.Entries[i].EntryId)
+				require.Equal(t, want, string(batch.Entries[i].Values))
+			}
+			require.NotNil(t, batch.LastReadState)
+			require.EqualValues(t, 1, batch.LastReadState.LastBlockId)
+			_, err = reader.ReadNextBatchAdv(t.Context(), storage.ReaderOpt{StartEntryID: 4}, batch.LastReadState)
+			require.ErrorIs(t, err, werr.ErrFileReaderEndOfFile)
+			staleKey := getMergedBlockKey(reader.segmentFileKey, 2)
+			client.AssertNotCalled(t, "StatObject", mock.Anything, reader.bucket, staleKey, reader.logNs, reader.logIdStr)
+			client.AssertNotCalled(t, "GetObject", mock.Anything, reader.bucket, staleKey, mock.Anything, mock.Anything, reader.logNs, reader.logIdStr)
+		})
+	}
 }
 
 func TestMinioFileReaderAdv_ReadNextBatchAdv_WithFooterSearchBlock(t *testing.T) {
