@@ -1179,22 +1179,8 @@ func (f *MinioFileWriter) rollBufferUnsafe(ctx context.Context) (*cache.Sequenti
 	}
 	sp.AddEvent("wait available flushing buff quota", trace.WithAttributes(attribute.Int64("elapsedTime", time.Since(startTime).Milliseconds())))
 
-	// get flush data
-	toFlushData, err := currentBuffer.ReadEntriesRange(currentBuffer.FirstEntryId, expectedNextEntryId)
-	if err != nil {
-		logger.Ctx(ctx).Warn("Buffer rollback failed: unable to read entries range data", zap.String("segmentFileKey", f.segmentFileKey), zap.Error(err), zap.String("bufInst", fmt.Sprintf("%p", currentBuffer)))
-		return currentBuffer, nil, -1, err
-	}
+	toFlushData, newBuffer := currentBuffer.PrepareFlush()
 	toFlushDataFirstEntryId := currentBuffer.FirstEntryId
-
-	// roll new buffer with rest data
-	restData, err := currentBuffer.ReadEntriesToLast(expectedNextEntryId)
-	if err != nil {
-		logger.Ctx(ctx).Warn("Buffer rollback failed: unable to read remaining entries", zap.String("segmentFileKey", f.segmentFileKey), zap.Error(err))
-		return currentBuffer, nil, -1, err
-	}
-	restDataFirstEntryId := expectedNextEntryId
-	newBuffer := cache.NewSequentialBufferWithData(f.logId, f.segmentId, restDataFirstEntryId, int64(f.syncPolicyConfig.MaxEntries), restData, f.logNs)
 	f.buffer.Store(newBuffer)
 	logger.Ctx(ctx).Debug("start roll buffer", zap.String("segmentFileKey", f.segmentFileKey), zap.Int64("toFlushDataFirstEntryId", toFlushDataFirstEntryId), zap.Int("count", len(toFlushData)), zap.String("bufInst", fmt.Sprintf("%p", currentBuffer)), zap.String("newBufInst", fmt.Sprintf("%p", newBuffer)))
 	metrics.WpFileOperationsTotal.WithLabelValues(metrics.NodeID, f.logNs, f.logIdStr, "rollBuffer", "success").Inc()

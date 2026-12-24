@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/zilliztech/woodpecker/common/channel"
 	"github.com/zilliztech/woodpecker/common/werr"
@@ -820,4 +821,54 @@ func TestConcurrentNotificationWithClosedChannels(t *testing.T) {
 	// Note: Due to concurrent access, we can't predict exact values,
 	// but we can verify no panics occurred and channels work
 	t.Logf("Concurrent notification test completed without panics\n")
+}
+
+func TestPrepareFlushPreservesGaps(t *testing.T) {
+	b := NewSequentialBuffer(1, 0, 100, 10000, "")
+	for _, id := range []int64{100, 101, 103} {
+		_, err := b.WriteEntryWithNotify(id, []byte("x"), nil)
+		require.NoError(t, err)
+	}
+	ready, next := b.PrepareFlush()
+	require.Len(t, ready, 2)
+	require.EqualValues(t, 100, ready[0].EntryId)
+	require.EqualValues(t, 101, ready[1].EntryId)
+	require.EqualValues(t, 102, next.FirstEntryId)
+	require.Nil(t, next.Entries[0])
+	require.EqualValues(t, 103, next.Entries[1].EntryId)
+	require.EqualValues(t, 1, next.DataSize.Load())
+	require.Zero(t, next.SequentialReadyDataSize.Load())
+
+	// While 102 is missing another flush must leave 103 buffered.
+	prefix, successor := next.PrepareFlush()
+	require.Empty(t, prefix)
+	require.Nil(t, successor)
+	_, err := next.WriteEntryWithNotify(102, []byte("y"), nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, next.SequentialReadyDataSize.Load())
+	second, empty := next.PrepareFlush()
+	require.Len(t, second, 2)
+	require.EqualValues(t, 102, second[0].EntryId)
+	require.EqualValues(t, 103, second[1].EntryId)
+	require.EqualValues(t, 104, empty.FirstEntryId)
+	_, err = empty.WriteEntryWithNotify(104, []byte("z"), nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 102, second[0].EntryId) // queued batch still owns its slots
+}
+
+func TestPrepareFlushFullWindow(t *testing.T) {
+	const limit = 10000
+	b := NewSequentialBuffer(1, 0, 0, limit, "")
+	for id := int64(0); id < limit; id++ {
+		_, err := b.WriteEntryWithNotify(id, []byte("x"), nil)
+		require.NoError(t, err)
+	}
+	_, err := b.WriteEntryWithNotify(limit, []byte("x"), nil)
+	require.ErrorIs(t, err, werr.ErrFileWriterBufferFull)
+	ready, next := b.PrepareFlush()
+	require.Len(t, ready, limit)
+	require.Same(t, &b.Entries[0], &ready[0]) // no slot-array copy on a contiguous flush
+	require.EqualValues(t, limit, next.FirstEntryId)
+	require.EqualValues(t, limit, next.MaxEntries)
+	require.Zero(t, next.DataSize.Load())
 }
