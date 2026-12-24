@@ -1451,7 +1451,7 @@ func (w *StagedFileWriter) Compact(ctx context.Context, expectedLastEntryId int6
 		)
 	}
 
-	if totalSize, handled, err := w.compactRemoteFooterIfPresent(ctx, expectedLastEntryId); handled {
+	if totalSize, handled, err := w.checkRemoteCompactedFooter(ctx, expectedLastEntryId); handled {
 		return totalSize, err
 	}
 
@@ -1513,7 +1513,7 @@ func (w *StagedFileWriter) Compact(ctx context.Context, expectedLastEntryId int6
 	return totalSize, nil
 }
 
-func (w *StagedFileWriter) compactRemoteFooterIfPresent(ctx context.Context, expectedLastEntryId int64) (int64, bool, error) {
+func (w *StagedFileWriter) checkRemoteCompactedFooter(ctx context.Context, expectedLastEntryId int64) (int64, bool, error) {
 	// The remote compacted footer is the shared commit point. It is idempotent
 	// success only when it exactly matches the caller-confirmed LAC.
 	existingFooter, footerObjSize, err := w.readRemoteFooter(ctx)
@@ -1543,7 +1543,7 @@ func (w *StagedFileWriter) compactRemoteFooterIfPresent(ctx context.Context, exp
 // Older direct readers probe consecutive merged keys past the footer. A shorter
 // retry must leave a gap at firstUnused before publication. Reclaim the rest of
 // the contiguous tail best effort, leaving anything beyond a gap to segment GC.
-// As in compactRemoteFooterIfPresent, handled means the caller must return.
+// As in checkRemoteCompactedFooter, handled means the caller must return.
 func (w *StagedFileWriter) trimCompactionTail(ctx context.Context, firstUnused, expectedLastEntryId int64) (int64, bool, error) {
 	for id := firstUnused; ; id++ {
 		if err := ctx.Err(); err != nil {
@@ -1554,7 +1554,7 @@ func (w *StagedFileWriter) trimCompactionTail(ctx context.Context, firstUnused, 
 		if err == nil {
 			// Another attempt may have published while we uploaded. Check before
 			// each deletion. This does not fence a concurrent publisher.
-			if totalSize, handled, err := w.compactRemoteFooterIfPresent(ctx, expectedLastEntryId); handled {
+			if totalSize, handled, err := w.checkRemoteCompactedFooter(ctx, expectedLastEntryId); handled {
 				return totalSize, true, err
 			}
 			err = w.storageCli.RemoveObject(ctx, w.bucket, key, w.logNs, w.logIdStr)
