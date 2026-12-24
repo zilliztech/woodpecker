@@ -23,9 +23,13 @@ concurrency:
 
 jobs:
   rolling-upgrade-service:
-    name: Rolling Upgrade Service
+    name: Rolling Upgrade Service (${{ matrix.baseline }})
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        baseline: [v0.1.46, v0.1.50]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,8 +47,10 @@ jobs:
             tests/docker/upgrade/testdata/rolling_retry_test.go
 
       - name: Build release and current servers
+        env:
+          BASELINE_TAG: ${{ matrix.baseline }}
         run: |
-          git worktree add --detach "$RUNNER_TEMP/wp-baseline" refs/tags/v0.1.50
+          git worktree add --detach "$RUNNER_TEMP/wp-baseline" "refs/tags/$BASELINE_TAG"
           (cd "$RUNNER_TEMP/wp-baseline" && ./build/build_image.sh ubuntu22.04 auto -t woodpecker:rolling-baseline)
           ./build/build_image.sh ubuntu22.04 auto -t woodpecker:current
           bash build/ci_docker.sh compose -f deployments/docker-compose.yaml pull etcd minio jaeger
@@ -61,7 +67,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rolling-upgrade-service
+          name: rolling-upgrade-service-${{ matrix.baseline }}
           path: rolling-upgrade.log
           retention-days: 7
           if-no-files-found: ignore

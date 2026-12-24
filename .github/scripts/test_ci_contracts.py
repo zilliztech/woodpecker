@@ -252,6 +252,17 @@ else: sys.exit('Unexpected gh command')
             with self.subTest(name=name):
                 self.assertEqual(self.label(checks + [{"name": name, "bucket": "fail"}]), "remove")
 
+    def test_each_rolling_upgrade_baseline_blocks_the_label_on_failure(self):
+        job = workflow("integration-test-rolling-upgrade-service.yaml")["jobs"]["rolling-upgrade-service"]
+        baselines = job["strategy"]["matrix"]["baseline"]
+        names = [job["name"].replace("${{ matrix.baseline }}", tag) for tag in baselines]
+        self.assertGreaterEqual(len(set(names)), 2)
+        checks = [{"name": name, "bucket": "pass"} for name in self.names + names]
+        self.assertEqual(self.label(checks), "add")
+        for name in names:
+            with self.subTest(name=name):
+                self.assertEqual(self.label(checks, jobs=[{"name": name, "conclusion": "failure"}]), "remove")
+
     def test_path_policy_matches_workflow_filters_and_stale_head_is_ignored(self):
         paths = workflow(PRIMARY[0])["on"]["pull_request"]["paths"]
         samples = ["server/storage/writer.go", "go.mod", "go.sum", "config/woodpecker.yaml", "cmd/wpcli/tests/shell_terminal_test.py",

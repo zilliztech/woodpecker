@@ -54,7 +54,7 @@ jobs:
           | `/rerun-upgrade-local` | Upgrade Compat Local |
           | `/rerun-upgrade-objectstorage` | Upgrade Compat Object Storage |
           | `/rerun-upgrade-service` | Upgrade Compat Service |
-          | `/rerun-rolling-upgrade-service` | Rolling Upgrade Service |
+          | `/rerun-rolling-upgrade-service` | Rolling Upgrade Service (both baselines) |
 
           The `ci-passed` label is applied automatically once every required check passes.
           GUIDE

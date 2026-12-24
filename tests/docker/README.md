@@ -60,8 +60,12 @@ cd tests/docker/monitor
 
 ## Rolling Upgrade Service
 
-This independent PR and nightly check upgrades a four-node service cluster from
-v0.1.50 to the checkout. Four processes write to separate WALs and tail them
+The PR and nightly workflow runs two independent upgrades in parallel, one
+from v0.1.46 and one from v0.1.50. Each job starts a four-node cluster and
+four clients built from the same release tag, then upgrades them directly
+to the current checkout. A failure in one job leaves the other running.
+
+Four processes write to separate WALs and tail them
 through independent readers. Each writer submits batches of 64 × 16 KiB with
 a target of 12.5 MiB/s per WAL. Reported rates count application payload bytes
 once. Actual throughput depends on the runner.
@@ -90,8 +94,9 @@ Use a dedicated Docker environment with the Compose ports and names free.
 From the repository root with Git tags available, run
 
 ```bash
+tag=v0.1.46  # Or v0.1.50
 baseline=$(mktemp -d)/wp-baseline
-git worktree add --detach "$baseline" refs/tags/v0.1.50
+git worktree add --detach "$baseline" "refs/tags/$tag"
 (cd "$baseline" && ./build/build_image.sh ubuntu22.04 auto -t woodpecker:rolling-baseline)
 ./build/build_image.sh ubuntu22.04 auto -t woodpecker:current
 go test -v -count=1 -timeout=20m -run '^TestRollingUpgradeLive_ServiceMode$' \
@@ -99,8 +104,9 @@ go test -v -count=1 -timeout=20m -run '^TestRollingUpgradeLive_ServiceMode$' \
 git worktree remove --force "$baseline"
 ```
 
-Use `/rerun-rolling-upgrade-service` on a PR to rerun this check. The job
-uploads the Go test log, including per-stage throughput and handoff timings.
+Use `/rerun-rolling-upgrade-service` on a PR to rerun both upgrades. Each job
+uploads a separate log with the release tag in the artifact name. The logs
+include per-stage throughput and handoff timings.
 The existing v0.1.30 compatibility test runs separately.
 
 ## Prerequisites
