@@ -616,7 +616,8 @@ func TestSegmentInspectInvalidTargetOptions(t *testing.T) {
 	for _, args := range [][]string{
 		{"--target-lac=-2", "--bucket=a", "--root-path=b"},
 		{"--target-lac=0", "--from-block=1", "--bucket=a", "--root-path=b"},
-		{"--target-lac=0"}, {"--target-lac=-1", "--bucket=a"},
+		{"--target-lac=0"},
+		{"--target-lac=-1", "--bucket=a"},
 		{"--target-lac=0", "--max-blocks=-1", "--bucket=a", "--root-path=b"},
 	} {
 		cmd := newSegmentInspectCommand()
@@ -652,7 +653,8 @@ func TestSegmentInspectTargetIdentity(t *testing.T) {
 				body = strings.Replace(body, `"lac":0`, `"lac":1`, 1)
 			}
 			ac, members := inspectFixture(t, cli, kb, []probeAnswer{
-				{http.StatusOK, targetSurvey(0)}, {http.StatusOK, body},
+				{http.StatusOK, targetSurvey(0)},
+				{http.StatusOK, body},
 				{http.StatusOK, strings.Replace(targetSurvey(2), `"sealed":true`, `"sealed":false`, 1)},
 			})
 			if tc.name == "shared admin URL" {
@@ -699,9 +701,17 @@ func TestSegmentInspectTargetPages(t *testing.T) {
 		budget int64
 		exit   int
 	}{
-		{"default", 0, 0}, {"above server limit", 100000, 0}, {"exact budget", 4097, 0}, {"limited", 4096, 8},
-		{"no progress", 0, 8}, {"repeated page", 0, 8}, {"changed footer", 0, 8},
-		{"changed file", 0, 8}, {"changed tenant", 0, 8}, {"unavailable", 0, 8}, {"no footer", 0, 8},
+		{"default", 0, 0},
+		{"above server limit", 100000, 0},
+		{"exact budget", 4097, 0},
+		{"limited", 4096, 8},
+		{"no progress", 0, 8},
+		{"repeated page", 0, 8},
+		{"changed footer", 0, 8},
+		{"changed file", 0, 8},
+		{"changed tenant", 0, 8},
+		{"unavailable", 0, 8},
+		{"no footer", 0, 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const total = int64(4097)
@@ -751,8 +761,10 @@ func TestSegmentInspectTargetPages(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"node_id": "n1", "log_id": 7, "segment_id": 3, "source": "local_staged",
 					"bucket_name": "tenant", "root_path": root, "local": map[string]any{"data_log_bytes": size},
-					"survey": map[string]any{"sealed": sealed, "lac": lac, "total_blocks_known": known, "index_usable": sealed,
-						"blocks": blocks, "stop_reason": stop, "stopped_early": end < total},
+					"survey": map[string]any{
+						"sealed": sealed, "lac": lac, "total_blocks_known": known, "index_usable": sealed,
+						"blocks": blocks, "stop_reason": stop, "stopped_early": end < total,
+					},
 				})
 			}))
 			t.Cleanup(srv.Close)

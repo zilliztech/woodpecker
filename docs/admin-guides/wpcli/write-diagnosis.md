@@ -113,21 +113,28 @@ Coordinate with the owner to pause repeated opens on the affected log and
 ensure only one writer can resume. Preserve the original volumes, metadata
 revisions and logs before replacing pods or disks. Run the following read-only
 commands with the application's metadata prefix, WP context and storage location.
-Use the actual target from the failed attempt. The example uses LAC 1.
-Keep automatic opens paused while restoring connectivity. A fresh OpenWriter
-can choose and send a different target before an operator can intervene.
-If the original target is unknown or attempts disagree, preserve the files
-and escalate before reopening.
+
+Read `completion_target_lac` from the Active segment with `wp meta segment show`.
+The service writer pins this target before sending Complete. Each new
+OpenWriter fences again and reuses the pin, even if Fence reports different
+local tails. While the segment is Active, `lastEntryId` stays at `-1` and
+does not identify the target.
+
+If the field is absent, the next open runs target selection again. A legacy
+client may have finalized a replica without recording the target in metadata.
+Check prior Complete attempts and existing footers. If a previous Complete
+may have reached a replica and the decision is unclear, keep automatic opens
+paused and escalate. The example below assumes a verified target of 1.
 
 ```bash
 LOG=my-channel
 SEG=7
-TARGET=1
 wp --context "$WP_CONTEXT" node list --strict
 wp_meta() {
   wp --context "$WP_CONTEXT" "$@" --etcd "$ETCD_ENDPOINTS" --meta-prefix "$META_PREFIX"
 }
 wp_meta meta segment show "$LOG" "$SEG"
+TARGET=1  # Replace with the verified completion target.
 wp_meta segment probe "$LOG" "$SEG" --from-entry 0 --max-entries 2 \
   --bucket "$BUCKET" --root-path "$ROOT_PATH"
 wp_meta segment inspect "$LOG" "$SEG" --target-lac="$TARGET" \
@@ -147,13 +154,15 @@ The CLI stops requesting new pages for a replica after `--timeout`. Changed
 files, missing pages and incomplete scans leave the result uncertain.
 A local footer can record a LAC past the end of the data. It does not
 establish object publication.
-Use `--target-lac=-1` only for a recorded empty target. Omitting the flag runs
-the normal reader inspection.
+Use `--target-lac=-1` only for a recorded empty target. Check for a physically
+empty finalized replica as well. A nonempty replica can cover `-1` in the
+survey but cannot compact an empty segment. Omitting the flag runs the normal
+reader inspection.
 
 | Evidence | Action |
 |---|---|
-| At least Aq matching footers, including one verified prefix through the target | Check for a lost RPC reply or metadata update. Recheck metadata. Keep automatic opens paused until recovery can enforce the original target |
-| A full verified prefix with no readable footer | Preserve this volume. Escalate for recovery that enforces the original target before sending Complete |
+| At least Aq matching footers, including one verified prefix through the target | Check for a lost RPC reply or metadata update. Recheck the state and target before a controlled reopen |
+| A full verified prefix with no readable footer | Preserve this volume and restore access so the writer can retry Complete at the pinned target |
 | Only short copies, unknown surveys or fewer than Aq finalizations | Restore access to the original replicas. Repeat incomplete scans without a block limit and increase `--timeout` if needed. Check backups if the volume was lost |
 | A conflicting footer or different targets across opens | Keep writes paused. Escalate with the metadata revisions, all attempts and volume snapshots before attempting another open |
 
@@ -169,16 +178,22 @@ If the volume is gone, validate the identity, range, checksums and recorded
 decision of a backup in isolation before coordinating restoration. Escalate
 if no verified source exists. Keep the original evidence intact.
 
-Only bounded Complete retries within one open reuse the original target.
-**A fresh OpenWriter runs Fence again.** With two short replicas finalized
-at 1, a fresh open might finalize the only full copy at 0 before returning
-an alignment error. Even exit 0 cannot authorize a fresh open. If a prior
-Complete may have reached any replica, escalate before reopening unless
-the recovery path enforces the original target before sending any Complete.
-Never lower LAC based on the remaining pair, edit footers, force metadata
-to Completed or use a reader skip to open a writer.
+Once a quorum and a covering replica are reachable and the evidence agrees, use a
+client that honors the pinned target for one controlled reopen. For example,
+if two replicas finalized at 1 but their data ends at 0, restore the copy
+containing entry 1. A successful Complete still requires a finalized quorum
+and at least one successful reply covering the target.
 
-After recovery, confirm one successful open, replay through the target,
-a successful append and read in the next segment, and eventual sealing at
-the original boundary. Check that the alert clears and failures stay flat
-before resuming the workload.
+If the original target cannot be recovered, preserve the evidence and
+escalate. Only consider an [offline target correction](../../wp-meta-cli.md#correct-a-pending-completion-target)
+after independently verifying the application recovery point, truncation
+frontier, replica data and immutable footers. Lowering or clearing a target
+can discard acknowledged entries. Changing the target leaves the segment
+Active and cannot rewrite a footer, restore data or clear server reader caches.
+Never infer a safe lower LAC from the surviving pair alone.
+
+After recovery, verify that the segment reached Completed or Sealed with
+`lastEntryId` equal to the verified target and `completion_target_lac` cleared.
+Confirm WAL replay, a successful append and read in the next segment, and
+eventual sealing. Check that the alert clears and failures stay flat before
+resuming the workload.
