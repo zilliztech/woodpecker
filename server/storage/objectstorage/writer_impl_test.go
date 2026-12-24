@@ -2648,8 +2648,8 @@ func TestMinioFileWriter_RollBufferUnsafe_ExpectedNextEqFirst(t *testing.T) {
 	// Write an entry with a gap: put entry at position 1 (but FirstEntryId=0)
 	// so that ExpectedNextEntryId stays at 0 (no contiguous entries from start)
 	buf := w.buffer.Load()
-	// Manually insert an entry at position 1 (skipping 0)
-	buf.Entries[1] = &cache.BufferEntry{EntryId: 1, Data: []byte("data")}
+	_, err := buf.WriteEntryWithNotify(1, []byte("data"), nil)
+	require.NoError(t, err)
 
 	w.mu.Lock()
 	resultBuf, toFlush, firstId, err := w.rollBufferUnsafe(ctx)

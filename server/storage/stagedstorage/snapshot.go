@@ -30,7 +30,7 @@ func (w *StagedFileWriter) SnapshotDetailed() storage.WriterSnapshotDetailed {
 	var bufBytes, bufEntries int64
 	if buf := w.buffer.Load(); buf != nil {
 		bufBytes = buf.DataSize.Load()
-		bufEntries = int64(len(buf.Entries))
+		bufEntries = buf.MaxEntries
 	}
 
 	var lastModMS int64
