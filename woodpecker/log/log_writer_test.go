@@ -463,17 +463,18 @@ func TestInternalLogWriter_CleanupTruncatedSegmentsIfNecessary_WithEligibleSegme
 	cleanupMgr.On("CleanupOrphanedStatuses", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 
 	w := createTestInternalWriter(t, mockLogHandle, cleanupMgr)
-	// Set TTL to 0 so all segments are eligible
-	w.cfg.Woodpecker.Logstore.RetentionPolicy.TTL = 0
+	w.cfg.Woodpecker.Logstore.RetentionPolicy.TTL = 3600
 
 	mockLogHandle.On("GetTruncatedRecordId", mock.Anything).Return(&LogMessageId{SegmentId: 5, EntryId: 10}, nil)
 	mockLogHandle.On("GetMetadataProvider").Return(mockMetadata).Maybe()
 	mockMetadata.EXPECT().GetAllReaderTempInfoForLog(mock.Anything, int64(1)).Return([]*proto.ReaderTempInfo{}, nil)
 
-	// Segments: 0 (truncated, old), 3 (truncated, old), 5 (active - at truncation point)
+	// An older auditor already marked segment 4 Truncated before compaction.
+	// Its recent completion still protects it while segments 0 and 3 are reclaimed.
 	segmentMap := map[int64]*meta.SegmentMeta{
 		0: {Metadata: &proto.SegmentMetadata{SegNo: 0, State: proto.SegmentState_Truncated, CreateTime: 1000}},
 		3: {Metadata: &proto.SegmentMetadata{SegNo: 3, State: proto.SegmentState_Truncated, CreateTime: 1000}},
+		4: {Metadata: &proto.SegmentMetadata{SegNo: 4, State: proto.SegmentState_Truncated, CreateTime: 1000, CompletionTime: time.Now().UnixMilli()}},
 		5: {Metadata: &proto.SegmentMetadata{SegNo: 5, State: proto.SegmentState_Active, CreateTime: time.Now().UnixMilli()}},
 	}
 	mockLogHandle.On("GetSegments", mock.Anything).Return(segmentMap, nil)
@@ -485,6 +486,49 @@ func TestInternalLogWriter_CleanupTruncatedSegmentsIfNecessary_WithEligibleSegme
 	w.cleanupTruncatedSegmentsIfNecessary(ctx)
 
 	cleanupMgr.AssertNumberOfCalls(t, "CleanupSegment", 2)
+	cleanupMgr.AssertNotCalled(t, "CleanupSegment", mock.Anything, "test-log", int64(1), int64(4))
+}
+
+// Segment 5 sealed late, so segment 6 is eligible for GC first. The
+// notification record for 5 still belongs to a live segment.
+func TestCleanupPreservesOlderRetainedSegment(t *testing.T) {
+	for _, mode := range []string{"internal", "session"} {
+		t.Run(mode, func(t *testing.T) {
+			lh := &testLogHandleMock{}
+			lh.On("GetName").Return("test-log")
+			lh.On("GetId").Return(int64(1))
+			lh.On("GetTruncatedRecordId", mock.Anything).Return(&LogMessageId{SegmentId: 7, EntryId: 0}, nil)
+			md := mocks_meta.NewMetadataProvider(t)
+			lh.On("GetMetadataProvider").Return(md)
+			md.EXPECT().GetAllReaderTempInfoForLog(mock.Anything, int64(1)).Return(nil, nil)
+			segs := map[int64]*meta.SegmentMeta{
+				5: segMeta(5, proto.SegmentState_Sealed),
+				6: segMeta(6, proto.SegmentState_Truncated),
+				7: segMeta(7, proto.SegmentState_Active),
+			}
+			segs[5].Metadata.SealedTime = time.Now().UnixMilli()
+			segs[6].Metadata.SealedTime = time.Now().Add(-2 * time.Hour).UnixMilli()
+			lh.On("GetSegments", mock.Anything).Return(segs, nil)
+			cm := &mockCleanupManager{}
+			cm.On("CleanupOrphanedStatuses", mock.Anything, int64(1), mock.Anything).Return(nil).Once()
+			cm.On("CleanupSegment", mock.Anything, "test-log", int64(1), int64(6)).Return(nil).Once()
+			nm := &countingNotifyManager{}
+			if mode == "internal" {
+				w := createTestInternalWriter(t, lh, cm)
+				w.cfg.Woodpecker.Logstore.RetentionPolicy.TTL = 3600
+				w.notifyManager = nm
+				w.cleanupTruncatedSegmentsIfNecessary(t.Context())
+			} else {
+				w := createTestSessionWriter(t, lh, cm, meta.NewSessionLockForTest(nil))
+				w.cfg.Woodpecker.Logstore.RetentionPolicy.TTL = 3600
+				w.notifyManager = nm
+				w.cleanupTruncatedSegmentsIfNecessary(t.Context())
+			}
+			cm.AssertExpectations(t)
+			cm.AssertCalled(t, "CleanupOrphanedStatuses", mock.Anything, int64(1), int64(5))
+			require.Equal(t, []int64{5}, nm.sweepBoundsSnapshot())
+		})
+	}
 }
 
 func TestInternalLogWriter_CleanupTruncatedSegmentsIfNecessary_ReadersProtectSegments(t *testing.T) {
