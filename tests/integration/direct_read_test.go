@@ -18,8 +18,11 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,11 +31,110 @@ import (
 
 	"github.com/zilliztech/woodpecker/common/config"
 	"github.com/zilliztech/woodpecker/common/etcd"
+	storageclient "github.com/zilliztech/woodpecker/common/objectstorage"
+	"github.com/zilliztech/woodpecker/meta"
 	"github.com/zilliztech/woodpecker/proto"
+	"github.com/zilliztech/woodpecker/server/storage/codec"
+	"github.com/zilliztech/woodpecker/server/storage/stagedstorage"
 	"github.com/zilliztech/woodpecker/tests/utils"
 	"github.com/zilliztech/woodpecker/woodpecker"
 	"github.com/zilliztech/woodpecker/woodpecker/log"
 )
+
+type failCompactionFooter struct {
+	storageclient.ObjectStorage
+}
+
+func (s failCompactionFooter) PutObject(ctx context.Context, bucket, key string, body io.Reader, size int64, ns, logID string) error {
+	if strings.HasSuffix(key, "/footer.blk") {
+		return errors.New("injected footer upload failure")
+	}
+	return s.ObjectStorage.PutObject(ctx, bucket, key, body, size, ns, logID)
+}
+
+func TestDirectRead_CompactionRetryWithFewerBlocks(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	name := fmt.Sprintf("direct-read-retry-%d", time.Now().UnixNano())
+	objects, cfg, dir := setupStagedFileTest(t, name)
+	defer cleanupStagedTestObjects(t, objects, name)
+	cfg.Woodpecker.Storage.Type = "service"
+	cfg.Woodpecker.Client.DirectRead.Enabled = true
+
+	etcdCli, err := etcd.GetRemoteEtcdClient(cfg.Etcd.GetEndpoints())
+	require.NoError(t, err)
+	defer etcdCli.Close()
+	provider := meta.NewMetadataProvider(ctx, etcdCli, cfg)
+	defer provider.Close()
+	require.NoError(t, provider.InitIfNecessary(ctx))
+	require.NoError(t, provider.CreateLog(ctx, name))
+	defer provider.DeleteLogMetadata(context.Background(), name, true)
+	info, err := provider.GetLogMeta(ctx, name)
+	require.NoError(t, err)
+	logID := info.Metadata.LogId
+
+	// Fixed-width messages let us model two different compaction layouts
+	// without building an older server or depending on flush timing.
+	payload := func(seg, entry int64) []byte { return []byte(fmt.Sprintf("%d-%04d", seg, entry)) }
+	sample, err := log.MarshalMessage(&log.WriteMessage{Payload: payload(7, 0)})
+	require.NoError(t, err)
+	recordSize := int64(codec.RecordHeaderSize + len(sample))
+	compact := func(store storageclient.ObjectStorage, seg, entries, perBlock int64) error {
+		t.Helper()
+		cfg.Woodpecker.Logstore.SegmentCompactionPolicy.MaxBytes = config.NewByteSize(perBlock * recordSize)
+		replica := filepath.Join(dir, fmt.Sprintf("replica-%d", perBlock))
+		w, err := stagedstorage.NewStagedFileWriter(ctx, cfg.Minio.BucketName, name, replica, logID, seg, store, cfg)
+		require.NoError(t, err)
+		defer w.Close(context.Background())
+		for i := range entries {
+			data, err := log.MarshalMessage(&log.WriteMessage{Payload: payload(seg, i)})
+			require.NoError(t, err)
+			_, err = w.WriteDataAsync(ctx, i, data, nil)
+			require.NoError(t, err)
+		}
+		last, err := w.Finalize(ctx, entries-1)
+		require.NoError(t, err)
+		require.Equal(t, entries-1, last)
+		_, err = w.Compact(ctx, last)
+		return err
+	}
+
+	// The first attempt uploads 24 blocks. The retry publishes 17 for the
+	// same entries, leaving m_17.blk through m_23.blk in the bucket.
+	const entries int64 = 2048
+	require.ErrorContains(t, compact(failCompactionFooter{objects}, 7, entries, 88), "injected footer upload failure")
+	require.NoError(t, compact(objects, 7, entries, 121))
+	staleKey := fmt.Sprintf("%s/%d/7/m_17.blk", cfg.Minio.RootPath, logID)
+	size, _, err := objects.StatObject(ctx, cfg.Minio.BucketName, staleKey, name, fmt.Sprint(logID))
+	require.NoError(t, err)
+	require.Positive(t, size, "the first unindexed block must still exist")
+
+	require.NoError(t, compact(objects, 8, 1, 121))
+	for seg, last := range map[int64]int64{7: entries - 1, 8: 0} {
+		require.NoError(t, provider.StoreSegmentMetadata(ctx, name, logID, &meta.SegmentMeta{
+			Metadata: &proto.SegmentMetadata{SegNo: seg, LastEntryId: last, State: proto.SegmentState_Sealed},
+		}))
+	}
+
+	_, segments, err := provider.OpenLog(ctx, name)
+	require.NoError(t, err)
+	handle := log.NewLogHandle(name, logID, segments, provider, nil, cfg, nil, objects)
+	defer handle.Close(context.Background())
+	reader, err := handle.OpenLogReader(ctx, &log.LogMessageId{SegmentId: 7, EntryId: 0}, "replay")
+	require.NoError(t, err)
+	defer reader.Close(context.Background())
+	check := func(seg, entry int64) {
+		t.Helper()
+		msg, err := reader.ReadNext(ctx)
+		require.NoError(t, err)
+		require.Equal(t, &log.LogMessageId{SegmentId: seg, EntryId: entry}, msg.Id)
+		require.Equal(t, payload(seg, entry), msg.Payload)
+	}
+	for i := range entries {
+		check(7, i)
+	}
+	check(8, 0)
+}
 
 // TestDirectRead_SealedSegments_AfterClusterStop tests that a client with direct read enabled
 // can still read data from sealed segments after the cluster (quorum nodes) is stopped.

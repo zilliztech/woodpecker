@@ -874,6 +874,12 @@ func (f *MinioFileReaderAdv) readBlockBatchUnsafe(ctx context.Context, startBloc
 
 	// Read blocks until we reach maxBytes raw size
 	for totalRawSize < maxBytes {
+		// A retry can publish fewer blocks than an earlier compaction uploaded.
+		// Objects beyond the published footer may still contain valid, overlapping entries.
+		if !f.shouldBlockExist(currentBlockID) {
+			hasMoreBlocks = false
+			break
+		}
 		blockObjKey := f.getBlockObjectKey(currentBlockID)
 
 		// StatObject to get size (very fast: 1-5ms)
