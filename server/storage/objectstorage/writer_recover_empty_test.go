@@ -37,8 +37,6 @@ import (
 func TestMinioFileWriter_RecoverFromFooter_EmptyFinalizedSegment(t *testing.T) {
 	ctx := context.Background()
 	mockClient := mocks_objectstorage.NewObjectStorage(t)
-	w := newTestMinioFileWriter()
-	w.client = mockClient
 
 	footerData, footer := serializeFooterAndIndexes(ctx, nil)
 	require.EqualValues(t, 0, footer.TotalBlocks)
@@ -47,12 +45,20 @@ func TestMinioFileWriter_RecoverFromFooter_EmptyFinalizedSegment(t *testing.T) {
 		"an empty finalized segment uploads the footer record and nothing else")
 
 	footerBlockKey := "test-base/1/0/footer.blk"
+	mockClient.EXPECT().StatObject(mock.Anything, "test-bucket", footerBlockKey, mock.Anything, mock.Anything).
+		Return(int64(len(footerData)), false, nil).Once()
 	mockReader := &writerMockFileReader{data: footerData}
 	mockClient.EXPECT().GetObject(mock.Anything, "test-bucket", footerBlockKey, int64(0), int64(len(footerData)), mock.Anything, mock.Anything).
 		Return(mockReader, nil).Once()
 
-	err := w.recoverFromFooter(ctx, footerBlockKey, int64(len(footerData)))
+	writer, err := NewMinioFileWriterWithMode(ctx, "test-bucket", "test-base", 1, 0, mockClient, newTestConfig(), true)
 	require.NoError(t, err, "recovery of a finalized empty segment")
+	w := writer.(*MinioFileWriter)
+	t.Cleanup(func() { require.NoError(t, w.Close(ctx)) })
+	require.Nil(t, w.buffer.Load())
+	last, err := w.Finalize(ctx, -1)
+	require.NoError(t, err)
+	require.EqualValues(t, -1, last)
 	assert.True(t, w.finalized.Load(), "a footer means the segment is finalized")
 	assert.False(t, w.storageWritable.Load())
 	assert.Empty(t, w.blockIndexes)
