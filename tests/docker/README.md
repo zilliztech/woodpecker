@@ -66,6 +66,13 @@ through independent readers. Each writer submits batches of 64 × 16 KiB with
 a target of 12.5 MiB/s per WAL. Reported rates count application payload bytes
 once. Actual throughput depends on the runner.
 
+If the SDK immediately rejects a write with `ErrSegmentHandleSegmentRolling`
+and `EntryId == -1`, the worker retries that same message before submitting
+the next one. The three retries wait 10, 20 and 40 ms within the original
+30-second batch deadline. The stage log reports cumulative retries for each
+running worker. A late error, an assigned or unknown entry ID on failure,
+or an exhausted retry budget fails the test.
+
 1. Replace one server at a time while all four release clients keep working.
    Verify the image on every node, wait for health and membership convergence,
    and check that every WAL makes progress. Each WAL must roll during this phase.

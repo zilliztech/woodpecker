@@ -36,6 +36,12 @@ jobs:
           go-version: "1.25"
           cache: true
 
+      - name: Check ordered retries in the load generator
+        run: |
+          go test -count=1 -timeout=1m -run '^TestSubmitRollingWrite' \
+            tests/docker/upgrade/testdata/rolling_client_test.go \
+            tests/docker/upgrade/testdata/rolling_retry_test.go
+
       - name: Build release and current servers
         run: |
           git worktree add --detach "$RUNNER_TEMP/wp-baseline" refs/tags/v0.1.50

@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/zilliztech/woodpecker/common/config"
+	"github.com/zilliztech/woodpecker/common/werr"
 	"github.com/zilliztech/woodpecker/tests/docker/framework"
 	"github.com/zilliztech/woodpecker/woodpecker"
 	"github.com/zilliztech/woodpecker/woodpecker/log"
@@ -89,6 +90,56 @@ func check(ctx context.Context, r log.LogReader, name string, seq int, id log.Lo
 		return fmt.Errorf("%s read #%d expected id %v, received id %v with %d bytes", name, seq, id, m.Id, len(m.Payload))
 	}
 	return nil
+}
+
+type pendingWrite struct {
+	ready   *log.WriteResult
+	reply   <-chan *log.WriteResult
+	retries int
+}
+
+// Both SDKs reject a rolling segment synchronously before assigning an entry ID.
+// Retry that message before submitting the next one. A later error must fail the
+// batch because subsequent messages may already have been appended.
+func submitRollingWrite(ctx context.Context, write func(context.Context, *log.WriteMessage) <-chan *log.WriteResult, msg *log.WriteMessage) pendingWrite {
+	const maxRetries = 3
+	var p pendingWrite
+	for {
+		if err := ctx.Err(); err != nil {
+			p.ready = &log.WriteResult{Err: err}
+			return p
+		}
+		reply := write(ctx, msg)
+		select {
+		case r := <-reply:
+			if r == nil || !werr.ErrSegmentHandleSegmentRolling.Is(r.Err) ||
+				r.LogMessageId == nil || r.LogMessageId.EntryId != -1 || p.retries == maxRetries {
+				p.ready = r
+				return p
+			}
+		default:
+			p.reply = reply
+			return p
+		}
+
+		select {
+		case <-ctx.Done():
+		case <-time.After(10 * time.Millisecond << p.retries):
+			p.retries++
+		}
+	}
+}
+
+func (p pendingWrite) await(ctx context.Context) *log.WriteResult {
+	if p.reply == nil {
+		return p.ready
+	}
+	select {
+	case r := <-p.reply:
+		return r
+	case <-ctx.Done():
+		return &log.WriteResult{Err: ctx.Err()}
+	}
 }
 
 // TestLiveClient runs in a separate process compiled against one SDK version.
@@ -175,8 +226,9 @@ func TestLiveClient(t *testing.T) {
 	seq := len(history)
 	last := start
 	var worst time.Duration
+	var rollingRetries int
 	publish := func() {
-		b := fmt.Sprintf("%d %d %d %d\n", seq, read.Load(), last.SegmentId, worst.Milliseconds())
+		b := fmt.Sprintf("%d %d %d %d %d\n", seq, read.Load(), last.SegmentId, worst.Milliseconds(), rollingRetries)
 		require.NoError(t, os.WriteFile(path+".tmp", []byte(b), 0600))
 		require.NoError(t, os.Rename(path+".tmp", path))
 	}
@@ -191,21 +243,16 @@ func TestLiveClient(t *testing.T) {
 		}
 		begin := time.Now()
 		batchCtx, cancelBatch := context.WithTimeout(ctx, 30*time.Second)
-		var pending [batchSize]<-chan *log.WriteResult
+		var pending [batchSize]pendingWrite
 		for i := range pending {
-			pending[i] = w.WriteAsync(batchCtx, &log.WriteMessage{Payload: data(name, seq+i)})
+			pending[i] = submitRollingWrite(batchCtx, w.WriteAsync, &log.WriteMessage{Payload: data(name, seq+i)})
+			rollingRetries += pending[i].retries
 		}
 		var batch [batchSize]log.LogMessageId
-		for i, reply := range pending {
-			var result *log.WriteResult
-			select {
-			case result = <-reply:
-			case <-batchCtx.Done():
-				cancelBatch()
-				t.Fatalf("%s stalled at record %d waiting for ACK: %v", name, seq, batchCtx.Err())
-			}
+		for i, write := range pending {
+			result := write.await(batchCtx)
 			require.NotNil(t, result)
-			require.NoError(t, result.Err, "write %s #%d", name, seq)
+			require.NoError(t, result.Err, "write %s #%d after %d rolling retries", name, seq, write.retries)
 			require.NotNil(t, result.LogMessageId)
 			id := *result.LogMessageId
 			if seq > 0 {

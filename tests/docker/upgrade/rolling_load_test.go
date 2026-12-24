@@ -46,7 +46,7 @@ type liveClient struct {
 }
 
 type rollingSnapshot struct {
-	ack, read, segment, ms int64
+	ack, read, segment, ms, retries int64
 }
 
 func startLiveClient(t *testing.T, bin, dir, phase string) *liveClient {
@@ -107,7 +107,7 @@ func (w *liveClient) stats(t *testing.T) rollingSnapshot {
 	}
 	require.NoError(t, err)
 	var s rollingSnapshot
-	_, err = fmt.Sscan(string(b), &s.ack, &s.read, &s.segment, &s.ms)
+	_, err = fmt.Sscan(string(b), &s.ack, &s.read, &s.segment, &s.ms, &s.retries)
 	require.NoError(t, err)
 	return s
 }
@@ -215,18 +215,19 @@ func TestRollingUpgradeLive_ServiceMode(t *testing.T) {
 			time.Sleep(200 * time.Millisecond)
 		}
 		var ack, tail, total, read, worst int64
-		var segs [count]int64
+		var segs, retries [count]int64
 		for i, s := range cur {
 			ack += s.ack - prev[i].ack
 			tail += s.read - prev[i].read
 			total += s.ack
 			read += s.read
 			segs[i] = s.segment
+			retries[i] = s.retries
 			worst = max(worst, s.ms)
 		}
 		d := time.Since(checkpoint).Seconds()
-		t.Logf("%-13s elapsed=%.2fs write=%.2fMiB/s read=%.2fMiB/s ack=%d tail=%d segments=%v worst_batch_ms=%d",
-			what, d, float64(ack)/recordsPerMiB/d, float64(tail)/recordsPerMiB/d, total, read, segs, worst)
+		t.Logf("%-13s elapsed=%.2fs write=%.2fMiB/s read=%.2fMiB/s ack=%d tail=%d segments=%v worst_batch_ms=%d worker_rolling_retries=%v",
+			what, d, float64(ack)/recordsPerMiB/d, float64(tail)/recordsPerMiB/d, total, read, segs, worst, retries)
 		prev = cur
 		checkpoint = time.Now()
 	}
