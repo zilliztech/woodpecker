@@ -1071,18 +1071,20 @@ func (e *metadataProviderEtcd) StoreSegmentMetadata(ctx context.Context, logName
 	}
 	ctx1, cancel := e.getContextWithTimeout(ctx)
 	defer cancel()
-	// Start a transaction
-	txn := e.client.Txn(ctx1)
-
-	// Create segmentKey if it does not already exist AND the parent log still exists.
-	txnResp, err := txn.If(
-		// Ensure the parent log key exists (resurrection guard).
+	conditions := []clientv3.Cmp{
 		clientv3.Compare(clientv3.CreateRevision(e.keyBuilder.BuildLogKey(logName)), "!=", 0),
-		// Ensure segmentKey does not exist.
 		clientv3.Compare(clientv3.CreateRevision(segmentKey), "=", 0),
-	).Then(
-		// Create segmentKey with segmentMetadata
+	}
+	if segmentMeta.PredecessorRevision != 0 {
+		prevKey := e.keyBuilder.BuildSegmentInstanceKey(logName, strconv.FormatInt(segmentMeta.Metadata.GetSegNo()-1, 10))
+		conditions = append(conditions, clientv3.Compare(clientv3.ModRevision(prevKey), "=", segmentMeta.PredecessorRevision))
+	}
+	// Diagnose a failed comparison at the same revision as the failed create.
+	txnResp, err := e.client.Txn(ctx1).If(conditions...).Then(
 		clientv3.OpPut(segmentKey, string(segmentMetadata)),
+	).Else(
+		clientv3.OpGet(e.keyBuilder.BuildLogKey(logName), clientv3.WithKeysOnly()),
+		clientv3.OpGet(segmentKey),
 	).Commit()
 	if err != nil {
 		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "store_segment_metadata", "error").Inc()
@@ -1094,15 +1096,16 @@ func (e *metadataProviderEtcd) StoreSegmentMetadata(ctx context.Context, logName
 	if !txnResp.Succeeded {
 		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "store_segment_metadata", "error").Inc()
 		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "store_segment_metadata", "error").Observe(float64(time.Since(startTime).Milliseconds()))
-		// The txn guards two conditions: the parent log exists AND the segment does not
-		// exist yet. Disambiguate (cheap read on this rare error path) so the returned
-		// error is accurate — the resurrection guard rejects writes whose parent log was
-		// deleted, which is NOT "segment already exists".
-		if logResp, getErr := e.client.Get(ctx1, e.keyBuilder.BuildLogKey(logName)); getErr == nil && len(logResp.Kvs) == 0 {
+		if len(txnResp.Responses[0].GetResponseRange().Kvs) == 0 {
 			logger.Ctx(ctx).Warn("reject segment store: parent log no longer exists",
 				zap.String("logName", logName), zap.Int64("segmentId", segmentMeta.Metadata.GetSegNo()))
 			return werr.ErrMetadataKeyNotExists.WithCauseErrMsg(
 				fmt.Sprintf("parent log no longer exists for logName:%s segmentId:%d", logName, segmentMeta.Metadata.GetSegNo()),
+			)
+		}
+		if len(txnResp.Responses[1].GetResponseRange().Kvs) == 0 {
+			return werr.ErrMetadataRevisionInvalid.WithCauseErrMsg(
+				fmt.Sprintf("predecessor changed for logName:%s segmentId:%d", logName, segmentMeta.Metadata.GetSegNo()),
 			)
 		}
 		logger.Ctx(ctx).Warn("segment metadata already exists", zap.String("logName", logName), zap.Int64("segmentId", segmentMeta.Metadata.GetSegNo()))
@@ -1160,6 +1163,7 @@ func (e *metadataProviderEtcd) UpdateSegmentMetadata(ctx context.Context, logNam
 			fmt.Sprintf("segment metadata revision is invalid or outdated for logName:%s segmentId:%d", logName, segmentMeta.Metadata.GetSegNo()),
 		)
 	}
+	segmentMeta.Revision = txnResp.Header.Revision
 	metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "update_segment_metadata", "success").Inc()
 	metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "update_segment_metadata", "success").Observe(float64(time.Since(startTime).Milliseconds()))
 	// Update segment state metric if state changed

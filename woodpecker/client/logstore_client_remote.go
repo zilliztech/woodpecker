@@ -435,10 +435,10 @@ func (l *logStoreClientRemote) UpdateLastAddConfirmed(ctx context.Context, bucke
 	return nil
 }
 
-func (l *logStoreClientRemote) SelectNodes(ctx context.Context, strategyType proto.StrategyType, affinityMode proto.AffinityMode, filters []*proto.NodeFilter) (nodes []*proto.NodeMeta, err error) {
-	defer func() { l.maybeDropCachedConn(err) }()
-	// New segments are created on the append path, so a seed that does not
-	// answer would stall appends; bound the call and let the caller try another.
+func (l *logStoreClientRemote) SelectNodes(ctx context.Context, strategyType proto.StrategyType, affinityMode proto.AffinityMode, filters []*proto.NodeFilter) ([]*proto.NodeMeta, error) {
+	// A local selection timeout lets discovery try the next seed. Evict
+	// only on a transport error from the RPC itself. A shared connection
+	// may still be carrying append acknowledgements during an audit.
 	bound := l.timeouts.selectNodes()
 	callCtx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
@@ -451,6 +451,7 @@ func (l *logStoreClientRemote) SelectNodes(ctx context.Context, strategyType pro
 		if ctx.Err() == nil && errors.Is(callCtx.Err(), context.DeadlineExceeded) {
 			return nil, errCallTimedOut("select nodes", bound, err)
 		}
+		l.maybeDropCachedConn(err)
 		return nil, err
 	}
 	selectNodesErr := werr.Error(resp.GetStatus())

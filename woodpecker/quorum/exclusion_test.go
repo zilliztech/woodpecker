@@ -246,8 +246,11 @@ func TestSelectQuorum_CrossRegionCarriesExclusion(t *testing.T) {
 	var calls atomic.Int32
 	answer := func(nodes ...string) func(context.Context, proto.StrategyType, proto.AffinityMode, []*proto.NodeFilter) ([]*proto.NodeMeta, error) {
 		return func(_ context.Context, _ proto.StrategyType, _ proto.AffinityMode, filters []*proto.NodeFilter) ([]*proto.NodeMeta, error) {
-			calls.Add(1)
-			assert.Equal(t, []string{"x:1"}, filters[0].ExcludeEndpoints)
+			want := []string{"x:1"}
+			if calls.Add(1) == 3 {
+				want = append(want, "a1:1", "a2:1")
+			}
+			assert.Equal(t, want, filters[0].ExcludeEndpoints)
 			return metas(nodes...), nil
 		}
 	}

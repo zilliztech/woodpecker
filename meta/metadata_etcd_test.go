@@ -109,6 +109,7 @@ func TestAll(t *testing.T) {
 	t.Run("test store quorum info", testStoreQuorumInfo)
 	t.Run("test store segment meta", testStoreSegmentMeta)
 	t.Run("test update segment meta", testUpdateSegmentMeta)
+	t.Run("test guarded successor creation", testGuardedSuccessorCreation)
 	t.Run("test delete segment meta", testDeleteSegmentMeta)
 	t.Run("test segment metadata writes take no provider lock", testSegmentMetadataWritesTakeNoProviderLock)
 	t.Run("test concurrent segment metadata writes across logs", testConcurrentSegmentMetadataWritesAcrossLogs)
@@ -627,6 +628,32 @@ func testStoreSegmentMeta(t *testing.T) {
 }
 
 // testUpdateSegmentMeta tests the UpdateSegmentMeta
+func testGuardedSuccessorCreation(t *testing.T) {
+	provider, _ := newLockingTestProvider(t)
+	ctx := t.Context()
+	const name = "guarded-successor"
+	require.NoError(t, provider.CreateLog(ctx, name))
+	logMeta, err := provider.GetLogMeta(ctx, name)
+	require.NoError(t, err)
+	id := logMeta.Metadata.LogId
+	prev := &SegmentMeta{Metadata: &proto.SegmentMetadata{SegNo: 0, State: proto.SegmentState_Active}}
+	require.NoError(t, provider.StoreSegmentMetadata(ctx, name, id, prev))
+	next := &SegmentMeta{
+		Metadata:            &proto.SegmentMetadata{SegNo: 1, State: proto.SegmentState_Active},
+		PredecessorRevision: prev.Revision,
+	}
+	prev.Metadata.State = proto.SegmentState_Completed
+	require.NoError(t, provider.UpdateSegmentMetadata(ctx, name, id, prev, proto.SegmentState_Active))
+	require.Greater(t, prev.Revision, next.PredecessorRevision)
+	require.ErrorIs(t, provider.StoreSegmentMetadata(ctx, name, id, next), werr.ErrMetadataRevisionInvalid)
+	_, err = provider.GetSegmentMetadata(ctx, name, 1)
+	require.ErrorIs(t, err, werr.ErrSegmentNotFound)
+
+	next.PredecessorRevision = prev.Revision
+	require.NoError(t, provider.StoreSegmentMetadata(ctx, name, id, next))
+	require.ErrorIs(t, provider.StoreSegmentMetadata(ctx, name, id, next), werr.ErrMetadataSegmentAlreadyExists)
+}
+
 func testUpdateSegmentMeta(t *testing.T) {
 	etcdCli, err := etcd.GetEtcdClient(true, false, []string{}, "", "", "", "")
 	require.NoError(t, err)

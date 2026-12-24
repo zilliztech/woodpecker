@@ -84,10 +84,12 @@ type MetadataProvider interface {
 	// CheckSessionLockAlive checks if a session lock is still alive.
 	CheckSessionLockAlive(ctx context.Context, sessionLock *SessionLock) (bool, error)
 
-	// StoreSegmentMetadata stores the metadata for a specific segment.
+	// StoreSegmentMetadata creates a segment and returns its revision in segmentMeta.
+	// A nonzero PredecessorRevision requires a matching previous segment
+	// in the same transaction, otherwise it returns ErrMetadataRevisionInvalid.
 	// logId is used for metrics labeling. The new segment's state is read from segmentMeta.
 	StoreSegmentMetadata(ctx context.Context, logName string, logId int64, segmentMeta *SegmentMeta) error
-	// UpdateSegmentMetadata updates the metadata for a specific segment.
+	// UpdateSegmentMetadata sets segmentMeta.Revision to the committed revision on success.
 	// logId is used for metrics labeling. oldState is the segment's state before this update;
 	// the new state is read from segmentMeta.
 	UpdateSegmentMetadata(ctx context.Context, logName string, logId int64, segmentMeta *SegmentMeta, oldState proto.SegmentState) error
@@ -259,4 +261,6 @@ func TruncateSkipRangeReason(s string) string {
 type SegmentMeta struct {
 	Metadata *proto.SegmentMetadata
 	Revision int64
+	// PredecessorRevision is a create-only condition, never serialized.
+	PredecessorRevision int64
 }

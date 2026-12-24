@@ -32,6 +32,8 @@ const (
 	RollReasonBlocks   = "blocks"
 	RollReasonInterval = "interval"
 	RollReasonForce    = "force"
+
+	RollReasonSeedChange = "seed_change"
 )
 
 type RollingPolicy interface {
