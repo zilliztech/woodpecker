@@ -33,7 +33,8 @@
     "C6",
     "C7",
     "C8",
-    "C9"
+    "C9",
+    "C10"
   ],
   "adaptations": [
     "Deployment-scoped selectors and recording constants",
@@ -45,6 +46,7 @@
     "Traffic/placement gate for idle-safe S2",
     "Segment rollover guards for C4/C6",
     "Distinct node endpoint count for C9",
+    "C10 is an additional local rule for repeated OpenWriter recovery failures",
     "Default local-only receiver; optional SMTP capture and real SMTP sample profiles",
     "Deduplicate R4 disk usage/watermarks by node and path across Pod IP changes"
   ]

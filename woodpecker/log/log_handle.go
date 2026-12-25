@@ -1037,6 +1037,8 @@ func (l *logHandleImpl) CheckAndSetSegmentTruncatedIfNeed(ctx context.Context) e
 		return werr.ErrLogHandleTruncateFailed.WithCauseErr(err)
 	}
 
+	serviceMode := l.cfg.Woodpecker.Storage.IsStorageService()
+	ttlCutoffMs := retentionCutoffMs(l.cfg.Woodpecker.Logstore.RetentionPolicy.TTL)
 	segmentsTruncated := 0
 	var truncatedSegments []struct {
 		segId    int64
@@ -1060,12 +1062,17 @@ func (l *logHandleImpl) CheckAndSetSegmentTruncatedIfNeed(ctx context.Context) e
 		// and answers by fencing its own LogWriter. Such a segment exists whenever a roll
 		// found a non-empty append queue -- the new segment starts taking writes, and the
 		// truncation frontier can reach past the old one, while its completion is still
-		// running fence/complete RPCs. Skipping it costs one auditor cycle: the next pass
-		// sees Completed and truncates it then. It also keeps the truncated metadata
-		// well-formed, since an Active segment still carries LastEntryId=-1 and
-		// CompletionTime=0 from storeNewSegmentMeta.
+		// running fence/complete RPCs. A later pass can reconsider it after completion
+		// publishes LastEntryId and CompletionTime.
 		if segMetadata.Metadata.State != proto.SegmentState_Completed &&
 			segMetadata.Metadata.State != proto.SegmentState_Sealed {
+			continue
+		}
+
+		// Service replicas need compaction (Completed) and compacted marks (Sealed)
+		// to reclaim local WAL during retention. Once it expires, even a segment
+		// that never compacted can enter the usual reader-protected GC path.
+		if serviceMode && withinRetention(segMetadata.Metadata, ttlCutoffMs) {
 			continue
 		}
 

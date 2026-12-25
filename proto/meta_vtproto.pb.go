@@ -60,6 +60,10 @@ func (m *SegmentMetadata) CloneVT() *SegmentMetadata {
 	r.Size = m.Size
 	r.SealedTime = m.SealedTime
 	r.Quorum = m.Quorum.CloneVT()
+	if rhs := m.CompletionTargetLac; rhs != nil {
+		tmpVal := *rhs
+		r.CompletionTargetLac = &tmpVal
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -396,6 +400,9 @@ func (this *SegmentMetadata) EqualVT(that *SegmentMetadata) bool {
 		return false
 	}
 	if !this.Quorum.EqualVT(that.Quorum) {
+		return false
+	}
+	if p, q := this.CompletionTargetLac, that.CompletionTargetLac; (p == nil && q != nil) || (p != nil && (q == nil || *p != *q)) {
 		return false
 	}
 	return string(this.unknownFields) == string(that.unknownFields)
@@ -907,6 +914,11 @@ func (m *SegmentMetadata) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
+	}
+	if m.CompletionTargetLac != nil {
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(*m.CompletionTargetLac))
+		i--
+		dAtA[i] = 0x50
 	}
 	if m.Quorum != nil {
 		size, err := m.Quorum.MarshalToSizedBufferVT(dAtA[:i])
@@ -1706,6 +1718,9 @@ func (m *SegmentMetadata) SizeVT() (n int) {
 		l = m.Quorum.SizeVT()
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
+	if m.CompletionTargetLac != nil {
+		n += 1 + protohelpers.SizeOfVarint(uint64(*m.CompletionTargetLac))
+	}
 	n += len(m.unknownFields)
 	return n
 }
@@ -2420,6 +2435,26 @@ func (m *SegmentMetadata) UnmarshalVT(dAtA []byte) error {
 				return err
 			}
 			iNdEx = postIndex
+		case 10:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field CompletionTargetLac", wireType)
+			}
+			var v int64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.CompletionTargetLac = &v
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
@@ -4866,6 +4901,26 @@ func (m *SegmentMetadata) UnmarshalVTUnsafe(dAtA []byte) error {
 				return err
 			}
 			iNdEx = postIndex
+		case 10:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field CompletionTargetLac", wireType)
+			}
+			var v int64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.CompletionTargetLac = &v
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])

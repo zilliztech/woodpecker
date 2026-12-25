@@ -145,9 +145,10 @@ affected clients so cached metadata is refreshed.
 ## Patch a segment
 
 The writable segment fields are `size`, `createTime`, `completionTime`,
-`sealedTime`, `lastEntryId` and `state`. Size is a nonnegative byte count. Times are Unix milliseconds;
-creation must be positive, other times nonnegative, and populated lifecycle
-times must follow creation/completion order and agree with the segment state.
+`sealedTime`, `lastEntryId`, `state` and `completion_target_lac`.
+Size is a nonnegative byte count. Timestamps use Unix milliseconds.
+Creation time must be positive and other times must be nonnegative.
+Populated timestamps must follow lifecycle order and agree with the segment state.
 
 ```json
 {
@@ -176,11 +177,59 @@ quorum problems. Quorum itself remains protected; the command preserves it and
 `meta check` continues to report it until separately resolved. Scalar/lifecycle
 constraints and truncation-frontier checks still block invalid corrections.
 
+## Correct a pending completion target
+
+In service mode, a writer can pin `completion_target_lac` on an Active segment
+before it sends Complete requests. If a writer cannot reopen, check the pinned
+target with `wp meta segment show`. Restore access to missing replicas first.
+An unreachable replica could hold an acknowledged entry.
+
+**Lowering or clearing a target can discard acknowledged or previously visible
+entries.** Stop the affected writers and auditors, preserve the original files
+and check the replica data, finalized footers and application recovery point.
+If the log's truncation point is on this segment, a target below that point
+would leave the completed segment inconsistent with the log. The CLI does
+not determine which target is safe.
+
+| Patch value | Effect on the next writer open |
+| --- | --- |
+| Positive entry ID | Request completion through that entry, even if it differs from the previous target |
+| `0` | Include entry 0 |
+| `-1` | Treat the segment as empty |
+| `null` | Remove the decision and run normal target selection again |
+| Field omitted | Keep the current decision |
+
+The patch accepts integer values or decimal strings. Only JSON `null` clears
+the field. For example, to preview a verified target of entry 0, save this
+as `target.json` and run the preview command below.
+
+```json
+{"completion_target_lac": 0}
+```
+
+```bash
+wp meta segment patch my-channel 0 --patch-file target.json \
+  --etcd 127.0.0.1:2379 --meta-prefix milvus-prod/woodpecker
+```
+
+Review `changes.completion_target_lac`. An absent value appears as `null`
+and entry 0 appears as `"0"`. To apply, use the same command with `--apply`,
+`--offline`, `--expected-revision` set to the segment's `before.revision`,
+`--reason` and a fresh `--backup` path. Reopen the writer with fresh metadata,
+then verify completion and WAL replay.
+
+Changing the target alone leaves the segment Active. The writer still fences
+replicas and needs a finalized quorum with a copy covering the target.
+The patch cannot rewrite a conflicting footer or restore missing entries.
+Only Active segments can retain a target. If a separate, verified state repair
+moves a pinned segment out of Active, include `"completion_target_lac": null`
+in that patch.
+
 ## Repair lastEntryId and state after a metadata bug
 
 `lastEntryId` accepts an integer or decimal string >= -1. Active segments require
-`-1`, meaning their completion boundary is not yet established; this does not
-mean their replicas contain no data. For finalized segments, `-1` means empty.
+`-1` until completion is published, even when they have a pinned target or
+data on replicas. For finalized segments, `-1` means empty.
 `state` accepts `Active`, `Completed`, `Sealed`, `Truncated`, or the corresponding
 numbers 0, 2, 3, 4. State 1 is reserved and rejected. The complete proposed
 record must satisfy the lifecycle timestamp rules; include corrected timestamps

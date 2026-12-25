@@ -38,8 +38,10 @@ never gated — those operations free disk.
 
 ## Sizing the PVC / tuning retention
 
-WAL disk demand ≈ peak ingest rate × `woodpecker.logstore.retentionPolicy.ttl`
-(default 72h), plus compaction headroom.
+Size each service node for the WAL it receives while waiting for compaction and
+[compacted-file cleanup](../compacted_file_cleanup.md), plus compaction headroom.
+If compaction stalls, budget for the backlog until truncation, retention expiry
+and reader progress allow GC. The default retention period is 72 hours.
 
 Before reaching for any remedy below, confirm the space is actually held by live
 instances. A Milvus instance whose Woodpecker data was never reclaimed — the node was
@@ -62,9 +64,9 @@ If the usage is genuine and nodes sit above the soft watermark in steady state, 
 2. **Scale out logstore nodes** — new nodes bind fresh PVCs, quorum selection
    places new segments on them, and the pressured node drains naturally as its
    existing segments compact to object storage and get reclaimed, or
-3. **Lower `woodpecker.logstore.retentionPolicy.ttl`** so truncated segments are
-   reclaimed sooner (data already compacted to object storage does not need long
-   local retention) — note this shortens local retention, or
+3. **Lower `woodpecker.logstore.retentionPolicy.ttl`** only if a shorter replay
+   window is acceptable. This can advance GC of both local files and objects.
+   Healthy compaction already frees local WAL during retention.
 4. Reduce ingest (upstream rate limiting).
 
 To disable write rejection entirely and keep only the warn stage, set

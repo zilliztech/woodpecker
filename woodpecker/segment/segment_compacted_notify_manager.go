@@ -64,9 +64,8 @@ type SegmentCompactedNotifyManager interface {
 	// the late-notify-resurrects-a-cleaned-directory race down to a single in-flight RPC.
 	MarkSegmentReaped(segmentId int64)
 
-	// CleanupOrphanedStatuses deletes marking records whose segmentId is below minSegmentId —
-	// their segment metadata is already gone (segments are cleaned in ascending order), so the
-	// records are orphans. Mirrors SegmentCleanupManager.CleanupOrphanedStatuses.
+	// CleanupOrphanedStatuses deletes marking records below the smallest
+	// segment ID still present in metadata.
 	CleanupOrphanedStatuses(ctx context.Context, logId int64, minSegmentId int64) error
 }
 
@@ -445,9 +444,7 @@ func (s *segmentCompactedNotifyManagerImpl) CleanupOrphanedStatuses(ctx context.
 		if status.SegmentId >= minSegmentId {
 			continue
 		}
-		// Segment metadata already deleted (segments are cleaned in ascending order):
-		// the marking record is an orphan, including PENDING_MANUAL ones — the need
-		// for a mark dies with the segment.
+		// Even PENDING_MANUAL records can be removed once their segment is gone.
 		orphanCount++
 		// Delete by the record's OWN LogId, not the caller's, as defense-in-depth: even if a
 		// scan ever returned a cross-log record, we never delete the wrong log's segment.

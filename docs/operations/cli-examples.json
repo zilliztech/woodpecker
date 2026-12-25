@@ -279,7 +279,7 @@
     "wp segment inspect my-channel 1 --bucket milvus-bucket --root-path milvus/wp --etcd 127.0.0.1:32379 --meta-prefix milvus-prod/woodpecker",
     "BLOCK ENTRIES READABLE RECOVERABLE STATUS\n- - - - no_local_blocks",
     "Block 0: checksum mismatch; entry 50 corrupt; later good entries",
-    "Walks local blocks and records to locate damage boundaries; it can report later recoverable entries despite a bad block. no_local_blocks says nothing about shared object integrity. Use actual timestamps/metadata separately; --max-blocks bounds the survey."
+    "Walks local blocks and records to locate damage boundaries. no_local_blocks leaves shared object integrity unknown. For a blocked service writer, set --target-lac to the Active segment's pinned completion_target_lac or a verified legacy completion target. Supply --bucket and --root-path. This read-only check compares each local footer and verified prefix from block zero. It follows all pages unless you limit the survey with --max-blocks."
   ],
   "segment probe": [
     "wp segment probe my-channel 1 --bucket milvus-bucket --root-path milvus/wp --etcd 127.0.0.1:32379 --meta-prefix milvus-prod/woodpecker",

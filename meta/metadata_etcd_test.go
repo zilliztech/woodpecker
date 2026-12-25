@@ -668,6 +668,7 @@ func testUpdateSegmentMeta(t *testing.T) {
 
 	// Update the state and use the current revision
 	currentSegmentMeta.Metadata.State = proto.SegmentState_Sealed
+	previousRevision := currentSegmentMeta.Revision
 	updateErr := provider.UpdateSegmentMetadata(context.Background(), logName, int64(1), currentSegmentMeta, proto.SegmentState_Active)
 	assert.NoError(t, updateErr)
 	{
@@ -676,6 +677,8 @@ func testUpdateSegmentMeta(t *testing.T) {
 		assert.NotNil(t, getSegmentMeta)
 		assert.Equal(t, currentSegmentMeta.Metadata.SegNo, getSegmentMeta.Metadata.SegNo)
 		assert.Equal(t, currentSegmentMeta.Metadata.State, getSegmentMeta.Metadata.State)
+		assert.Greater(t, currentSegmentMeta.Revision, previousRevision)
+		assert.Equal(t, getSegmentMeta.Revision, currentSegmentMeta.Revision)
 	}
 }
 

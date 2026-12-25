@@ -44,6 +44,14 @@ func validateMetaFields(msg pb.Message) []string {
 		if m.LastEntryId < -1 {
 			issues = append(issues, "lastEntryId must be >= -1")
 		}
+		if m.CompletionTargetLac != nil {
+			if m.State != proto.SegmentState_Active {
+				issues = append(issues, "only Active segments can have a completion_target_lac")
+			}
+			if *m.CompletionTargetLac < -1 {
+				issues = append(issues, "completion_target_lac must be >= -1")
+			}
+		}
 		if m.Size < 0 {
 			issues = append(issues, "size must be nonnegative")
 		}

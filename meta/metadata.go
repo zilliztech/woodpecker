@@ -87,7 +87,8 @@ type MetadataProvider interface {
 	// StoreSegmentMetadata stores the metadata for a specific segment.
 	// logId is used for metrics labeling. The new segment's state is read from segmentMeta.
 	StoreSegmentMetadata(ctx context.Context, logName string, logId int64, segmentMeta *SegmentMeta) error
-	// UpdateSegmentMetadata updates the metadata for a specific segment.
+	// UpdateSegmentMetadata compares segmentMeta.Revision and sets it to the new
+	// revision on success. The caller must own the supplied snapshot.
 	// logId is used for metrics labeling. oldState is the segment's state before this update;
 	// the new state is read from segmentMeta.
 	UpdateSegmentMetadata(ctx context.Context, logName string, logId int64, segmentMeta *SegmentMeta, oldState proto.SegmentState) error

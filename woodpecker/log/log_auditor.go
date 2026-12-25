@@ -21,7 +21,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
-	"sort"
+	"slices"
 	"time"
 
 	"go.uber.org/zap"
@@ -94,7 +94,31 @@ type compactStats struct {
 	deferred  int // Completed segments left for a later cycle by maxCompactedPerCycle or the pass budget
 }
 
-// compactCompletedSegments compacts every Completed segment in the snapshot, sequentially by
+// A service auditor owns one cursor for its lifetime. A sweep starts oldest
+// first and remembers the largest original ID so new arrivals cannot
+// indefinitely postpone retries of older failures. Only IDs survive a tick.
+type compactionCursor struct {
+	next    int64 // first deferred ID, zero starts a new sweep
+	through int64
+}
+
+// resume uses a fresh snapshot. The next segment may have been sealed or
+// truncated since the last pass. Spare capacity can still serve newer IDs.
+func (c *compactionCursor) resume(ids []int64) int {
+	if c.next > 0 {
+		start, _ := slices.BinarySearch(ids, c.next)
+		c.next = 0
+		if start < len(ids) && ids[start] <= c.through {
+			return start
+		}
+	}
+	if len(ids) > 0 {
+		c.through = ids[len(ids)-1]
+	}
+	return 0
+}
+
+// compactCompletedSegments compacts Completed segments in the snapshot, sequentially by
 // design (to keep each log's background work light, since a cluster may host many logs). A
 // per-segment failure is logged and skipped; writer-lifecycle cancellation stops the pass.
 //
@@ -104,33 +128,27 @@ type compactStats struct {
 // (GetRecoverableSegmentHandle), opens a tracing span and emits handle metrics -- all to do nothing.
 // The set only grows with uptime, so the per-cycle cost grows with it. This mirrors the serviceMode
 // gate on distributeCompactedMarks. The mode is reported once in the "Log auditor started" line.
-func compactCompletedSegments(ctx context.Context, logHandle LogHandle, segs map[int64]*meta.SegmentMeta, localMode bool, budget time.Duration) compactStats {
+func compactCompletedSegments(ctx context.Context, logHandle LogHandle, segs map[int64]*meta.SegmentMeta, localMode bool, budget time.Duration, cursor *compactionCursor) compactStats {
 	var st compactStats
 	if localMode {
 		return st
 	}
-	// Oldest first, then bounded. Ranging a map is randomly ordered, which was harmless while
-	// every Completed segment was visited each cycle; under a bound it would let a segment be
-	// skipped cycle after cycle by chance, holding its local data.log for as long as that lasts.
-	// Ascending segment number drains the oldest backlog first, which is also the data that has
-	// been occupying local disk the longest.
 	completed := make([]int64, 0, len(segs))
 	for _, seg := range segs {
 		if seg.Metadata.State == proto.SegmentState_Completed {
 			completed = append(completed, seg.Metadata.SegNo)
 		}
 	}
-	sort.Slice(completed, func(i, j int) bool { return completed[i] < completed[j] })
-	if len(completed) > maxCompactedPerCycle {
-		st.deferred = len(completed) - maxCompactedPerCycle
-		completed = completed[:maxCompactedPerCycle]
+	slices.Sort(completed)
+	if cursor != nil {
+		// Earlier failures skipped by this pass are still pending.
+		start := cursor.resume(completed)
+		st.deferred = start
+		completed = completed[start:]
 	}
 
-	// The count bound above caps the work per cycle; the budget caps the time it may take. Both
-	// leave their remainder to a later cycle. The budget stops the pass starting further segments;
-	// one already in flight runs to completion, because a deadline that cancelled in flight would
-	// cut off any segment whose compaction legitimately takes longer than the budget, on every
-	// cycle, so it would never finish.
+	// Both limits stop new starts. Let a compaction already in flight finish,
+	// since a healthy segment may take longer than the entire pass budget.
 	var deadline time.Time
 	if budget > 0 {
 		deadline = time.Now().Add(budget)
@@ -140,7 +158,10 @@ func compactCompletedSegments(ctx context.Context, logHandle LogHandle, segs map
 		if ctx.Err() != nil {
 			break
 		}
-		if !deadline.IsZero() && !time.Now().Before(deadline) {
+		if st.processed == maxCompactedPerCycle || (!deadline.IsZero() && !time.Now().Before(deadline)) {
+			if cursor != nil && segNo <= cursor.through {
+				cursor.next = segNo
+			}
 			st.deferred += len(completed) - st.processed
 			break
 		}
@@ -263,7 +284,17 @@ func publishSegmentsSnapshot(segsCh chan map[int64]*meta.SegmentMeta, segs map[i
 	}
 }
 
-// collectTruncatedSegments returns the ids of Truncated segments eligible for cleanup.
+// Use one cutoff per pass for both segment truncation and GC. A segment
+// becomes eligible exactly one TTL after its most recent lifecycle event.
+func retentionCutoffMs(ttlSeconds int) int64 {
+	return time.Now().UnixMilli() - int64(ttlSeconds)*1000
+}
+
+func withinRetention(md *proto.SegmentMetadata, cutoffMs int64) bool {
+	return max(md.CreateTime, md.CompletionTime, md.SealedTime) > cutoffMs
+}
+
+// collectTruncatedSegments returns the ids of Truncated segments to check for cleanup.
 func collectTruncatedSegments(segs map[int64]*meta.SegmentMeta) []int64 {
 	truncated := make([]int64, 0)
 	for _, seg := range segs {
@@ -292,11 +323,9 @@ func markTruncatedSegmentsReaped(notifyManager segment.SegmentCompactedNotifyMan
 // path; this periodic one is the backstop that still runs when NO truncate batch is pending.
 const orphanSweepEveryNAuditCycles = 60
 
-// orphanSweepBound returns the exclusive upper bound for the cleanup-record orphan sweeps:
-// segments are cleaned in ascending order and their metadata is deleted afterwards, so any
-// cleaning/ or marking/ record whose SegmentId is below the smallest EXISTING segment id
-// belongs to an already-deleted segment — an orphan. With no segments left, every record is
-// an orphan (MaxInt64).
+// orphanSweepBound excludes every segment that still has metadata.
+// Retention can expire out of order when an older segment seals late.
+// With no remaining segments, every record is an orphan.
 func orphanSweepBound(segs map[int64]*meta.SegmentMeta) int64 {
 	if len(segs) == 0 {
 		return math.MaxInt64
@@ -324,11 +353,11 @@ func sweepOrphanedCleanupRecords(ctx context.Context, logHandle LogHandle, clean
 	logId := logHandle.GetId()
 	bound := orphanSweepBound(segs)
 	if err := cleanupManager.CleanupOrphanedStatuses(ctx, logId, bound); err != nil {
-		logger.Ctx(ctx).Warn("periodic orphan sweep of cleanup statuses failed",
+		logger.Ctx(ctx).Warn("orphan sweep of cleanup statuses failed",
 			zap.String("logName", logHandle.GetName()), zap.Int64("logId", logId), zap.Error(err))
 	}
 	if err := notifyManager.CleanupOrphanedStatuses(ctx, logId, bound); err != nil {
-		logger.Ctx(ctx).Warn("periodic orphan sweep of compacted notify statuses failed",
+		logger.Ctx(ctx).Warn("orphan sweep of compacted notify statuses failed",
 			zap.String("logName", logHandle.GetName()), zap.Int64("logId", logId), zap.Error(err))
 	}
 }

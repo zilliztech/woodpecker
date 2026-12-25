@@ -3,10 +3,12 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -26,7 +28,7 @@ import (
 func newSegmentInspectCommand() *cobra.Command {
 	var flags metaEtcdFlags
 	var bucket, rootPath string
-	var fromBlock, maxBlocks int64
+	var fromBlock, maxBlocks, targetLAC int64
 	cmd := &cobra.Command{
 		Use:   "inspect <logName> <segmentId>",
 		Short: "Walk a segment's blocks on every replica and report what is wrong where",
@@ -34,6 +36,16 @@ func newSegmentInspectCommand() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if (bucket == "") != (rootPath == "") {
 				return wperrors.NewUsageError("--bucket and --root-path must be provided together")
+			}
+			if cmd.Flags().Changed("target-lac") {
+				switch {
+				case targetLAC < -1 || fromBlock != 0:
+					return wperrors.NewUsageError("--target-lac requires a target of at least -1 and a walk from block 0")
+				case maxBlocks < 0:
+					return wperrors.NewUsageError("--target-lac requires a non-negative --max-blocks")
+				case bucket == "":
+					return wperrors.NewUsageError("--target-lac requires --bucket and --root-path")
+				}
 			}
 			segmentID, parseErr := strconv.ParseInt(args[1], 10, 64)
 			if parseErr != nil {
@@ -56,10 +68,11 @@ func newSegmentInspectCommand() *cobra.Command {
 		},
 	}
 	flags.register(cmd)
+	cmd.Flags().Int64Var(&targetLAC, "target-lac", -1, "Compare service replica footers and verified local prefixes with an OpenWriter target (requires --bucket and --root-path, read-only)")
 	cmd.Flags().StringVar(&bucket, "bucket", "", "Storage bucket; pair with --root-path (otherwise discovered on each node)")
 	cmd.Flags().StringVar(&rootPath, "root-path", "", "Storage instance root path; pair with --bucket")
 	cmd.Flags().Int64Var(&fromBlock, "from-block", 0, "First block to walk (default: the start of the segment)")
-	cmd.Flags().Int64Var(&maxBlocks, "max-blocks", 0, "Stop after this many blocks per node (default: the node's own bound)")
+	cmd.Flags().Int64Var(&maxBlocks, "max-blocks", 0, "Limit blocks per node (default: one server page, or all pages with --target-lac)")
 	return cmd
 }
 
@@ -92,6 +105,7 @@ type inspectBlock struct {
 
 // inspectNode is one replica's survey, or the reason it has none.
 type inspectNode struct {
+	dataLogBytes int64          // Check for changes between pages of the same local file.
 	Node         string         `json:"node"`
 	NodeID       string         `json:"node_id,omitempty"`
 	State        string         `json:"state"`
@@ -131,8 +145,28 @@ func runSegmentInspect(cmd *cobra.Command, cli *clientv3.Client, kb *meta.KeyBui
 		))
 	}
 
-	results := inspectEachNode(ac, members, quorum, logMeta.LogId, segmentID, fromBlock, maxBlocks, location...)
-	findings, damaged := readInspectFindings(results, fromBlock)
+	checkTarget := cmd.Flags().Changed("target-lac")
+	req := inspectRequest{
+		logID: logMeta.LogId, segmentID: segmentID, fromBlock: fromBlock, maxBlocks: maxBlocks,
+		checkTarget: checkTarget,
+	}
+	if len(location) > 0 {
+		req.location = location[0]
+	}
+	results := inspectEachNode(ac, members, quorum, req)
+	var findings []string
+	var findingErr error
+	var target int64
+	if checkTarget {
+		var err error
+		target, err = cmd.Flags().GetInt64("target-lac")
+		if err != nil {
+			return err
+		}
+		findings, findingErr = inspectCompletion(results, int(quorum.Aq), target)
+	} else {
+		findings, findingErr = readInspectFindings(results, fromBlock)
+	}
 
 	w := cmd.OutOrStdout()
 	if renderedOutput() {
@@ -140,6 +174,10 @@ func runSegmentInspect(cmd *cobra.Command, cli *clientv3.Client, kb *meta.KeyBui
 			"log_name": logName, "log_id": logMeta.LogId, "segment_id": segmentID,
 			"state": segMeta.State.String(), "from_block": fromBlock,
 			"nodes": results, "findings": findings,
+		}
+		if checkTarget {
+			payload["target_lac"] = target
+			payload["ack_quorum"] = quorum.Aq
 		}
 		var renderErr error
 		if Globals.Output == "yaml" {
@@ -150,7 +188,7 @@ func runSegmentInspect(cmd *cobra.Command, cli *clientv3.Client, kb *meta.KeyBui
 		if renderErr != nil {
 			return renderErr
 		}
-		return damaged
+		return findingErr
 	}
 
 	fmt.Fprintf(w, "Segment %d of log %s — state %s, quorum %d (es %d, wq %d, aq %d), from block %d\n\n",
@@ -196,69 +234,176 @@ func runSegmentInspect(cmd *cobra.Command, cli *clientv3.Client, kb *meta.KeyBui
 	for _, line := range findings {
 		fmt.Fprintf(w, "%s\n", line)
 	}
-	return damaged
+	return findingErr
+}
+
+type inspectRequest struct {
+	logID, segmentID     int64
+	fromBlock, maxBlocks int64
+	location             scanLocation
+	checkTarget          bool
 }
 
 // inspectEachNode asks each node the segment's quorum names to walk its own copy.
-func inspectEachNode(ac *client.Client, members *client.Memberlist, quorum *proto.QuorumInfo,
-	logID, segmentID, fromBlock, maxBlocks int64, location ...scanLocation,
-) []inspectNode {
+func inspectEachNode(ac *client.Client, members *client.Memberlist, quorum *proto.QuorumInfo, req inspectRequest) []inspectNode {
 	results := make([]inspectNode, 0, len(quorum.Nodes))
+	seen := make(map[string]bool)
 	for _, addr := range quorum.Nodes {
-		n := inspectNode{Node: addr, State: posUnreachable, TotalBlocks: -1}
 		member, found := ac.QuorumMember(members, addr)
 		if !found {
-			n.State = posUnknownNode
-			results = append(results, n)
+			results = append(results, inspectNode{Node: addr, State: posUnknownNode, TotalBlocks: -1})
 			continue
 		}
-		n.NodeID = member.ID
-
-		path := fmt.Sprintf("/admin/logstore/segment/inspect?log_id=%d&segment_id=%d&from_block=%d",
-			logID, segmentID, fromBlock)
-		if len(location) > 0 && location[0].bucket != "" {
-			path += "&bucket_name=" + url.QueryEscape(location[0].bucket) + "&root_path=" + url.QueryEscape(location[0].rootPath)
-		}
-		if maxBlocks > 0 {
-			path += fmt.Sprintf("&max_blocks=%d", maxBlocks)
-		}
-		body, status, err := fetchAdminJSONWithStatus(ac.PeerAdminURL(member), path)
-		switch {
-		case err != nil:
-			n.State, n.Detail = posUnreachable, err.Error()
-			results = append(results, n)
-			continue
-		case status != 200:
-			n.State, n.Detail = probeStateCannotAnswer, adminErrorText(body, status)
-			results = append(results, n)
+		adminURL := ac.PeerAdminURL(member)
+		// Host mappings and the default admin port can map several members to one origin.
+		origin := strings.ToLower(strings.TrimSuffix(adminURL, "/"))
+		if req.checkTarget && seen[origin] {
+			results = append(results, inspectNode{Node: addr, NodeID: member.ID, State: posBadResponse, TotalBlocks: -1, Detail: "shared admin endpoint, use a separate mapping for each replica"})
 			continue
 		}
-		var resp struct {
-			Source string `json:"source"`
-			Survey struct {
-				Blocks           []inspectBlock `json:"blocks"`
-				Sealed           bool           `json:"sealed"`
-				TotalBlocksKnown int32          `json:"total_blocks_known"`
-				IndexUsable      bool           `json:"index_usable"`
-				LAC              int64          `json:"lac"`
-				StoppedEarly     bool           `json:"stopped_early"`
-				StopReason       string         `json:"stop_reason"`
-				StopOffset       int64          `json:"stop_offset"`
-			} `json:"survey"`
-		}
-		if jsonErr := json.Unmarshal(body, &resp); jsonErr != nil {
-			n.State = posBadResponse
-			results = append(results, n)
-			continue
-		}
-		n.State, n.Source = posOK, resp.Source
-		n.Blocks, n.Sealed, n.TotalBlocks = resp.Survey.Blocks, resp.Survey.Sealed, resp.Survey.TotalBlocksKnown
-		n.StoppedEarly, n.StopReason = resp.Survey.StoppedEarly, resp.Survey.StopReason
-		n.StopOffset = resp.Survey.StopOffset
-		n.IndexUsable, n.LAC = resp.Survey.IndexUsable, resp.Survey.LAC
+		seen[origin] = true
+		n := req.readReplica(adminURL, member)
+		n.Node, n.NodeID = addr, member.ID
 		results = append(results, n)
 	}
 	return results
+}
+
+// Target inspection needs one continuous survey from block zero. The server
+// caps each page independently of the caller's total budget for this replica.
+func (req inspectRequest) readReplica(adminURL string, member client.Member) inspectNode {
+	if !req.checkTarget {
+		return req.readPage(adminURL, member)
+	}
+	started := time.Now()
+	budget := req.maxBlocks
+	req.maxBlocks = scanMaxBlocks
+	if budget > 0 {
+		req.maxBlocks = min(req.maxBlocks, budget)
+	}
+	n := req.readPage(adminURL, member)
+	for n.answered() && n.Source == "local_staged" && n.StopReason == surveyStopBound {
+		next := int64(len(n.Blocks))
+		if next <= req.fromBlock || n.Blocks[next-1].Number != next-1 {
+			n.State, n.Detail = posBadResponse, "block survey did not advance continuously"
+			break
+		}
+		if budget > 0 {
+			if next >= budget {
+				break
+			}
+			req.maxBlocks = min(scanMaxBlocks, budget-next)
+		}
+		if Globals.Timeout > 0 && time.Since(started) >= Globals.Timeout {
+			n.Detail = "survey exceeded the time budget, increase --timeout"
+			break
+		}
+		req.fromBlock = next
+		page := req.readPage(adminURL, member)
+		if !page.answered() {
+			return page
+		}
+		if page.Source != n.Source || page.Sealed != n.Sealed || page.LAC != n.LAC ||
+			page.IndexUsable != n.IndexUsable || page.TotalBlocks != n.TotalBlocks || page.dataLogBytes != n.dataLogBytes {
+			n.State, n.Detail = posBadResponse, "local file or footer changed during inspection"
+			break
+		}
+		if len(page.Blocks) == 0 || page.Blocks[0].Number != next {
+			n.State, n.Detail = posBadResponse, "missing or repeated block survey page"
+			break
+		}
+		n.Blocks = append(n.Blocks, page.Blocks...)
+		n.StoppedEarly, n.StopReason, n.StopOffset = page.StoppedEarly, page.StopReason, page.StopOffset
+	}
+	return n
+}
+
+func (req inspectRequest) readPage(adminURL string, member client.Member) inspectNode {
+	n := inspectNode{TotalBlocks: -1}
+	path := fmt.Sprintf("/admin/logstore/segment/inspect?log_id=%d&segment_id=%d&from_block=%d", req.logID, req.segmentID, req.fromBlock)
+	if req.location.bucket != "" {
+		path += "&bucket_name=" + url.QueryEscape(req.location.bucket) + "&root_path=" + url.QueryEscape(req.location.rootPath)
+	}
+	if req.maxBlocks > 0 {
+		path += fmt.Sprintf("&max_blocks=%d", req.maxBlocks)
+	}
+	body, status, err := fetchAdminJSONWithStatus(adminURL, path)
+	switch {
+	case err != nil:
+		n.State, n.Detail = posUnreachable, err.Error()
+		return n
+	case status != 200:
+		n.State, n.Detail = probeStateCannotAnswer, adminErrorText(body, status)
+		return n
+	}
+	var resp struct {
+		NodeID    string `json:"node_id"`
+		Bucket    string `json:"bucket_name"`
+		RootPath  string `json:"root_path"`
+		LogID     *int64 `json:"log_id"`
+		SegmentID *int64 `json:"segment_id"`
+		Source    string `json:"source"`
+		Local     struct {
+			DataLogBytes int64 `json:"data_log_bytes"`
+		} `json:"local"`
+		Survey struct {
+			Blocks           []inspectBlock `json:"blocks"`
+			Sealed           bool           `json:"sealed"`
+			TotalBlocksKnown int32          `json:"total_blocks_known"`
+			IndexUsable      bool           `json:"index_usable"`
+			LAC              *int64         `json:"lac"`
+			StoppedEarly     bool           `json:"stopped_early"`
+			StopReason       string         `json:"stop_reason"`
+			StopOffset       int64          `json:"stop_offset"`
+		} `json:"survey"`
+	}
+	if jsonErr := json.Unmarshal(body, &resp); jsonErr != nil || (resp.Survey.Sealed && resp.Survey.LAC == nil) {
+		n.State = posBadResponse
+		return n
+	}
+	if req.checkTarget {
+		if resp.Bucket != req.location.bucket || resp.RootPath != req.location.rootPath ||
+			resp.LogID == nil || *resp.LogID != req.logID || resp.SegmentID == nil || *resp.SegmentID != req.segmentID {
+			n.State, n.Detail = posBadResponse, "survey does not identify the requested storage instance, log and segment"
+			return n
+		}
+		if req.maxBlocks > 0 && int64(len(resp.Survey.Blocks)) > req.maxBlocks {
+			n.State, n.Detail = posBadResponse, "survey exceeded the requested block limit"
+			return n
+		}
+		if !matchesInspectMember(adminURL, member, resp.NodeID) {
+			n.State, n.Detail = posBadResponse, "survey does not identify the expected quorum member"
+			return n
+		}
+	}
+	n.dataLogBytes = resp.Local.DataLogBytes
+	n.State, n.Source = posOK, resp.Source
+	n.Blocks, n.Sealed, n.TotalBlocks = resp.Survey.Blocks, resp.Survey.Sealed, resp.Survey.TotalBlocksKnown
+	n.StoppedEarly, n.StopReason = resp.Survey.StoppedEarly, resp.Survey.StopReason
+	n.StopOffset = resp.Survey.StopOffset
+	n.IndexUsable = resp.Survey.IndexUsable
+	if resp.Survey.LAC != nil {
+		n.LAC = *resp.Survey.LAC
+	}
+	return n
+}
+
+// The service normally reports the gRPC listener in node_id. A wildcard bind
+// address is shared by many pods, so verify the member ID at the same endpoint.
+func matchesInspectMember(adminURL string, member client.Member, reported string) bool {
+	if reported == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(reported)
+	if err != nil || !net.ParseIP(host).IsUnspecified() {
+		return reported == member.ServiceAddr || reported == member.ID
+	}
+	if member.ID == "" {
+		return false
+	}
+	body, err := fetchAdminJSON(adminURL, "/admin/node/status")
+	var status nodeStatusDTO
+	return err == nil && json.Unmarshal(body, &status) == nil && status.Address == reported && status.NodeID == member.ID
 }
 
 // entryRange is an inclusive range of entry ids. Replicas are compared by these rather than by
@@ -584,4 +729,80 @@ func inspectLabel(n inspectNode) string {
 		return n.NodeID
 	}
 	return n.Node
+}
+
+// inspectCompletion compares one recorded Fence decision with each local
+// file separately. A union of partial copies cannot serve a single Complete.
+// No live RPC or metadata transition can be inferred from this snapshot.
+func inspectCompletion(nodes []inspectNode, aq int, target int64) ([]string, error) {
+	var matching, covering, unknown int
+	conflict := false
+	seen := make(map[string]bool)
+	findings := []string{fmt.Sprintf("OpenWriter target LAC %d, required finalizations %d.", target, aq)}
+	for _, n := range nodes {
+		label := inspectLabel(n)
+		if !n.answered() || n.Source != "local_staged" || n.StopReason == surveyStopNoBlocks || seen[label] {
+			unknown++
+			findings = append(findings, fmt.Sprintf("%s has no independent local survey (%s, %s). Check membership, reachability and the original volume.", label, n.State, n.Source))
+			continue
+		}
+		seen[label] = true
+		footer := "no readable footer"
+		if n.Sealed {
+			footer = fmt.Sprintf("footer LAC %d", n.LAC)
+			if n.LAC != target {
+				conflict = true
+				findings = append(findings, fmt.Sprintf("%s has a conflicting %s for target %d.", label, footer, target))
+				continue
+			}
+		}
+		tail, ok := verifiedLocalTail(n)
+		if !ok {
+			unknown++
+			findings = append(findings, fmt.Sprintf("%s has %s and an incomplete or inconsistent survey. Check the index, block bounds and checksums.", label, footer))
+			continue
+		}
+		evidence := fmt.Sprintf("%s has %s and verified local tail %d.", label, footer, tail)
+		if n.Sealed {
+			matching++
+			if tail >= target {
+				covering++
+				evidence += " This copy covers the target."
+			}
+		} else if tail >= target {
+			evidence += " The data is a candidate for same-target completion."
+		}
+		findings = append(findings, evidence)
+	}
+	findings = append(findings, fmt.Sprintf("Matching finalizations %d, covering copies %d, unknown surveys %d.", matching, covering, unknown))
+	switch {
+	case conflict:
+		return findings, wperrors.NewRedFindingError("conflicting footer LAC, preserve the files and escalate before reopening")
+	case aq < 1 || matching < aq:
+		return findings, wperrors.NewYellowFindingError("insufficient evidence of a finalized quorum, check the original replicas")
+	case covering == 0:
+		return findings, wperrors.NewYellowFindingError("no covering finalized copy verified, restore access to the original replica or a verified backup")
+	case unknown > 0:
+		return findings, wperrors.NewYellowFindingError("partial survey, inspect the remaining replicas before drawing conclusions")
+	default:
+		return findings, nil
+	}
+}
+
+// Check the complete local prefix from entry zero. A valid checksum alone
+// cannot establish that the blocks are consecutive or contain every record.
+func verifiedLocalTail(n inspectNode) (int64, bool) {
+	if n.StoppedEarly || n.StopReason != surveyStopEnd || (n.Sealed && (!n.IndexUsable || int(n.TotalBlocks) != len(n.Blocks))) {
+		return -1, false
+	}
+	tail := int64(-1)
+	for i, b := range n.Blocks {
+		if b.Number != int64(i) || b.Status != blockStatusOK || b.FirstEntryID != tail+1 ||
+			b.LastEntryID < b.FirstEntryID || b.LastGoodEntryID != b.LastEntryID ||
+			int64(b.RecordsOK) != b.LastEntryID-b.FirstEntryID+1 {
+			return -1, false
+		}
+		tail = b.LastEntryID
+	}
+	return tail, true
 }

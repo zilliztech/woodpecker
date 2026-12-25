@@ -98,6 +98,82 @@ func TestStagedStorageService_CompactedCleanup_MultiNodeReclaimAllowsDecommissio
 	})
 }
 
+func TestStagedStorageService_CompactedCleanup_TruncateBeforeCompaction(t *testing.T) {
+	cfg := compactedCleanupE2EConfig(t)
+	cfg.Woodpecker.Logstore.RetentionPolicy.TTL = 3600
+	// Only the auditor's push can reclaim these files during the test.
+	cfg.Woodpecker.Logstore.MaintenanceStrategy.ReconcileMinDataLogAge = config.NewDurationSecondsFromInt(3600)
+	cfg.Woodpecker.Client.SegmentRollingPolicy.MaxSize = 1
+	cluster, cfg, _, seeds := utils.StartMiniClusterWithCfg(t, 3, t.TempDir(), cfg)
+	defer cluster.StopMultiNodeCluster(t)
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	// Keep the setup writer's auditor out of the race. The first maintenance
+	// pass must see a Completed segment already behind the truncation point.
+	setupCfg := *cfg
+	setupCfg.Woodpecker.Client.Auditor.MaxInterval = config.NewDurationSecondsFromInt(3600)
+	setup := newCorruptionClient(t, ctx, &setupCfg, seeds)
+	name := fmt.Sprintf("truncate-before-compaction-%d", time.Now().UnixNano())
+	require.NoError(t, setup.CreateLog(ctx, name))
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 20*time.Second)
+		defer stop()
+		_, _ = setup.DeleteLogSync(cleanup, name)
+	}()
+	initial, err := setup.OpenLog(ctx, name)
+	require.NoError(t, err)
+	writer, err := initial.OpenLogWriter(ctx)
+	require.NoError(t, err)
+	defer writer.Close(context.Background())
+	first := writer.Write(ctx, &log.WriteMessage{Payload: []byte("retained")})
+	require.NoError(t, first.Err)
+	segID := first.LogMessageId.SegmentId
+	quorum, err := initial.GetCurrentWritableSegmentHandle(ctx).GetQuorumInfo(ctx)
+	require.NoError(t, err)
+	nodes := compactedCleanupQuorumNodeIndexes(t, cluster, quorum.Nodes)
+	require.Len(t, nodes, 3)
+	next := writer.Write(ctx, &log.WriteMessage{Payload: []byte("frontier")})
+	require.NoError(t, next.Err)
+	require.Greater(t, next.LogMessageId.SegmentId, segID)
+	require.NoError(t, writer.Close(ctx))
+
+	client := newCorruptionClient(t, ctx, cfg, seeds)
+	handle, err := client.OpenLog(ctx, name)
+	require.NoError(t, err)
+	defer handle.Close(context.Background())
+	requireCompactedCleanupSegmentState(t, ctx, handle, segID, proto.SegmentState_Completed, 10*time.Second)
+	requireCompactedCleanupEventually(t, 10*time.Second, 100*time.Millisecond, func() (bool, string) {
+		return compactedCleanupAllDataLogsPresent(cluster, cfg, nodes, handle.GetId(), segID)
+	})
+	reader, err := handle.OpenLogReader(ctx, first.LogMessageId, "retained")
+	require.NoError(t, err)
+	defer reader.Close(context.Background())
+	require.NoError(t, handle.Truncate(ctx, next.LogMessageId))
+	frontier, err := handle.GetTruncatedRecordId(ctx)
+	require.NoError(t, err)
+	require.Equal(t, next.LogMessageId, frontier)
+	require.NoError(t, handle.CheckAndSetSegmentTruncatedIfNeed(ctx))
+	before, err := handle.GetMetadataProvider().GetSegmentMetadata(ctx, name, segID)
+	require.NoError(t, err)
+	require.Equal(t, proto.SegmentState_Completed, before.Metadata.State)
+
+	maintenance, err := handle.OpenLogWriter(ctx)
+	require.NoError(t, err)
+	defer maintenance.Close(context.Background())
+	requireCompactedCleanupSegmentState(t, ctx, handle, segID, proto.SegmentState_Sealed, 20*time.Second)
+	requireCompactedCleanupEventually(t, 20*time.Second, 200*time.Millisecond, func() (bool, string) {
+		return compactedCleanupAllQuorumReclaimed(cluster, cfg, nodes, handle.GetId(), segID)
+	})
+	after, err := handle.GetMetadataProvider().GetSegmentMetadata(ctx, name, segID)
+	require.NoError(t, err)
+	require.Equal(t, proto.SegmentState_Sealed, after.Metadata.State)
+	msg, err := readEntry(ctx, reader)
+	require.NoError(t, err)
+	require.Equal(t, first.LogMessageId, msg.Id)
+	require.Equal(t, []byte("retained"), msg.Payload)
+}
+
 func TestStagedStorageService_CompactedCleanup_ReconcileReclaimsUnnotifiedSegmentAfterRestart(t *testing.T) {
 	rootPath := t.TempDir()
 	cfg := compactedCleanupE2EConfig(t)

@@ -643,11 +643,16 @@ func (s *Server) GetBatchEntriesAdv(ctx context.Context, request *proto.GetBatch
 }
 
 func (s *Server) FenceSegment(ctx context.Context, request *proto.FenceSegmentRequest) (*proto.FenceSegmentResponse, error) {
-	lastId, err := s.logStore.FenceSegment(ctx, request.BucketName, request.RootPath, request.LogId, request.SegmentId)
+	result, err := s.logStore.FenceSegment(ctx, request.BucketName, request.RootPath, request.LogId, request.SegmentId)
 	if err != nil {
 		return &proto.FenceSegmentResponse{Status: werr.Status(err)}, nil
 	}
-	return &proto.FenceSegmentResponse{Status: werr.Success(), LastEntryId: lastId}, nil
+	return &proto.FenceSegmentResponse{
+		Status:       werr.Success(),
+		LastEntryId:  result.LastEntryID,
+		DurableFence: &result.Durable,
+		FinalizedLac: result.FinalizedLAC,
+	}, nil
 }
 
 func (s *Server) CompleteSegment(ctx context.Context, request *proto.CompleteSegmentRequest) (*proto.CompleteSegmentResponse, error) {

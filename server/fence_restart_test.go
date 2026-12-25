@@ -79,6 +79,22 @@ func startFenceRestartNode(t *testing.T, root string) (proto.LogStoreClient, fun
 	return proto.NewLogStoreClient(conn), stop
 }
 
+func appendFenceRestartEntry(t *testing.T, ctx context.Context, cli proto.LogStoreClient, segmentID int64, payload string) *proto.AddEntryResponse {
+	t.Helper()
+	stream, err := cli.AddEntry(ctx, &proto.AddEntryRequest{
+		BucketName: "bucket", RootPath: "root", LogId: 1,
+		Entry: &proto.LogEntry{SegId: segmentID, EntryId: 0, Values: []byte(payload)},
+	})
+	require.NoError(t, err)
+	response, err := stream.Recv()
+	require.NoError(t, err)
+	if response.State == proto.AddEntryState_Buffered {
+		response, err = stream.Recv()
+		require.NoError(t, err)
+	}
+	return response
+}
+
 func TestServiceFenceRestartBeforeFinalizeRejectsStaleQuorumWrite(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -87,21 +103,6 @@ func TestServiceFenceRestartBeforeFinalizeRejectsStaleQuorumWrite(t *testing.T) 
 	b, _ := startFenceRestartNode(t, rootB)
 	c, _ := startFenceRestartNode(t, rootC)
 	const bucket, root = "bucket", "root"
-	appendEntry := func(cli proto.LogStoreClient, segmentID int64, payload string) *proto.AddEntryResponse {
-		t.Helper()
-		stream, err := cli.AddEntry(ctx, &proto.AddEntryRequest{
-			BucketName: bucket, RootPath: root, LogId: 1,
-			Entry: &proto.LogEntry{SegId: segmentID, EntryId: 0, Values: []byte(payload)},
-		})
-		require.NoError(t, err)
-		response, err := stream.Recv()
-		require.NoError(t, err)
-		if response.State == proto.AddEntryState_Buffered {
-			response, err = stream.Recv()
-			require.NoError(t, err)
-		}
-		return response
-	}
 	fence := func(cli proto.LogStoreClient, segmentID int64) int64 {
 		t.Helper()
 		response, err := cli.FenceSegment(ctx, &proto.FenceSegmentRequest{
@@ -122,7 +123,7 @@ func TestServiceFenceRestartBeforeFinalizeRejectsStaleQuorumWrite(t *testing.T) 
 
 	// A previous acknowledged entry must remain readable across the same restart.
 	for _, cli := range []proto.LogStoreClient{a, b, c} {
-		response := appendEntry(cli, 0, "previously-acknowledged")
+		response := appendFenceRestartEntry(t, ctx, cli, 0, "previously-acknowledged")
 		require.Equal(t, proto.AddEntryState_Synced, response.State)
 		require.EqualValues(t, 0, fence(cli, 0))
 		complete(cli, 0, 0)
@@ -130,7 +131,7 @@ func TestServiceFenceRestartBeforeFinalizeRejectsStaleQuorumWrite(t *testing.T) 
 
 	// The old writer has only C's durable answer for entry 0 in segment 1.
 	// C is not contacted by the recovery coordinator from this point on.
-	response := appendEntry(c, 1, "unconfirmed-tail")
+	response := appendFenceRestartEntry(t, ctx, c, 1, "unconfirmed-tail")
 	require.Equal(t, proto.AddEntryState_Synced, response.State)
 	const durableAnswers = 1
 	require.EqualValues(t, -1, fence(a, 1))
@@ -146,7 +147,7 @@ func TestServiceFenceRestartBeforeFinalizeRejectsStaleQuorumWrite(t *testing.T) 
 	a, _ = startFenceRestartNode(t, rootA)
 	lateAnswers := 0
 	for _, cli := range []proto.LogStoreClient{a, b} {
-		response := appendEntry(cli, 1, "unconfirmed-tail")
+		response := appendFenceRestartEntry(t, ctx, cli, 1, "unconfirmed-tail")
 		if response.State == proto.AddEntryState_Synced {
 			lateAnswers++
 		}
@@ -170,5 +171,49 @@ func TestServiceFenceRestartBeforeFinalizeRejectsStaleQuorumWrite(t *testing.T) 
 		})
 		require.NoError(t, err)
 		require.ErrorIs(t, werr.Error(empty.Status), werr.ErrFileReaderEndOfFile)
+	}
+}
+
+// A replica can be ahead of the finalized boundary or missing the last entry.
+// Neither case changes its physical tail, including after restart.
+func TestServiceFenceReportsFinalizedLACAfterRestart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	cli, stop := startFenceRestartNode(t, dir)
+	const bucket, root = "bucket", "root"
+	fence := func(seg, tail int64) *proto.FenceSegmentResponse {
+		t.Helper()
+		resp, err := cli.FenceSegment(ctx, &proto.FenceSegmentRequest{
+			BucketName: bucket, RootPath: root, LogId: 1, SegmentId: seg,
+		})
+		require.NoError(t, err)
+		require.NoError(t, werr.Error(resp.Status))
+		require.True(t, resp.GetDurableFence())
+		require.Equal(t, tail, resp.LastEntryId)
+		return resp
+	}
+
+	// Only segment 0 received entry 0. Finalize it at -1, and the empty
+	// segment 1 at 0, as decided by their respective quorums.
+	ack := appendFenceRestartEntry(t, ctx, cli, 0, "tail")
+	require.Equal(t, proto.AddEntryState_Synced, ack.State)
+
+	cases := []struct{ seg, tail, target int64 }{{0, 0, -1}, {1, -1, 0}}
+	for _, tc := range cases {
+		require.Nil(t, fence(tc.seg, tc.tail).FinalizedLac)
+		resp, err := cli.CompleteSegment(ctx, &proto.CompleteSegmentRequest{
+			BucketName: bucket, RootPath: root, LogId: 1, SegmentId: tc.seg, LastAddConfirmed: tc.target,
+		})
+		require.NoError(t, err)
+		require.NoError(t, werr.Error(resp.Status))
+		require.Equal(t, tc.tail, resp.LastEntryId)
+		require.Equal(t, &tc.target, fence(tc.seg, tc.tail).FinalizedLac)
+	}
+
+	stop()
+	cli, _ = startFenceRestartNode(t, dir)
+	for _, tc := range cases {
+		require.Equal(t, &tc.target, fence(tc.seg, tc.tail).FinalizedLac)
 	}
 }

@@ -1352,8 +1352,15 @@ func (w *StagedFileWriter) Close(ctx context.Context) error {
 	return nil
 }
 
-// Fence marks the writer as fenced
-func (w *StagedFileWriter) Fence(ctx context.Context) (_ int64, retErr error) {
+// Fence implements storage.Writer.
+func (w *StagedFileWriter) Fence(ctx context.Context) (int64, error) {
+	result, err := w.FenceWithResult(ctx)
+	return result.LastEntryID, err
+}
+
+// FenceWithResult snapshots the footer under the same lock as Finalize.
+// A successful fence survives restarts via the marker or a compacted tombstone.
+func (w *StagedFileWriter) FenceWithResult(ctx context.Context) (_ storage.FenceResult, retErr error) {
 	ctx, sp := logger.NewIntentCtxWithParent(ctx, WriterScope, "Fence")
 	defer sp.End()
 	startTime := time.Now()
@@ -1370,6 +1377,23 @@ func (w *StagedFileWriter) Fence(ctx context.Context) (_ int64, retErr error) {
 	// setting fenced so it includes any append already past its second check.
 	w.finalizeMu.Lock()
 	defer w.finalizeMu.Unlock()
+	last, err := w.fenceLocked(ctx)
+	result := storage.FenceResult{LastEntryID: last}
+	if err != nil {
+		return result, err
+	}
+	if w.finalized.Load() {
+		if w.recoveredFooter == nil {
+			return result, werr.ErrInvalidLACAlignment.WithCauseErrMsg("finalized writer has no footer")
+		}
+		lac := w.recoveredFooter.LAC
+		result.FinalizedLAC = &lac
+	}
+	result.Durable = true
+	return result, nil
+}
+
+func (w *StagedFileWriter) fenceLocked(ctx context.Context) (int64, error) {
 	w.fenced.Store(true)
 
 	if w.compacted.Load() {
@@ -1427,7 +1451,7 @@ func (w *StagedFileWriter) Compact(ctx context.Context, expectedLastEntryId int6
 		)
 	}
 
-	if totalSize, handled, err := w.compactRemoteFooterIfPresent(ctx, expectedLastEntryId); handled {
+	if totalSize, handled, err := w.checkRemoteCompactedFooter(ctx, expectedLastEntryId); handled {
 		return totalSize, err
 	}
 
@@ -1459,6 +1483,10 @@ func (w *StagedFileWriter) Compact(ctx context.Context, expectedLastEntryId int6
 		return -1, err
 	}
 
+	if totalSize, handled, err := w.trimCompactionTail(ctx, int64(len(newBlockIndexes)), expectedLastEntryId); handled {
+		return totalSize, err
+	}
+
 	// Create footer with compacted flag and the exact expected LAC, then upload.
 	footerSize, err := w.uploadCompactedFooter(ctx, newBlockIndexes, fileSizeAfterCompact, expectedLastEntryId)
 	if err != nil {
@@ -1485,7 +1513,7 @@ func (w *StagedFileWriter) Compact(ctx context.Context, expectedLastEntryId int6
 	return totalSize, nil
 }
 
-func (w *StagedFileWriter) compactRemoteFooterIfPresent(ctx context.Context, expectedLastEntryId int64) (int64, bool, error) {
+func (w *StagedFileWriter) checkRemoteCompactedFooter(ctx context.Context, expectedLastEntryId int64) (int64, bool, error) {
 	// The remote compacted footer is the shared commit point. It is idempotent
 	// success only when it exactly matches the caller-confirmed LAC.
 	existingFooter, footerObjSize, err := w.readRemoteFooter(ctx)
@@ -1510,6 +1538,41 @@ func (w *StagedFileWriter) compactRemoteFooterIfPresent(ctx context.Context, exp
 		zap.Int64("totalSize", totalSize),
 		zap.Int64("expectedLastEntryId", expectedLastEntryId))
 	return totalSize, true, nil
+}
+
+// Older direct readers probe consecutive merged keys past the footer. A shorter
+// retry must leave a gap at firstUnused before publication. Reclaim the rest of
+// the contiguous tail best effort, leaving anything beyond a gap to segment GC.
+// As in checkRemoteCompactedFooter, handled means the caller must return.
+func (w *StagedFileWriter) trimCompactionTail(ctx context.Context, firstUnused, expectedLastEntryId int64) (int64, bool, error) {
+	for id := firstUnused; ; id++ {
+		if err := ctx.Err(); err != nil {
+			return -1, true, err
+		}
+		key := w.getCompactedBlockKey(id)
+		size, _, err := w.storageCli.StatObject(ctx, w.bucket, key, w.logNs, w.logIdStr)
+		if err == nil {
+			// Another attempt may have published while we uploaded. Check before
+			// each deletion. This does not fence a concurrent publisher.
+			if totalSize, handled, err := w.checkRemoteCompactedFooter(ctx, expectedLastEntryId); handled {
+				return totalSize, true, err
+			}
+			err = w.storageCli.RemoveObject(ctx, w.bucket, key, w.logNs, w.logIdStr)
+		}
+		if err != nil {
+			if w.storageCli.IsObjectNotExistsError(err) {
+				break
+			}
+			if id == firstUnused || ctx.Err() != nil {
+				return -1, true, fmt.Errorf("trim merged block %s before footer publication: %w", key, err)
+			}
+			logger.Ctx(ctx).Warn("leaving remaining merged blocks to segment GC", zap.String("objectKey", key), zap.Error(err))
+			break
+		}
+		metrics.WpObjectStorageStoredBytes.WithLabelValues(metrics.NodeID, w.logNs, w.logIdStr).Sub(float64(size))
+		metrics.WpObjectStorageStoredObjects.WithLabelValues(metrics.NodeID, w.logNs, w.logIdStr).Dec()
+	}
+	return 0, false, nil
 }
 
 func (w *StagedFileWriter) requireFinalizedForCompact(ctx context.Context) error {
@@ -1546,6 +1609,9 @@ func (w *StagedFileWriter) compactEmptyFinalizedSegment(ctx context.Context, exp
 		return -1, werr.ErrInvalidLACAlignment.WithCauseErrMsg(
 			fmt.Sprintf("empty local segment footer LAC %d != expected -1", lac),
 		)
+	}
+	if totalSize, handled, err := w.trimCompactionTail(ctx, 0, expectedLastEntryId); handled {
+		return totalSize, err
 	}
 	logger.Ctx(ctx).Info("no blocks to compact; uploading an empty compacted footer",
 		zap.String("segmentFilePath", w.segmentFilePath))

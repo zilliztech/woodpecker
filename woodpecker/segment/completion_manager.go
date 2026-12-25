@@ -107,8 +107,8 @@ func (cm *completionManager) executeWithRetry(ctx context.Context) error {
 	var quorumInfo *proto.QuorumInfo
 	var targetLAC int64 = -1
 
-	// Phase 1 (no lock): establish one authoritative target LAC. Fence may be
-	// retried, but once it succeeds the target is frozen for all Complete retries.
+	// Phase 1 (no lock): fence and establish the target. Service segments
+	// persist it while Active so recovery uses the same target after a restart.
 	prepareErr := retry.Do(ctx, func() error {
 		var err error
 		quorumInfo, targetLAC, err = s.prepareComplete(ctx)
@@ -127,7 +127,7 @@ func (cm *completionManager) executeWithRetry(ctx context.Context) error {
 	}
 
 	// Phase 3 (with lock): close writing, schedule callbacks, stop I/O and update metadata.
-	// Reaching this point proves Aq replicas finalized at targetLAC.
+	// Aq replicas finalized and at least one reported a local tail covering targetLAC.
 	s.Lock()
 	defer s.Unlock()
 	closeErr := s.doCloseWritingAndUpdateMetaIfNecessaryUnsafe(ctx, targetLAC)
@@ -153,10 +153,13 @@ func (cm *completionManager) failAndCloseWithoutMeta(ctx context.Context, target
 		zap.Error(completionErr))
 	s.NotifyWriterInvalidation(ctx, fmt.Sprintf("segment:%d complete failed after retries", s.segmentId))
 
-	// Stop this local writer so it cannot accept more appends, but do not publish
-	// Completed metadata: fewer than Aq replicas finalized at targetLAC, so nothing
-	// establishes where the segment ends.
+	// Stop new appends and leave metadata Active. Completion could not
+	// establish both a finalized quorum and a covering replica.
 	s.Lock()
+	// A persisted target is a decision for future Complete retries, not an ACK.
+	if s.cfg.Woodpecker.Storage.IsStorageService() {
+		targetLAC = s.confirmedLAC()
+	}
 	s.doCloseWritingWithoutMetaUnsafe(ctx, targetLAC)
 	s.Unlock()
 	return completionErr

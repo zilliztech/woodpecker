@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -22,8 +23,11 @@ import (
 )
 
 var metaPatchFields = map[string]map[string]bool{
-	"log":     {"max_segment_roll_time_seconds": true, "max_segment_roll_size_bytes": true, "compaction_buffer_size_bytes": true, "max_compaction_file_count": true},
-	"segment": {"size": true, "createTime": true, "completionTime": true, "sealedTime": true, "lastEntryId": true, "state": true},
+	"log": {"max_segment_roll_time_seconds": true, "max_segment_roll_size_bytes": true, "compaction_buffer_size_bytes": true, "max_compaction_file_count": true},
+	"segment": {
+		"size": true, "createTime": true, "completionTime": true, "sealedTime": true,
+		"lastEntryId": true, "state": true, "completion_target_lac": true,
+	},
 }
 
 func patchMetaMessage(kind string, original pb.Message, patch []byte) (pb.Message, error) {
@@ -59,6 +63,11 @@ func patchMetaMessage(kind string, original pb.Message, patch []byte) (pb.Messag
 		if err := d.Decode(&raw); err != nil {
 			return nil, wperrors.NewUsageError(err.Error())
 		}
+		// Only an unquoted JSON null removes the pending decision. Both -1 and 0 pin a target.
+		if fd.Name() == "completion_target_lac" && string(raw) == "null" {
+			msg.ProtoReflect().Clear(fd)
+			continue
+		}
 		value := string(raw)
 		if len(raw) > 0 && raw[0] == '"' {
 			if err := json.Unmarshal(raw, &value); err != nil {
@@ -81,7 +90,7 @@ func patchMetaMessage(kind string, original pb.Message, patch []byte) (pb.Messag
 			continue
 		}
 		minimum := int64(0)
-		if kind == "segment" && fd.Name() == "lastEntryId" {
+		if kind == "segment" && (fd.Name() == "lastEntryId" || fd.Name() == "completion_target_lac") {
 			minimum = -1
 		}
 		v, err := strconv.ParseInt(value, 10, 64)
@@ -127,11 +136,16 @@ func newMetaPatchCommand(kind string) *cobra.Command {
 	var flags metaEtcdFlags
 	var opt metaPatchOptions
 	use, nargs := "patch <logName>", 1
+	description := "Patch log policy fields."
 	if kind == "segment" {
 		use = "patch <logName> <segmentId>"
 		nargs = 2
+		description = "Patch segment size, timestamps, lastEntryId or state. A patch cannot repair files. Truncated can enable cleanup.\n" +
+			"On Active segments, set completion_target_lac to an entry ID, -1 for empty, or null to clear. " +
+			"Lowering or clearing the target can discard acknowledged entries.\n"
 	}
-	c := &cobra.Command{Use: use, Short: "Preview a restricted metadata correction; use --apply for revision-checked writing", Long: "Patch policy/statistics/timestamps, segment lastEntryId and state. Identity, quorum and log truncation are protected. Segment state correction does not create compacted files or repair replica contents; Truncated can enable cleanup. Applying requires stopped writers/auditors, a revision, reason, and a new backup file.", Args: cobra.ExactArgs(nargs), RunE: func(cmd *cobra.Command, args []string) error {
+	description += "\nIdentity, quorum and log truncation are protected. Applying requires stopped writers/auditors, a revision, reason, and a new backup file."
+	c := &cobra.Command{Use: use, Short: "Preview a restricted metadata correction before applying it", Long: description, Args: cobra.ExactArgs(nargs), RunE: func(cmd *cobra.Command, args []string) error {
 		if err := validateMetaTarget(kind, args); err != nil {
 			return err
 		}
@@ -245,25 +259,27 @@ func runMetaPatch(cmd *cobra.Command, cli *clientv3.Client, kb *meta.KeyBuilder,
 	if err != nil {
 		return err
 	}
-	oldFields, newFields := map[string]json.RawMessage{}, map[string]json.RawMessage{}
+	oldFields, newFields := map[string]any{}, map[string]any{}
 	if err := json.Unmarshal(before.Metadata, &oldFields); err != nil {
 		return err
 	}
 	if err := json.Unmarshal(after.Metadata, &newFields); err != nil {
 		return err
 	}
+	// ProtoJSON omits absent optional fields. Show either missing side as null.
 	changes := map[string]any{}
 	for field, value := range newFields {
-		if !bytes.Equal(value, oldFields[field]) {
-			var oldValue, newValue any
-			if err := json.Unmarshal(oldFields[field], &oldValue); err != nil {
-				return err
-			}
-			if err := json.Unmarshal(value, &newValue); err != nil {
-				return err
-			}
-			changes[field] = map[string]any{"before": oldValue, "after": newValue}
+		if !reflect.DeepEqual(value, oldFields[field]) {
+			changes[field] = map[string]any{"before": oldFields[field], "after": value}
 		}
+	}
+	for field, value := range oldFields {
+		if _, ok := newFields[field]; !ok {
+			changes[field] = map[string]any{"before": value, "after": nil}
+		}
+	}
+	if _, changed := changes["completion_target_lac"]; changed {
+		warnings = append(warnings, "Verify replica data and finalized footers. Lowering or clearing completion_target_lac can discard acknowledged entries.")
 	}
 	preview := map[string]any{"applied": false, "before": before, "after": after, "changes": changes, "reason": opt.reason, "snapshot_revision": r.Header.Revision}
 	if len(warnings) > 0 {

@@ -54,6 +54,10 @@ jobs:
     uses: ./.github/workflows/integration-test-upgrade-service.yaml
     secrets: inherit
 
+  rolling-upgrade-service:
+    name: Rolling Upgrade Service
+    uses: ./.github/workflows/integration-test-rolling-upgrade-service.yaml
+
   component-test:
     name: Component Integration Test
     uses: ./.github/workflows/integration-test-components.yaml

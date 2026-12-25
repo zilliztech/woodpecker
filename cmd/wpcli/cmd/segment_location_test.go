@@ -30,7 +30,7 @@ func TestSegmentExplicitLocation(t *testing.T) {
 	ac := client.New(srv.URL, client.ClientOpts{Timeout: 2 * time.Second})
 	quorum := &proto.QuorumInfo{Nodes: []string{addr}}
 	location := scanLocation{"bucket with space", "tenant/root"}
-	inspected := inspectEachNode(ac, members, quorum, 1, 1, 0, 64, location)
+	inspected := inspectEachNode(ac, members, quorum, inspectRequest{logID: 1, segmentID: 1, maxBlocks: 64, location: location})
 	require.Len(t, inspected, 1)
 	require.Equal(t, posOK, inspected[0].State)
 	probed := probeEachNode(ac, members, quorum, 1, 1, 0, 64, location)
