@@ -38,6 +38,7 @@ import (
 	"github.com/zilliztech/woodpecker/proto"
 	"github.com/zilliztech/woodpecker/server/storage"
 	"github.com/zilliztech/woodpecker/server/storage/codec"
+	"github.com/zilliztech/woodpecker/server/storage/internal/readerindex"
 )
 
 var SegmentReaderScope = "LocalFileReader"
@@ -230,6 +231,7 @@ func (r *LocalFileReaderAdv) tryParseFooterAndIndexesIfExists(ctx context.Contex
 				zap.Error(err))
 			r.isIncompleteFile.Store(true)
 			r.footer = nil // reset footer since we can't parse indexes
+			r.blockIndexes = nil
 			return nil
 		}
 	}
@@ -321,46 +323,64 @@ func (r *LocalFileReaderAdv) ReadNextBatchAdv(ctx context.Context, opt storage.R
 			return nil, fmt.Errorf("try parse footer and indexes: %w", err)
 		}
 	}
+	batch, discoveredIndexes, readErr := r.readDataBlocksWithIndexes(ctx, opt, lastReadBatchInfo)
 
-	// hold read lock
+	if len(discoveredIndexes) > 0 {
+		r.mu.Lock()
+		if !r.closed.Load() && r.isIncompleteFile.Load() {
+			r.blockIndexes = readerindex.MergeSorted(r.blockIndexes, discoveredIndexes)
+		}
+		r.mu.Unlock()
+	}
+
+	return batch, readErr
+}
+
+// readDataBlocksWithIndexes collects temporary indexes only for incomplete files.
+func (r *LocalFileReaderAdv) readDataBlocksWithIndexes(ctx context.Context, opt storage.ReaderOpt, lastReadBatchInfo *proto.LastReadState) (*proto.BatchReadResult, []*codec.IndexRecord, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	// start read batch from a certain point - need to protect blockIndexes read
+	if r.closed.Load() {
+		return nil, nil, werr.ErrFileReaderAlreadyClosed
+	}
+
+	isIncompleteFile := r.isIncompleteFile.Load()
 	startBlockID := int64(0)
 	startBlockOffset := int64(0)
 	if lastReadBatchInfo != nil {
-		// Scenario 1: Subsequent reads with advanced options
-		// When we have lastReadBatchInfo, start from the block after the last read block
+		// A same-reader resume starts after the last block delivered.
 		startBlockID = int64(lastReadBatchInfo.LastBlockId + 1)
 		startBlockOffset = lastReadBatchInfo.BlockOffset + int64(lastReadBatchInfo.BlockSize)
 		logger.Ctx(ctx).Debug("using advOpt mode",
 			zap.Int64("lastBlockNumber", int64(lastReadBatchInfo.LastBlockId)),
 			zap.Int64("startBlockID", startBlockID),
 			zap.Int64("startBlockOffset", startBlockOffset))
-	} else if !r.isIncompleteFile.Load() {
-		// Scenario 2: First read with footer (completed file)
-		// When we have footer, find the block containing the start entry ID
-		foundStartBlock, err := codec.SearchBlock(r.blockIndexes, opt.StartEntryID)
+	} else {
+		blockID, offset, found, err := readerindex.StartPosition(r.blockIndexes, opt.StartEntryID, isIncompleteFile)
 		if err != nil {
-			logger.Ctx(ctx).Warn("search block failed", zap.String("filePath", r.filePath), zap.Int64("entryId", opt.StartEntryID), zap.Error(err))
-			return nil, err
+			logger.Ctx(ctx).Warn("search block failed",
+				zap.String("filePath", r.filePath),
+				zap.Int64("entryId", opt.StartEntryID),
+				zap.Error(err))
+			return nil, nil, err
 		}
-		if foundStartBlock != nil {
-			logger.Ctx(ctx).Debug("found block for entryId", zap.Int64("entryId", opt.StartEntryID), zap.Int32("blockID", foundStartBlock.BlockNumber))
-			startBlockID = int64(foundStartBlock.BlockNumber)
-			startBlockOffset = foundStartBlock.StartOffset
-		}
-		// No block found for entryId in this completed file
-		if foundStartBlock == nil {
+		if found {
+			startBlockID, startBlockOffset = blockID, offset
+			if !isIncompleteFile {
+				logger.Ctx(ctx).Debug("found block for entryId",
+					zap.Int64("entryId", opt.StartEntryID),
+					zap.Int64("blockID", blockID))
+			}
+		} else if !isIncompleteFile {
 			logger.Ctx(ctx).Debug("no more entries to read",
 				zap.String("filePath", r.filePath),
 				zap.Int64("startEntryId", opt.StartEntryID))
-			return nil, werr.ErrFileReaderEndOfFile
+			return nil, nil, werr.ErrFileReaderEndOfFile
 		}
 	}
 
-	return r.readDataBlocksUnsafe(ctx, opt, startBlockID, startBlockOffset)
+	return r.readDataBlocksWithIndexesUnsafe(ctx, opt, startBlockID, startBlockOffset)
 }
 
 // readAt reads data from the file at the specified offset
@@ -616,7 +636,7 @@ func (r *LocalFileReaderAdv) scanForAllBlockInfoUnsafe(ctx context.Context) erro
 	return nil
 }
 
-func (r *LocalFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt storage.ReaderOpt, startBlockID int64, startBlockOffset int64) (*proto.BatchReadResult, error) {
+func (r *LocalFileReaderAdv) readDataBlocksWithIndexesUnsafe(ctx context.Context, opt storage.ReaderOpt, startBlockID int64, startBlockOffset int64) (*proto.BatchReadResult, []*codec.IndexRecord, error) {
 	ctx, sp := logger.NewIntentCtxWithParent(ctx, SegmentReaderScope, "readDataBlocks")
 	defer sp.End()
 	startTime := time.Now()
@@ -631,6 +651,7 @@ func (r *LocalFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt stora
 	// read data result
 	entries := make([]*proto.LogEntry, 0, maxEntries)
 	var lastBlockInfo *codec.IndexRecord
+	var discoveredBlockIndexes []*codec.IndexRecord
 
 	// read stats
 	startOffset := startBlockOffset
@@ -720,6 +741,20 @@ func (r *LocalFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt stora
 			break // Stop reading on error, return what we have so far
 		}
 
+		if r.isIncompleteFile.Load() {
+			blockHeaderOffset := startOffset
+			if currentBlockID == 0 && startOffset == 0 {
+				blockHeaderOffset += int64(codec.RecordHeaderSize + codec.HeaderRecordSize)
+			}
+			discoveredBlockIndexes = append(discoveredBlockIndexes, &codec.IndexRecord{
+				BlockNumber:  int32(currentBlockID),
+				StartOffset:  blockHeaderOffset,
+				BlockSize:    uint32(codec.RecordHeaderSize + codec.BlockHeaderRecordSize + blockDataLen),
+				FirstEntryID: blockHeaderRecord.FirstEntryID,
+				LastEntryID:  blockHeaderRecord.LastEntryID,
+			})
+		}
+
 		currentEntryID := blockHeaderRecord.FirstEntryID
 		// Parse all data records in the block even if it exceeds the maxSize or maxBytes, because one block should be read once
 		for j := 0; j < len(records); j++ {
@@ -781,14 +816,14 @@ func (r *LocalFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt stora
 		if !hasDataReadError {
 			// only read without dataReadError, determine whether it is an EOF
 			if !r.isIncompleteFile.Load() || r.footer != nil {
-				return nil, werr.ErrFileReaderEndOfFile
+				return nil, discoveredBlockIndexes, werr.ErrFileReaderEndOfFile
 			}
 			if r.isFooterExistsUnsafe(ctx) {
-				return nil, werr.ErrFileReaderEndOfFile.WithCauseErrMsg("no more data")
+				return nil, discoveredBlockIndexes, werr.ErrFileReaderEndOfFile.WithCauseErrMsg("no more data")
 			}
 		}
 		// return entryNotFound to let read caller retry later
-		return nil, werr.ErrEntryNotFound.WithCauseErrMsg("no record extract")
+		return nil, discoveredBlockIndexes, werr.ErrEntryNotFound.WithCauseErrMsg("no record extract")
 	} else {
 		logger.Ctx(ctx).Debug("read data blocks completed",
 			zap.Int64("logId", r.logId),
@@ -826,7 +861,7 @@ func (r *LocalFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt stora
 		Entries:       entries,
 		LastReadState: lastReadState,
 	}
-	return batch, nil
+	return batch, discoveredBlockIndexes, nil
 }
 
 func (r *LocalFileReaderAdv) isFooterExistsUnsafe(ctx context.Context) bool {

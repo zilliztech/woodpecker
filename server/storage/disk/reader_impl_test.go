@@ -24,6 +24,7 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -62,6 +63,49 @@ func createTempFileWithContent(t *testing.T, content []byte) (string, string) {
 	return tempDir, filePath // Return baseDir and actual file path
 }
 
+func appendBlockForIndexTest(content []byte, blockNumber int32, firstEntryID, lastEntryID int64) ([]byte, int64, int64) {
+	blockStartOffset := int64(len(content))
+	var blockData []byte
+	for entryID := firstEntryID; entryID <= lastEntryID; entryID++ {
+		blockData = append(blockData, codec.EncodeRecord(&codec.DataRecord{Payload: make([]byte, 1024)})...)
+	}
+
+	blockHeader := codec.EncodeRecord(&codec.BlockHeaderRecord{
+		BlockNumber:  blockNumber,
+		FirstEntryID: firstEntryID,
+		LastEntryID:  lastEntryID,
+		BlockLength:  uint32(len(blockData)),
+		BlockCrc:     crc32.ChecksumIEEE(blockData),
+	})
+	blockDataOffset := blockStartOffset + int64(len(blockHeader))
+	content = append(content, blockHeader...)
+	content = append(content, blockData...)
+	return content, blockStartOffset, blockDataOffset
+}
+
+func newActiveReaderForIndexTest(t *testing.T, content []byte) (*LocalFileReaderAdv, string) {
+	t.Helper()
+
+	baseDir, filePath := createTempFileWithContent(t, content)
+	t.Cleanup(func() { _ = os.RemoveAll(baseDir) })
+	file, err := os.Open(filePath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = file.Close() })
+
+	reader := &LocalFileReaderAdv{
+		logId:        1,
+		segId:        1,
+		logIdStr:     "1",
+		logNs:        baseDir,
+		filePath:     filePath,
+		maxBatchSize: 16 * 1024 * 1024,
+		file:         file,
+	}
+	reader.version.Store(codec.FormatVersion)
+	reader.isIncompleteFile.Store(true)
+	return reader, filePath
+}
+
 func TestLocalFileReaderAdv_ReadDataBlocks_FileDeleted_ShouldReturnEntryNotFound(t *testing.T) {
 	// Test: File deleted during reading → should return EntryNotFound (not EOF)
 	ctx := context.Background()
@@ -87,7 +131,7 @@ func TestLocalFileReaderAdv_ReadDataBlocks_FileDeleted_ShouldReturnEntryNotFound
 		MaxBatchEntries: 10,
 	}
 
-	batch, err := reader.readDataBlocksUnsafe(ctx, opt, 0, 0)
+	batch, _, err := reader.readDataBlocksWithIndexesUnsafe(ctx, opt, 0, 0)
 
 	// Should return EntryNotFound because read error occurred, even though file is completed
 	assert.Nil(t, batch)
@@ -128,7 +172,7 @@ func TestLocalFileReaderAdv_ReadDataBlocks_PermissionError_ShouldReturnEntryNotF
 		MaxBatchEntries: 10,
 	}
 
-	batch, err := reader.readDataBlocksUnsafe(ctx, opt, 0, 0)
+	batch, _, err := reader.readDataBlocksWithIndexesUnsafe(ctx, opt, 0, 0)
 
 	// Should return EntryNotFound because of permission error
 	assert.Nil(t, batch)
@@ -161,7 +205,7 @@ func TestLocalFileReaderAdv_ReadDataBlocks_IncompleteFileNoError_ShouldReturnEnt
 	}
 
 	// TODO mock no error exists when read data blocks
-	batch, err := reader.readDataBlocksUnsafe(ctx, opt, 0, 0)
+	batch, _, err := reader.readDataBlocksWithIndexesUnsafe(ctx, opt, 0, 0)
 
 	// Should return EntryNotFound because file is incomplete
 	assert.Nil(t, batch)
@@ -268,7 +312,7 @@ func TestLocalFileReaderAdv_ReadAtUnsafe_NegativeLength(t *testing.T) {
 
 func TestLocalFileReaderAdv_IsFooterExistsUnsafe_WithFooter(t *testing.T) {
 	// Create a finalized file (has footer), then use maxBatchSize=0 to skip the read loop
-	// so readDataBlocksUnsafe reaches isFooterExistsUnsafe
+	// so the low-level read helper reaches isFooterExistsUnsafe
 	ctx := context.Background()
 	dir := getTempDir(t)
 	cfg := localWriterTestConfig(t, dir)
@@ -291,7 +335,7 @@ func TestLocalFileReaderAdv_IsFooterExistsUnsafe_WithFooter(t *testing.T) {
 	reader.footer = nil
 
 	opt := storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 10}
-	_, err = reader.readDataBlocksUnsafe(ctx, opt, 0, 0)
+	_, _, err = reader.readDataBlocksWithIndexesUnsafe(ctx, opt, 0, 0)
 	// isFooterExistsUnsafe finds real footer → ErrFileReaderEndOfFile
 	assert.True(t, errors.Is(err, werr.ErrFileReaderEndOfFile))
 }
@@ -317,7 +361,7 @@ func TestLocalFileReaderAdv_IsFooterExistsUnsafe_NoFooter(t *testing.T) {
 	reader.footer = nil
 
 	opt := storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 10}
-	_, err = reader.readDataBlocksUnsafe(ctx, opt, 0, 0)
+	_, _, err = reader.readDataBlocksWithIndexesUnsafe(ctx, opt, 0, 0)
 	// isFooterExistsUnsafe finds no footer → ErrEntryNotFound
 	assert.True(t, errors.Is(err, werr.ErrEntryNotFound))
 }
@@ -336,7 +380,7 @@ func TestLocalFileReaderAdv_IsFooterExistsUnsafe_FileTooSmall(t *testing.T) {
 	reader.footer = nil
 
 	opt := storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 10}
-	_, err = reader.readDataBlocksUnsafe(ctx, opt, 0, 0)
+	_, _, err = reader.readDataBlocksWithIndexesUnsafe(ctx, opt, 0, 0)
 	// file too small for footer → returns false → ErrEntryNotFound
 	assert.True(t, errors.Is(err, werr.ErrEntryNotFound))
 }
@@ -608,6 +652,318 @@ func TestLocalFileReaderAdv_ReadNextBatchAdv_CompletedFile_EntryBeyondRange(t *t
 	assert.True(t, errors.Is(err, werr.ErrFileReaderEndOfFile))
 }
 
+func TestReadDataBlocksWithIndexesUnsafe_CollectsVerifiedIndex(t *testing.T) {
+	ctx := context.Background()
+	content := codec.EncodeRecord(&codec.HeaderRecord{Version: codec.FormatVersion, FirstEntryID: 0})
+	content, blockOffset, _ := appendBlockForIndexTest(content, 0, 0, 1)
+	reader, _ := newActiveReaderForIndexTest(t, content)
+
+	batch, indexes, err := reader.readDataBlocksWithIndexesUnsafe(
+		ctx, storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 10}, 0, 0,
+	)
+	require.NoError(t, err)
+	require.Len(t, batch.Entries, 2)
+	require.Len(t, indexes, 1)
+	assert.Equal(t, int32(0), indexes[0].BlockNumber)
+	assert.Equal(t, blockOffset, indexes[0].StartOffset)
+	assert.Equal(t, int64(0), indexes[0].FirstEntryID)
+	assert.Equal(t, int64(1), indexes[0].LastEntryID)
+	assert.Greater(t, indexes[0].BlockSize, uint32(0))
+}
+
+func TestReadDataBlocksWithIndexesUnsafe_DiscoversIndexesInBlockOrder(t *testing.T) {
+	ctx := context.Background()
+	content := codec.EncodeRecord(&codec.HeaderRecord{Version: codec.FormatVersion, FirstEntryID: 0})
+	for blockNumber := int32(0); blockNumber < 3; blockNumber++ {
+		firstEntryID := int64(blockNumber) * 2
+		content, _, _ = appendBlockForIndexTest(content, blockNumber, firstEntryID, firstEntryID+1)
+	}
+	reader, _ := newActiveReaderForIndexTest(t, content)
+
+	batch, indexes, err := reader.readDataBlocksWithIndexesUnsafe(
+		ctx, storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 10}, 0, 0,
+	)
+	require.NoError(t, err)
+	require.Len(t, batch.Entries, 6)
+	require.Len(t, indexes, 3)
+	for i, index := range indexes {
+		assert.Equal(t, int32(i), index.BlockNumber)
+		if i > 0 {
+			assert.Greater(t, index.BlockNumber, indexes[i-1].BlockNumber)
+		}
+	}
+}
+
+func TestReadDataBlocksWithIndexes_CompletedFileDoesNotDiscoverIndexes(t *testing.T) {
+	ctx := context.Background()
+	content := codec.EncodeRecord(&codec.HeaderRecord{Version: codec.FormatVersion, FirstEntryID: 0})
+	content, blockOffset, _ := appendBlockForIndexTest(content, 0, 0, 1)
+	reader, _ := newActiveReaderForIndexTest(t, content)
+	reader.isIncompleteFile.Store(false)
+	reader.footer = &codec.FooterRecord{}
+	reader.blockIndexes = []*codec.IndexRecord{{
+		BlockNumber:  0,
+		StartOffset:  blockOffset,
+		BlockSize:    uint32(len(content)) - uint32(blockOffset),
+		FirstEntryID: 0,
+		LastEntryID:  1,
+	}}
+
+	batch, discovered, err := reader.readDataBlocksWithIndexes(
+		ctx, storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 10}, nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, batch.Entries, 2)
+	assert.Empty(t, discovered)
+
+	_, discovered, err = reader.readDataBlocksWithIndexes(
+		ctx, storage.ReaderOpt{StartEntryID: 2, MaxBatchEntries: 10}, nil,
+	)
+	require.ErrorIs(t, err, werr.ErrFileReaderEndOfFile)
+	assert.Empty(t, discovered)
+}
+
+func TestLocalFileReaderAdv_ReadNextBatchAdv_IndexesActiveResumeReads(t *testing.T) {
+	ctx := context.Background()
+	content := codec.EncodeRecord(&codec.HeaderRecord{Version: codec.FormatVersion, FirstEntryID: 0})
+	content, firstBlockOffset, _ := appendBlockForIndexTest(content, 0, 0, 1)
+	content, secondBlockOffset, _ := appendBlockForIndexTest(content, 1, 2, 3)
+	reader, _ := newActiveReaderForIndexTest(t, content)
+
+	firstBatch, err := reader.ReadNextBatchAdv(
+		ctx, storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 2}, nil,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, firstBatch.LastReadState)
+	require.Len(t, firstBatch.Entries, 2)
+	assert.Equal(t, []int64{0, 1}, []int64{
+		firstBatch.Entries[0].EntryId,
+		firstBatch.Entries[1].EntryId,
+	})
+	indexes := reader.GetBlockIndexes()
+	require.Len(t, indexes, 1)
+	assert.Equal(t, firstBlockOffset, indexes[0].StartOffset)
+
+	secondBatch, err := reader.ReadNextBatchAdv(
+		// A lower start ID makes the resume state, rather than SearchBlock, select block 1.
+		ctx, storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 2}, firstBatch.LastReadState,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, secondBatch.LastReadState)
+	require.Len(t, secondBatch.Entries, 2)
+	assert.Equal(t, []int64{2, 3}, []int64{
+		secondBatch.Entries[0].EntryId,
+		secondBatch.Entries[1].EntryId,
+	})
+	indexes = reader.GetBlockIndexes()
+	require.Len(t, indexes, 2)
+	assert.Equal(t, int32(1), indexes[1].BlockNumber)
+	assert.Equal(t, secondBlockOffset, indexes[1].StartOffset)
+	assert.Equal(t, int64(2), indexes[1].FirstEntryID)
+	assert.Equal(t, int64(3), indexes[1].LastEntryID)
+}
+
+func TestLocalFileReaderAdv_ReadNextBatchAdv_IndexesActiveBlocksAndSeeksPastTail(t *testing.T) {
+	ctx := context.Background()
+	content := codec.EncodeRecord(&codec.HeaderRecord{Version: codec.FormatVersion, FirstEntryID: 0})
+	headerSize := int64(len(content))
+	content, _, firstBlockDataOffset := appendBlockForIndexTest(content, 0, 0, 1)
+	content, secondBlockOffset, _ := appendBlockForIndexTest(content, 1, 2, 3)
+	reader, filePath := newActiveReaderForIndexTest(t, content)
+
+	batch, err := reader.ReadNextBatchAdv(ctx, storage.ReaderOpt{StartEntryID: 100, MaxBatchEntries: 10}, nil)
+	require.Nil(t, batch)
+	require.ErrorIs(t, err, werr.ErrEntryNotFound)
+
+	indexes := reader.GetBlockIndexes()
+	require.Len(t, indexes, 2)
+	assert.Equal(t, headerSize, indexes[0].StartOffset)
+	assert.Equal(t, secondBlockOffset, indexes[0].StartOffset+int64(indexes[0].BlockSize))
+	assert.Equal(t, int32(1), indexes[1].BlockNumber)
+
+	firstBlock, err := os.OpenFile(filePath, os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = firstBlock.WriteAt([]byte{0xff}, firstBlockDataOffset)
+	require.NoError(t, err)
+	require.NoError(t, firstBlock.Close())
+
+	result, err := reader.ReadNextBatchAdv(ctx, storage.ReaderOpt{StartEntryID: 2, MaxBatchEntries: 10}, nil)
+	require.NoError(t, err)
+	require.Len(t, result.Entries, 2)
+	require.Equal(t, []int64{2, 3}, []int64{result.Entries[0].EntryId, result.Entries[1].EntryId})
+
+	newBlock, _, _ := appendBlockForIndexTest(nil, 2, 4, 5)
+	file, err := os.OpenFile(filePath, os.O_WRONLY|os.O_APPEND, 0o644)
+	require.NoError(t, err)
+	_, err = file.Write(newBlock)
+	require.NoError(t, err)
+	require.NoError(t, file.Close())
+
+	result, err = reader.ReadNextBatchAdv(ctx, storage.ReaderOpt{StartEntryID: 4, MaxBatchEntries: 10}, nil)
+	require.NoError(t, err)
+	require.Len(t, result.Entries, 2)
+	require.Equal(t, []int64{4, 5}, []int64{result.Entries[0].EntryId, result.Entries[1].EntryId})
+	require.Len(t, reader.GetBlockIndexes(), 3)
+}
+
+func TestLocalFileReaderAdv_ReadNextBatchAdv_DoesNotIndexInvalidBlocks(t *testing.T) {
+	header := codec.EncodeRecord(&codec.HeaderRecord{Version: codec.FormatVersion, FirstEntryID: 0})
+
+	badCRCContent, _, badCRCDataOffset := appendBlockForIndexTest(append([]byte(nil), header...), 0, 0, 1)
+	badCRCContent[badCRCDataOffset] ^= 0xff
+
+	ctx := context.Background()
+	reader, _ := newActiveReaderForIndexTest(t, badCRCContent)
+
+	batch, err := reader.ReadNextBatchAdv(
+		ctx, storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 10}, nil,
+	)
+	require.Nil(t, batch)
+	require.ErrorIs(t, err, werr.ErrEntryNotFound)
+	assert.Empty(t, reader.GetBlockIndexes())
+}
+
+func TestLocalFileReaderAdv_ReadNextBatchAdv_IndexesOnlyVerifiedActiveBlocks(t *testing.T) {
+	ctx := context.Background()
+	content := codec.EncodeRecord(&codec.HeaderRecord{Version: codec.FormatVersion, FirstEntryID: 0})
+	content, _, _ = appendBlockForIndexTest(content, 0, 0, 1)
+
+	partialBlockData := codec.EncodeRecord(&codec.DataRecord{Payload: make([]byte, 1024)})
+	partialBlockHeader := codec.EncodeRecord(&codec.BlockHeaderRecord{
+		BlockNumber:  1,
+		FirstEntryID: 2,
+		LastEntryID:  2,
+		BlockLength:  uint32(len(partialBlockData)),
+		BlockCrc:     crc32.ChecksumIEEE(partialBlockData),
+	})
+	content = append(content, partialBlockHeader...)
+	content = append(content, partialBlockData[:len(partialBlockData)/2]...)
+	reader, _ := newActiveReaderForIndexTest(t, content)
+
+	_, err := reader.ReadNextBatchAdv(ctx, storage.ReaderOpt{StartEntryID: 100, MaxBatchEntries: 10}, nil)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, werr.ErrEntryNotFound))
+
+	indexes := reader.GetBlockIndexes()
+	require.Len(t, indexes, 1)
+	assert.Equal(t, int32(0), indexes[0].BlockNumber)
+}
+
+func TestLocalFileReaderAdv_ReadNextBatchAdv_TruncatedFileWithAndWithoutResumeState(t *testing.T) {
+	newReaderWithTruncatedTail := func(t *testing.T) (*LocalFileReaderAdv, *proto.LastReadState) {
+		t.Helper()
+		ctx := context.Background()
+		content := codec.EncodeRecord(&codec.HeaderRecord{Version: codec.FormatVersion, FirstEntryID: 0})
+		content, _, _ = appendBlockForIndexTest(content, 0, 0, 1)
+		content, _, _ = appendBlockForIndexTest(content, 1, 2, 3)
+		reader, filePath := newActiveReaderForIndexTest(t, content)
+
+		firstBatch, err := reader.ReadNextBatchAdv(
+			ctx, storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 2}, nil,
+		)
+		require.NoError(t, err)
+		require.Len(t, firstBatch.Entries, 2)
+		require.NotNil(t, firstBatch.LastReadState)
+
+		secondBatch, err := reader.ReadNextBatchAdv(
+			ctx, storage.ReaderOpt{StartEntryID: 2, MaxBatchEntries: 2}, firstBatch.LastReadState,
+		)
+		require.NoError(t, err)
+		require.Len(t, secondBatch.Entries, 2)
+		require.NotNil(t, secondBatch.LastReadState)
+
+		indexes := reader.GetBlockIndexes()
+		require.Len(t, indexes, 2)
+		firstBlockEnd := indexes[0].StartOffset + int64(indexes[0].BlockSize)
+		require.NoError(t, os.Truncate(filePath, firstBlockEnd))
+
+		return reader, secondBatch.LastReadState
+	}
+
+	t.Run("nil resume state can read the surviving prefix", func(t *testing.T) {
+		reader, _ := newReaderWithTruncatedTail(t)
+
+		batch, err := reader.ReadNextBatchAdv(
+			context.Background(), storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 10}, nil,
+		)
+		require.NoError(t, err)
+		require.Len(t, batch.Entries, 2)
+		assert.Equal(t, int64(0), batch.Entries[0].EntryId)
+		assert.Equal(t, int64(1), batch.Entries[1].EntryId)
+
+		indexes := reader.GetBlockIndexes()
+		require.Len(t, indexes, 2)
+		assert.Equal(t, int32(0), indexes[0].BlockNumber)
+		assert.Equal(t, int64(0), indexes[0].FirstEntryID)
+		assert.Equal(t, int64(1), indexes[0].LastEntryID)
+
+		_, err = reader.ReadNextBatchAdv(
+			context.Background(), storage.ReaderOpt{StartEntryID: 2, MaxBatchEntries: 10}, nil,
+		)
+		require.ErrorIs(t, err, werr.ErrEntryNotFound)
+	})
+
+	t.Run("stale resume state remains past the truncated tail", func(t *testing.T) {
+		reader, lastReadState := newReaderWithTruncatedTail(t)
+
+		_, err := reader.ReadNextBatchAdv(
+			context.Background(), storage.ReaderOpt{StartEntryID: 4, MaxBatchEntries: 10}, lastReadState,
+		)
+		require.ErrorIs(t, err, werr.ErrEntryNotFound)
+		require.Len(t, reader.GetBlockIndexes(), 2)
+	})
+}
+
+func TestLocalFileReaderAdv_ReadNextBatchAdv_ConcurrentActiveIndexMerges(t *testing.T) {
+	ctx := context.Background()
+	content := codec.EncodeRecord(&codec.HeaderRecord{Version: codec.FormatVersion, FirstEntryID: 0})
+	for blockNumber := int32(0); blockNumber < 4; blockNumber++ {
+		firstEntryID := int64(blockNumber) * 2
+		content, _, _ = appendBlockForIndexTest(content, blockNumber, firstEntryID, firstEntryID+1)
+	}
+	reader, _ := newActiveReaderForIndexTest(t, content)
+
+	seed, err := reader.ReadNextBatchAdv(ctx, storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 2}, nil)
+	require.NoError(t, err)
+	require.Len(t, seed.Entries, 2)
+	require.Len(t, reader.GetBlockIndexes(), 1)
+
+	startEntryIDs := []int64{2, 2, 4, 6, 100}
+	var wg sync.WaitGroup
+	errs := make(chan error, len(startEntryIDs))
+	for _, startEntryID := range startEntryIDs {
+		wg.Add(1)
+		go func(startEntryID int64) {
+			defer wg.Done()
+			_, readErr := reader.ReadNextBatchAdv(ctx, storage.ReaderOpt{StartEntryID: startEntryID, MaxBatchEntries: 2}, nil)
+			if startEntryID == 100 {
+				if !errors.Is(readErr, werr.ErrEntryNotFound) {
+					errs <- fmt.Errorf("expected retryable not-found, got: %v", readErr)
+				}
+			} else if readErr != nil {
+				errs <- fmt.Errorf("read from entry %d: %w", startEntryID, readErr)
+			}
+		}(startEntryID)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+
+	indexes := reader.GetBlockIndexes()
+	require.Len(t, indexes, 4)
+	for i, index := range indexes {
+		assert.Equal(t, int32(i), index.BlockNumber)
+		assert.Equal(t, int64(i*2), index.FirstEntryID)
+		assert.Equal(t, int64(i*2+1), index.LastEntryID)
+		assert.Greater(t, index.BlockSize, uint32(0))
+		if i > 0 {
+			assert.Equal(t, indexes[i-1].StartOffset+int64(indexes[i-1].BlockSize), index.StartOffset)
+		}
+	}
+}
+
 // === GetLastEntryID incomplete file with scan ===
 
 func TestLocalFileReaderAdv_GetLastEntryID_IncompleteFileWithBlocks(t *testing.T) {
@@ -791,7 +1147,7 @@ func TestLocalFileReaderAdv_ReadNextBatchAdv_LastReadBatchInfoSetsState(t *testi
 	assert.True(t, err == nil || errors.Is(err, werr.ErrEntryNotFound) || errors.Is(err, werr.ErrFileReaderEndOfFile))
 }
 
-// === readDataBlocksUnsafe completed file, no hasDataReadError, footer set → EOF ===
+// === low-level read on completed file, no hasDataReadError, footer set → EOF ===
 
 func TestLocalFileReaderAdv_ReadDataBlocks_CompletedFile_ZeroBatchSize_ReturnsEOF(t *testing.T) {
 	ctx := context.Background()
@@ -816,7 +1172,7 @@ func TestLocalFileReaderAdv_ReadDataBlocks_CompletedFile_ZeroBatchSize_ReturnsEO
 	assert.NotNil(t, reader.footer)
 
 	opt := storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 10}
-	_, err = reader.readDataBlocksUnsafe(ctx, opt, 0, 0)
+	_, _, err = reader.readDataBlocksWithIndexesUnsafe(ctx, opt, 0, 0)
 	assert.True(t, errors.Is(err, werr.ErrFileReaderEndOfFile))
 }
 
@@ -1041,7 +1397,7 @@ func TestScanForAllBlockInfo_BlockCrcVerificationFailed(t *testing.T) {
 }
 
 // ============================================================================
-// readDataBlocksUnsafe error paths
+// Low-level block reader error paths
 // ============================================================================
 
 func TestReadDataBlocks_MaxEntriesDefault(t *testing.T) {
@@ -1064,7 +1420,7 @@ func TestReadDataBlocks_MaxEntriesDefault(t *testing.T) {
 
 	// MaxBatchEntries = 0 → defaults to 100
 	opt := storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 0}
-	result, err := reader.readDataBlocksUnsafe(ctx, opt, 0, 0)
+	result, _, err := reader.readDataBlocksWithIndexesUnsafe(ctx, opt, 0, 0)
 	require.NoError(t, err)
 	assert.NotNil(t, result)
 	assert.GreaterOrEqual(t, len(result.Entries), 1)
@@ -1096,13 +1452,13 @@ func TestReadDataBlocks_BlockHeaderDecodeError(t *testing.T) {
 
 	opt := storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 10}
 	// Start from offset 0 so it reads header + block header
-	_, err = reader.readDataBlocksUnsafe(ctx, opt, 0, 0)
+	_, _, err = reader.readDataBlocksWithIndexesUnsafe(ctx, opt, 0, 0)
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, werr.ErrEntryNotFound))
 }
 
 func TestReadDataBlocks_HeaderRecordFromBlockZero(t *testing.T) {
-	// Test the path where readDataBlocksUnsafe reads HeaderRecord from offset 0
+	// Test the path where the low-level block reader reads HeaderRecord from offset 0
 	// (when no footer/advOpt), covering the HeaderRecordType branch in the for loop
 	ctx := context.Background()
 	dir := getTempDir(t)
@@ -1127,10 +1483,17 @@ func TestReadDataBlocks_HeaderRecordFromBlockZero(t *testing.T) {
 
 	// Read from block 0, offset 0 → triggers header read path
 	opt := storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 10}
-	result, err := reader.readDataBlocksUnsafe(ctx, opt, 0, 0)
+	result, discoveredIndexes, err := reader.readDataBlocksWithIndexesUnsafe(ctx, opt, 0, 0)
 	require.NoError(t, err)
 	assert.NotNil(t, result)
 	assert.GreaterOrEqual(t, len(result.Entries), 1)
+	require.NotEmpty(t, discoveredIndexes)
+	assert.Equal(t, int32(0), discoveredIndexes[0].BlockNumber)
+	assert.Equal(t, int64(0), discoveredIndexes[0].FirstEntryID)
+	assert.Equal(t, int64(2), discoveredIndexes[len(discoveredIndexes)-1].LastEntryID)
+	for _, index := range discoveredIndexes {
+		assert.Greater(t, index.BlockSize, uint32(0))
+	}
 }
 
 func TestReadDataBlocks_BlockDataReadError(t *testing.T) {
@@ -1162,7 +1525,7 @@ func TestReadDataBlocks_BlockDataReadError(t *testing.T) {
 	opt := storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 10}
 	// Start at block 1, offset past header so it reads BlockHeaderRecord directly
 	headerSize := int64(codec.RecordHeaderSize + codec.HeaderRecordSize)
-	_, err = reader.readDataBlocksUnsafe(ctx, opt, 1, headerSize)
+	_, _, err = reader.readDataBlocksWithIndexesUnsafe(ctx, opt, 1, headerSize)
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, werr.ErrEntryNotFound))
 }
@@ -1196,7 +1559,7 @@ func TestReadDataBlocks_VerifyIntegrityError(t *testing.T) {
 
 	opt := storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 10}
 	headerSize := int64(codec.RecordHeaderSize + codec.HeaderRecordSize)
-	_, err = reader.readDataBlocksUnsafe(ctx, opt, 1, headerSize)
+	_, _, err = reader.readDataBlocksWithIndexesUnsafe(ctx, opt, 1, headerSize)
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, werr.ErrEntryNotFound))
 }
@@ -1232,7 +1595,7 @@ func TestReadDataBlocks_BlockDataDecodeError(t *testing.T) {
 
 	opt := storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 10}
 	headerSize := int64(codec.RecordHeaderSize + codec.HeaderRecordSize)
-	_, err = reader.readDataBlocksUnsafe(ctx, opt, 1, headerSize)
+	_, _, err = reader.readDataBlocksWithIndexesUnsafe(ctx, opt, 1, headerSize)
 	// DecodeRecordList may succeed with partial decode or fail entirely
 	// Either way, no valid entries → ErrEntryNotFound
 	assert.Error(t, err)
@@ -1494,7 +1857,7 @@ func TestReadDataBlocks_DecodeBlockHeaderError(t *testing.T) {
 
 	// Reading from offset 0 with no lastReadBatchInfo and no footer → scans from beginning
 	// The garbage after header should cause decode errors
-	batch, err := reader.readDataBlocksUnsafe(ctx, opt, 0, 0)
+	batch, _, err := reader.readDataBlocksWithIndexesUnsafe(ctx, opt, 0, 0)
 	assert.Nil(t, batch)
 	assert.Error(t, err) // Should get entryNotFound or EOF
 }
@@ -1546,7 +1909,7 @@ func TestReadDataBlocks_CorruptedBlockData(t *testing.T) {
 	}
 
 	// Read should fail on CRC verification
-	batch, err := reader.readDataBlocksUnsafe(ctx, opt, 0, 0)
+	batch, _, err := reader.readDataBlocksWithIndexesUnsafe(ctx, opt, 0, 0)
 	assert.Nil(t, batch)
 	assert.Error(t, err)
 }

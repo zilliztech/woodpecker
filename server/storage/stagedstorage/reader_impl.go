@@ -41,6 +41,7 @@ import (
 	"github.com/zilliztech/woodpecker/proto"
 	"github.com/zilliztech/woodpecker/server/storage"
 	"github.com/zilliztech/woodpecker/server/storage/codec"
+	"github.com/zilliztech/woodpecker/server/storage/internal/readerindex"
 )
 
 var SegmentReaderScope = "StagedFileReader"
@@ -632,74 +633,59 @@ func (r *StagedFileReaderAdv) ReadNextBatchAdv(ctx context.Context, opt storage.
 		}
 	}
 
-	// hold read lock
+	batch, discoveredIndexes, readErr := r.readDataBlocksWithIndexes(ctx, opt, lastReadBatchInfo)
+
+	if len(discoveredIndexes) > 0 {
+		r.mu.Lock()
+		if !r.closed.Load() && r.isIncompleteFile.Load() && !r.isCompacted.Load() {
+			r.blockIndexes = readerindex.MergeSorted(r.blockIndexes, discoveredIndexes)
+		}
+		r.mu.Unlock()
+	}
+
+	return batch, readErr
+}
+
+// readDataBlocksWithIndexes collects temporary indexes only for incomplete files.
+func (r *StagedFileReaderAdv) readDataBlocksWithIndexes(ctx context.Context, opt storage.ReaderOpt, lastReadBatchInfo *proto.LastReadState) (*proto.BatchReadResult, []*codec.IndexRecord, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	// Re-check closed UNDER the lock: the lock-free pre-check above races with an
-	// eviction-triggered Close (drop path: EvictSegmentReader -> InvalidateReader -> Close),
-	// which holds the write lock while nilling the file and releasing the pool. A read that
-	// passed the pre-check and lost the race would otherwise proceed against those — turning
-	// into ErrEntryNotFound (nil-file guards) or a raw pool-closed error, neither of which
-	// triggers the processor's rebuild. Once we hold the RLock with closed still false, Close
-	// must wait for us, so file/pool stay valid for the whole critical section.
+	// Close may have completed after the lock-free check in ReadNextBatchAdv.
 	if r.closed.Load() {
-		return nil, werr.ErrFileReaderAlreadyClosed
+		return nil, nil, werr.ErrFileReaderAlreadyClosed
 	}
 
-	// start read batch from a certain point - need to protect blockIndexes read
 	startBlockID := int64(0)
 	startBlockOffset := int64(0)
-	// A resume is only valid if lastReadBatchInfo was produced by THIS reader's backend:
-	// compaction renumbers blocks (0..M-1) with no relation to local block numbering, so a
-	// local-produced state replayed into a compacted reader (or vice versa, after the local
-	// data.log was reclaimed) must NOT reuse its block id. On a provenance mismatch, fall
-	// through to resolve the resume point by entry id from the footer.
+	// Compaction changes block numbering, so a resume from another backend must
+	// resolve its position by entry ID instead.
 	if lastReadBatchInfo != nil && codec.IsCompacted(uint16(lastReadBatchInfo.Flags)) == r.isCompacted.Load() {
-		// Scenario 1: Subsequent reads with advanced options (same-backend resume)
-		// When we have lastReadBatchInfo, start from the block after the last read block
-
-		// TODO: Add a flag to indicate if the block has been fully read. Without this flag,
-		// the LAC mechanism may encounter situations where only part of a block is read.
-		// The unified simple solution is to continue scanning from this block.
-		// For further optimization, add another flag to indicate whether this block
-		// was completely read in the last operation. If fully read, we can proceed directly
-		// to the next block; otherwise, we need to start scanning from this block again.
-		// startBlockID = int64(lastReadBatchInfo.LastBlockId + 1)
-		// startBlockOffset = lastReadBatchInfo.BlockOffset + int64(lastReadBatchInfo.BlockSize)
+		// The last block may have been only partly read, so resume from that block.
 		startBlockID = int64(lastReadBatchInfo.LastBlockId)
 		startBlockOffset = lastReadBatchInfo.BlockOffset
 		logger.Ctx(ctx).Debug("using advOpt mode",
 			zap.Int64("lastBlockNumber", int64(lastReadBatchInfo.LastBlockId)),
 			zap.Int64("startBlockID", startBlockID),
 			zap.Int64("startBlockOffset", startBlockOffset))
-	} else if !r.isIncompleteFile.Load() {
-		// Scenario 2: First read with footer (completed file)
-		// When we have footer, find the block containing the start entry ID
-		foundStartBlock, err := codec.SearchBlock(r.blockIndexes, opt.StartEntryID)
+	} else {
+		incomplete := r.isIncompleteFile.Load()
+		blockID, offset, found, err := readerindex.StartPosition(r.blockIndexes, opt.StartEntryID, incomplete)
 		if err != nil {
 			logger.Ctx(ctx).Warn("search block failed", zap.String("filePath", r.filePath), zap.Int64("entryId", opt.StartEntryID), zap.Error(err))
-			return nil, err
+			return nil, nil, err
 		}
-		if foundStartBlock != nil {
-			logger.Ctx(ctx).Debug("found block for entryId", zap.Int64("entryId", opt.StartEntryID), zap.Int32("blockID", foundStartBlock.BlockNumber))
-			startBlockID = int64(foundStartBlock.BlockNumber)
-			startBlockOffset = foundStartBlock.StartOffset
-		}
-
-		// No block found for entryId in this completed file
-		if foundStartBlock == nil {
+		if found {
+			startBlockID, startBlockOffset = blockID, offset
+		} else if !incomplete {
 			if opt.StartEntryID <= r.footer.LAC {
-				logger.Ctx(ctx).Debug("some data less than footer's LAC but can't read here now, try to read from other nodes",
-					zap.Int64("lac", r.footer.LAC), zap.String("filePath", r.filePath), zap.Int64("startEntryId", opt.StartEntryID))
-				return nil, werr.ErrEntryNotFound.WithCauseErrMsg("some data less than footer's LAC but can't read here now, try to read from other nodes")
+				return nil, nil, werr.ErrEntryNotFound.WithCauseErrMsg("some data less than footer's LAC but can't read here now, try to read from other nodes")
 			}
-			logger.Ctx(ctx).Debug("no more entries to read", zap.String("filePath", r.filePath), zap.Int64("startEntryId", opt.StartEntryID))
-			return nil, werr.ErrFileReaderEndOfFile.WithCauseErrMsg("no more data")
+			return nil, nil, werr.ErrFileReaderEndOfFile.WithCauseErrMsg("no more data")
 		}
 	}
 
-	return r.readDataBlocksUnsafe(ctx, opt, startBlockID, startBlockOffset)
+	return r.readDataBlocksWithIndexesUnsafe(ctx, opt, startBlockID, startBlockOffset, -1)
 }
 
 // readAt reads data from the file at the specified offset
@@ -981,13 +967,7 @@ func (r *StagedFileReaderAdv) scanForAllBlockInfoUnsafe(ctx context.Context) err
 	return nil
 }
 
-// readDataBlocksUnsafe reads data blocks from startBlockOffset, returning
-// entries up to the reader's LAC. The caller knows of no finalized footer: -1.
-func (r *StagedFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt storage.ReaderOpt, startBlockID int64, startBlockOffset int64) (*proto.BatchReadResult, error) {
-	return r.readDataBlocksWithFinalizedFooterLACUnsafe(ctx, opt, startBlockID, startBlockOffset, -1)
-}
-
-// readDataBlocksWithFinalizedFooterLACUnsafe reads data blocks from
+// readDataBlocksWithIndexesUnsafe reads data blocks from
 // startBlockOffset, returning entries up to the LAC in effect for each block,
 // which is the highest of:
 //
@@ -1003,7 +983,7 @@ func (r *StagedFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt stor
 // finalizedFooterLAC is only ever that footer's LAC. It is not the reader's
 // LAC, and passing the in-memory LAC would change nothing: it is read before
 // every block anyway.
-func (r *StagedFileReaderAdv) readDataBlocksWithFinalizedFooterLACUnsafe(ctx context.Context, opt storage.ReaderOpt, startBlockID int64, startBlockOffset int64, finalizedFooterLAC int64) (*proto.BatchReadResult, error) {
+func (r *StagedFileReaderAdv) readDataBlocksWithIndexesUnsafe(ctx context.Context, opt storage.ReaderOpt, startBlockID int64, startBlockOffset int64, finalizedFooterLAC int64) (*proto.BatchReadResult, []*codec.IndexRecord, error) {
 	ctx, sp := logger.NewIntentCtxWithParent(ctx, SegmentReaderScope, "readDataBlocks")
 	defer sp.End()
 	startTime := time.Now()
@@ -1013,7 +993,8 @@ func (r *StagedFileReaderAdv) readDataBlocksWithFinalizedFooterLACUnsafe(ctx con
 		logger.Ctx(ctx).Debug("reading compacted data from minio",
 			zap.String("filePath", r.filePath),
 			zap.Int64("startBlockID", startBlockID))
-		return r.readCompactedDataFromObjectStorage(ctx, opt, startBlockID, startBlockOffset)
+		batch, err := r.readCompactedDataFromObjectStorage(ctx, opt, startBlockID, startBlockOffset)
+		return batch, nil, err
 	}
 
 	logger.Ctx(ctx).Debug("reading data from staged local file",
@@ -1030,6 +1011,7 @@ func (r *StagedFileReaderAdv) readDataBlocksWithFinalizedFooterLACUnsafe(ctx con
 	// read data result
 	entries := make([]*proto.LogEntry, 0, maxEntries)
 	var lastBlockInfo *codec.IndexRecord
+	var discoveredIndexes []*codec.IndexRecord
 
 	// get current lac
 	currentLAC := r.lastAddConfirmed.Load()
@@ -1129,6 +1111,20 @@ func (r *StagedFileReaderAdv) readDataBlocksWithFinalizedFooterLACUnsafe(ctx con
 			break // Stop reading on error, return what we have so far
 		}
 
+		if r.isIncompleteFile.Load() {
+			blockHeaderOffset := startOffset
+			if currentBlockID == 0 && startOffset == 0 {
+				blockHeaderOffset += int64(codec.RecordHeaderSize + codec.HeaderRecordSize)
+			}
+			discoveredIndexes = append(discoveredIndexes, &codec.IndexRecord{
+				BlockNumber:  int32(currentBlockID),
+				StartOffset:  blockHeaderOffset,
+				BlockSize:    uint32(codec.RecordHeaderSize + codec.BlockHeaderRecordSize + blockDataLen),
+				FirstEntryID: blockHeaderRecord.FirstEntryID,
+				LastEntryID:  blockHeaderRecord.LastEntryID,
+			})
+		}
+
 		currentEntryID := blockHeaderRecord.FirstEntryID
 		hasDataCollectedFromThisBlock := false
 		reachLac := false
@@ -1213,15 +1209,15 @@ func (r *StagedFileReaderAdv) readDataBlocksWithFinalizedFooterLACUnsafe(ctx con
 			if r.isIncompleteFile.Load() && r.footer == nil && (opt.StartEntryID <= currentLAC || currentLAC == -1) {
 				// when node restart or no lac received ever, currentLAC == -1, means can't read here, should retry to read other nodes
 				// when lac received, currentLAC > -1, and startEntryId < currentLAC, means maybe some data not LAC, should retry to read other nodes
-				return nil, werr.ErrEntryNotFound.WithCauseErrMsg("some data less than LAC but can't read here now, retry later or try to read from other nodes")
+				return nil, discoveredIndexes, werr.ErrEntryNotFound.WithCauseErrMsg("some data less than LAC but can't read here now, retry later or try to read from other nodes")
 			}
 			if r.footer != nil && opt.StartEntryID <= r.footer.LAC {
 				// means maybe some data not LAC, should retry to read other nodes
-				return nil, werr.ErrEntryNotFound.WithCauseErrMsg("some data less than footer's LAC but can't read here now, retry later or try to read from other nodes")
+				return nil, discoveredIndexes, werr.ErrEntryNotFound.WithCauseErrMsg("some data less than footer's LAC but can't read here now, retry later or try to read from other nodes")
 			}
 			// only read without dataReadError, determine whether it is an EOF
 			if !r.isIncompleteFile.Load() || r.footer != nil {
-				return nil, werr.ErrFileReaderEndOfFile.WithCauseErrMsg("no more data")
+				return nil, discoveredIndexes, werr.ErrFileReaderEndOfFile.WithCauseErrMsg("no more data")
 			}
 			// A footer on disk means the segment was finalized, possibly after this
 			// reader last learned its LAC (a read that carries the consumer's resume
@@ -1232,7 +1228,7 @@ func (r *StagedFileReaderAdv) readDataBlocksWithFinalizedFooterLACUnsafe(ctx con
 			// footer's LAC in effect.
 			if footer := r.readFooterFromDiskUnsafe(ctx); footer != nil {
 				if opt.StartEntryID > footer.LAC {
-					return nil, werr.ErrFileReaderEndOfFile.WithCauseErrMsg("no more data")
+					return nil, discoveredIndexes, werr.ErrFileReaderEndOfFile.WithCauseErrMsg("no more data")
 				}
 				if finalizedFooterLAC < footer.LAC { // this scan did not have the footer's LAC yet
 					logger.Ctx(ctx).Info("segment finalized beyond the reader's LAC; scanning again up to the footer's LAC",
@@ -1240,15 +1236,15 @@ func (r *StagedFileReaderAdv) readDataBlocksWithFinalizedFooterLACUnsafe(ctx con
 						zap.Int64("startEntryId", opt.StartEntryID),
 						zap.Int64("readerLAC", currentLAC),
 						zap.Int64("footerLAC", footer.LAC))
-					return r.readDataBlocksWithFinalizedFooterLACUnsafe(ctx, opt, startBlockID, startBlockOffset, footer.LAC)
+					return r.readDataBlocksWithIndexesUnsafe(ctx, opt, startBlockID, startBlockOffset, footer.LAC)
 				}
 				// Already scanned with the footer's LAC and still nothing: not
 				// end-of-file below it; let the caller retry or ask another replica.
-				return nil, werr.ErrEntryNotFound.WithCauseErrMsg("entries below the footer's LAC not readable here now, retry later or try to read from other nodes")
+				return nil, discoveredIndexes, werr.ErrEntryNotFound.WithCauseErrMsg("entries below the footer's LAC not readable here now, retry later or try to read from other nodes")
 			}
 		}
 		// return entryNotFound to let read caller retry later
-		return nil, werr.ErrEntryNotFound.WithCauseErrMsg("no record extract")
+		return nil, discoveredIndexes, werr.ErrEntryNotFound.WithCauseErrMsg("no record extract")
 	} else {
 		logger.Ctx(ctx).Debug("read data blocks completed",
 			zap.Int64("logId", r.logId),
@@ -1294,7 +1290,7 @@ func (r *StagedFileReaderAdv) readDataBlocksWithFinalizedFooterLACUnsafe(ctx con
 		Entries:       entries,
 		LastReadState: lastReadState,
 	}
-	return batch, nil
+	return batch, discoveredIndexes, nil
 }
 
 // isFooterExistsUnsafe determines whether a valid footer record exists in the local file
