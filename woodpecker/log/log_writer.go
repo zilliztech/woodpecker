@@ -363,6 +363,10 @@ func (l *logWriterImpl) runAuditor() {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	var cursor *compactionCursor
+	if l.cfg.Woodpecker.Storage.IsStorageService() {
+		cursor = &compactionCursor{}
+	}
 	auditCycle := uint64(0)
 	for {
 		select {
@@ -423,7 +427,7 @@ func (l *logWriterImpl) runAuditor() {
 			// hangs -- an object store that stops responding rather than failing -- would hold
 			// up truncate state, snapshot publication and the orphan sweep for as long as it
 			// lasts. Segments the budget does not reach are left for a later cycle.
-			cs := compactCompletedSegments(ctx, l.logHandle, segmentMetaList, localMode, l.compactionPassBudget)
+			cs := compactCompletedSegments(ctx, l.logHandle, segmentMetaList, localMode, l.compactionPassBudget, cursor)
 			if ctx.Err() != nil {
 				sp.End()
 				return
@@ -570,7 +574,7 @@ func (l *logWriterImpl) cleanupTruncatedSegmentsIfNecessary(ctx context.Context)
 	truncatedSegmentCount := 0
 	readerProtectedCount := 0
 	ttlProtectedCount := 0
-	ttlCutoffMs := time.Now().UnixMilli() - int64(l.cfg.Woodpecker.Logstore.RetentionPolicy.TTL*1000)
+	ttlCutoffMs := retentionCutoffMs(l.cfg.Woodpecker.Logstore.RetentionPolicy.TTL)
 
 	for segId, segMeta := range segments {
 		// Only consider segments that are truncated
@@ -589,15 +593,7 @@ func (l *logWriterImpl) cleanupTruncatedSegmentsIfNecessary(ctx context.Context)
 			continue
 		}
 
-		// Skip segments that are still within ttl protection
-		lastActiveTime := segMeta.Metadata.CreateTime
-		if segMeta.Metadata.CompletionTime > lastActiveTime {
-			lastActiveTime = segMeta.Metadata.CompletionTime
-		}
-		if segMeta.Metadata.SealedTime > lastActiveTime {
-			lastActiveTime = segMeta.Metadata.SealedTime
-		}
-		if lastActiveTime > ttlCutoffMs {
+		if withinRetention(segMeta.Metadata, ttlCutoffMs) {
 			ttlProtectedCount++
 			continue
 		}
@@ -632,28 +628,8 @@ func (l *logWriterImpl) cleanupTruncatedSegmentsIfNecessary(ctx context.Context)
 		return segmentIdsToClean[i] < segmentIdsToClean[j]
 	})
 
-	// Before starting cleanup, check for orphaned cleanup status records
-	// from segments older than the oldest pending segment. These are leftover
-	// records whose segment metadata was already deleted but cleanup status
-	// deletion was interrupted by a crash.
-	minSegId := segmentIdsToClean[0]
-	if err := l.cleanupManager.CleanupOrphanedStatuses(ctx, logId, minSegId); err != nil {
-		logger.Ctx(ctx).Warn("Failed to clean orphaned cleanup statuses",
-			zap.String("logName", logName),
-			zap.Int64("logId", logId),
-			zap.Int64("minSegmentId", minSegId),
-			zap.Error(err))
-	}
-	// Same sweep for the sibling marking records (compacted-mark distribution): their
-	// segment metadata is gone, so the records — including PENDING_MANUAL ones — are
-	// orphans; the need for a mark dies with the segment.
-	if err := l.notifyManager.CleanupOrphanedStatuses(ctx, logId, minSegId); err != nil {
-		logger.Ctx(ctx).Warn("Failed to clean orphaned compacted notify statuses",
-			zap.String("logName", logName),
-			zap.Int64("logId", logId),
-			zap.Int64("minSegmentId", minSegId),
-			zap.Error(err))
-	}
+	// A lower ID may still be retained even if this batch is eligible.
+	sweepOrphanedCleanupRecords(ctx, l.logHandle, l.cleanupManager, l.notifyManager, segments)
 
 	logger.Ctx(ctx).Info("Identified truncated segments eligible for cleanup",
 		zap.String("logName", logName),

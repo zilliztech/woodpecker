@@ -13,7 +13,9 @@
 
 Woodpecker provides ordered, durable logs for databases and stateful cloud applications. Service mode separates WAL processing from application compute: clients write to a quorum of LogStore nodes, active data is staged locally, and completed segments are compacted into object storage. Etcd provides metadata and coordination.
 
-**Service mode is released, and Woodpecker is in an ongoing release cycle.** The next phase focuses on reliability, performance, operations, and observability. The current release is [v0.1.47](https://github.com/zilliztech/woodpecker/releases/tag/v0.1.47); check the release notes and integration requirements when selecting a version.
+**Service mode is released, and Woodpecker is in an ongoing release cycle.** The next phase focuses on reliability, performance, operations, and observability. Check the [release notes](https://github.com/zilliztech/woodpecker/releases) and integration requirements when selecting a version.
+
+**Service upgrades to v0.1.51** — Upgrade servers before clients to keep writer recovery available. The new client needs a quorum of servers that explicitly confirm a durable fence. Servers through v0.1.50 omit this confirmation. If you upgrade the client first and fencing fails with an unsupported version error, retry after upgrading the servers. Embedded mode is unaffected.
 
 ## Choose your deployment
 
@@ -34,10 +36,10 @@ Read the [architecture guide](https://zilliztech.github.io/woodpecker/docs.html#
 
 Choose a complete walkthrough: [Kubernetes Service](https://zilliztech.github.io/woodpecker/docs.html#quickstart/kubernetes), [Docker Compose Service](https://zilliztech.github.io/woodpecker/docs.html#quickstart/service), or [Embedded library](https://zilliztech.github.io/woodpecker/docs.html#quickstart/embedded). Each path covers deployment, SDK configuration, application reads/writes, result verification, and cleanup.
 
-For the Compose path, install Git and Docker with Compose v2.20+, then run from a current source checkout containing the tutorial files:
+For the Compose path, install Git and Docker with Compose v2.20+. Use the v0.1.50 checkout for a client compatible with the example's pinned server image.
 
 ```bash
-git clone --depth 1 https://github.com/zilliztech/woodpecker.git
+git clone --depth 1 --branch v0.1.50 https://github.com/zilliztech/woodpecker.git
 cd woodpecker
 docker compose -f docs/quickstart/compose.yaml --profile service up -d --wait --wait-timeout 180 etcd minio wp-0 wp-1 wp-2
 docker compose -f docs/quickstart/compose.yaml build client

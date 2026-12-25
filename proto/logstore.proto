@@ -166,7 +166,12 @@ message FenceSegmentRequest {
 
 message FenceSegmentResponse {
   Status status = 1 ;
+  // Physical tail of this replica, even when its footer records another LAC.
   int64 last_entry_id = 2;
+  // A successful service fence must survive restart. Absent on legacy servers.
+  optional bool durable_fence = 3;
+  // The immutable completion boundary, if already finalized. -1 is an empty segment.
+  optional int64 finalized_lac = 4;
 }
 
 message CompleteSegmentRequest {

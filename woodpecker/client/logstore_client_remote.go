@@ -31,6 +31,7 @@ import (
 	"github.com/zilliztech/woodpecker/common/logger"
 	"github.com/zilliztech/woodpecker/common/werr"
 	"github.com/zilliztech/woodpecker/proto"
+	"github.com/zilliztech/woodpecker/server/storage"
 )
 
 var _ LogStoreClient = (*logStoreClientRemote)(nil)
@@ -318,17 +319,28 @@ func (l *logStoreClientRemote) ReadEntriesBatchAdv(ctx context.Context, bucketNa
 	return resp.GetResult(), nil
 }
 
-func (l *logStoreClientRemote) FenceSegment(ctx context.Context, bucketName string, rootPath string, logId int64, segmentId int64) (lastEntryId int64, err error) {
+func (l *logStoreClientRemote) FenceSegment(ctx context.Context, bucketName string, rootPath string, logId int64, segmentId int64) (result storage.FenceResult, err error) {
 	defer func() { l.maybeDropCachedConn(err) }()
 	resp, err := l.innerClient.FenceSegment(ctx, &proto.FenceSegmentRequest{BucketName: bucketName, RootPath: rootPath, LogId: logId, SegmentId: segmentId})
 	if err != nil {
-		return -1, err
+		return result, err
 	}
 	fenceErr := werr.Error(resp.GetStatus())
 	if fenceErr != nil {
-		return -1, fenceErr
+		return result, fenceErr
 	}
-	return resp.GetLastEntryId(), nil
+	// A successful in-memory fence can disappear before Complete on restart.
+	if resp == nil || resp.DurableFence == nil {
+		return result, werr.ErrUnsupportedVersionError.WithCauseErrMsg(
+			fmt.Sprintf("node %s did not confirm a durable fence. Upgrade Woodpecker Server to v0.1.51 or later", l.target),
+		)
+	}
+	if !resp.GetDurableFence() {
+		return result, werr.ErrFileWriterFenceFailed.WithCauseErrMsg(
+			fmt.Sprintf("node %s could not persist the segment fence", l.target),
+		)
+	}
+	return storage.FenceResult{LastEntryID: resp.GetLastEntryId(), Durable: true, FinalizedLAC: resp.FinalizedLac}, nil
 }
 
 func (l *logStoreClientRemote) GetLastAddConfirmed(ctx context.Context, bucketName string, rootPath string, logId int64, segmentId int64) (lastEntryId int64, err error) {

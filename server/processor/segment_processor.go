@@ -55,7 +55,7 @@ type SegmentProcessor interface {
 	// per entry (same order as input).
 	AddEntryBatch(ctx context.Context, entries []*proto.LogEntry, resultChs []channel.ResultChannel) ([]int64, error)
 	ReadBatchEntriesAdv(ctx context.Context, fromEntryId int64, maxEntries int64, lastReadState *proto.LastReadState) (*proto.BatchReadResult, error)
-	Fence(ctx context.Context) (int64, error)
+	Fence(ctx context.Context) (storage.FenceResult, error)
 	Complete(ctx context.Context, lac int64) (int64, error)
 	Compact(ctx context.Context, expectedLastEntryId int64) (*proto.SegmentMetadata, error)
 	GetSegmentLastAddConfirmed(ctx context.Context) (int64, error)
@@ -166,7 +166,12 @@ func (s *segmentProcessor) GetSegmentId() int64 {
 	return s.segId
 }
 
-func (s *segmentProcessor) Fence(ctx context.Context) (int64, error) {
+// Service writers can report a durable fence and any existing footer together.
+type fenceResultWriter interface {
+	FenceWithResult(context.Context) (storage.FenceResult, error)
+}
+
+func (s *segmentProcessor) Fence(ctx context.Context) (storage.FenceResult, error) {
 	ctx, sp := logger.NewIntentCtxWithParent(ctx, ProcessorScopeName, "Fenced")
 	defer sp.End()
 	s.updateAccessTime()
@@ -182,25 +187,29 @@ func (s *segmentProcessor) Fence(ctx context.Context) (int64, error) {
 			zap.Int64("logId", s.logId),
 			zap.Int64("segId", s.segId),
 			zap.Error(err))
-		return -1, err
+		return storage.FenceResult{LastEntryID: -1}, err
 	}
 
-	// fence
-	lastEntryID, fenceErr := writer.Fence(ctx)
-	if fenceErr != nil {
+	var result storage.FenceResult
+	if fw, ok := writer.(fenceResultWriter); ok {
+		result, err = fw.FenceWithResult(ctx)
+	} else {
+		result.LastEntryID, err = writer.Fence(ctx)
+	}
+	if err != nil {
 		logger.Ctx(ctx).Warn("Failed to fence segment",
 			zap.Int64("logId", s.logId),
 			zap.Int64("segId", s.segId),
-			zap.Error(fenceErr))
-		return -1, fenceErr
+			zap.Error(err))
+		return storage.FenceResult{LastEntryID: -1}, err
 	}
 
 	logger.Ctx(ctx).Info("Segment processor fence operation completed successfully",
 		zap.Int64("logId", s.logId),
 		zap.Int64("segId", s.segId),
-		zap.Int64("lastEntryID", lastEntryID),
+		zap.Int64("lastEntryID", result.LastEntryID),
 		zap.Duration("duration", time.Since(start)))
-	return lastEntryID, nil
+	return result, nil
 }
 
 func (s *segmentProcessor) Complete(ctx context.Context, lac int64) (int64, error) {

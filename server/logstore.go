@@ -40,6 +40,7 @@ import (
 	"github.com/zilliztech/woodpecker/common/werr"
 	"github.com/zilliztech/woodpecker/proto"
 	"github.com/zilliztech/woodpecker/server/processor"
+	"github.com/zilliztech/woodpecker/server/storage"
 	"github.com/zilliztech/woodpecker/server/storage/stagedstorage"
 )
 
@@ -59,7 +60,7 @@ type LogStore interface {
 	// the buffered id per entry (same order as input).
 	AddEntryBatch(ctx context.Context, bucketName string, rootPath string, logId int64, segmentId int64, entries []*proto.LogEntry, resultChs []channel.ResultChannel) ([]int64, error)
 	GetBatchEntriesAdv(ctx context.Context, bucketName string, rootPath string, logId int64, segmentId int64, fromEntryId int64, maxEntries int64, lastReadState *proto.LastReadState) (*proto.BatchReadResult, error)
-	FenceSegment(ctx context.Context, bucketName string, rootPath string, logId int64, segmentId int64) (int64, error)
+	FenceSegment(ctx context.Context, bucketName string, rootPath string, logId int64, segmentId int64) (storage.FenceResult, error)
 	CompleteSegment(ctx context.Context, bucketName string, rootPath string, logId int64, segmentId int64, lac int64) (int64, error)
 	CompactSegment(ctx context.Context, bucketName string, rootPath string, logId int64, segmentId int64, expectedLastEntryId int64) (*proto.SegmentMetadata, error)
 	// NotifySegmentCompacted marks a segment's local data as durably compacted in object
@@ -544,12 +545,12 @@ func (l *logStore) CompleteSegment(ctx context.Context, bucketName string, rootP
 	return segmentProcessor.Complete(ctx, lac)
 }
 
-func (l *logStore) FenceSegment(ctx context.Context, bucketName string, rootPath string, logId int64, segmentId int64) (int64, error) {
+func (l *logStore) FenceSegment(ctx context.Context, bucketName string, rootPath string, logId int64, segmentId int64) (storage.FenceResult, error) {
 	if l.stopped.Load() {
-		return -1, werr.ErrLogStoreShutdown
+		return storage.FenceResult{LastEntryID: -1}, werr.ErrLogStoreShutdown
 	}
 	if l.retired.Load() {
-		return -1, werr.ErrLogStoreRetired
+		return storage.FenceResult{LastEntryID: -1}, werr.ErrLogStoreRetired
 	}
 	ctx, sp := logger.NewIntentCtxWithParent(ctx, LogStoreScopeName, "FenceSegment")
 	defer sp.End()
@@ -568,15 +569,15 @@ func (l *logStore) FenceSegment(ctx context.Context, bucketName string, rootPath
 	if err != nil {
 		status = "error_get_processor"
 		logger.Ctx(ctx).Warn("fence segment failed", zap.Int64("logId", logId), zap.Int64("segId", segmentId), zap.Error(err))
-		return -1, err
+		return storage.FenceResult{LastEntryID: -1}, err
 	}
-	lastEntryId, fenceErr := segmentProcessor.Fence(ctx)
+	result, fenceErr := segmentProcessor.Fence(ctx)
 	if fenceErr != nil {
 		status = "error"
 		logger.Ctx(ctx).Debug("fence segment skip", zap.Int64("logId", logId), zap.Int64("segId", segmentId), zap.Error(fenceErr))
-		return -1, fenceErr
+		return storage.FenceResult{LastEntryID: -1}, fenceErr
 	}
-	return lastEntryId, nil
+	return result, nil
 }
 
 func (l *logStore) GetSegmentLastAddConfirmed(ctx context.Context, bucketName string, rootPath string, logId int64, segmentId int64) (int64, error) {

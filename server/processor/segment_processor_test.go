@@ -186,9 +186,9 @@ func TestSegmentProcessor_Fence_Success(t *testing.T) {
 	mockWriter.EXPECT().Fence(mock.Anything).Return(int64(42), nil)
 	sp.currentSegmentWriter = mockWriter
 
-	lac, err := sp.Fence(context.Background())
+	result, err := sp.Fence(context.Background())
 	assert.NoError(t, err)
-	assert.Equal(t, int64(42), lac)
+	assert.Equal(t, int64(42), result.LastEntryID)
 }
 
 func TestSegmentProcessor_Fence_WriterFenceError(t *testing.T) {
@@ -197,9 +197,9 @@ func TestSegmentProcessor_Fence_WriterFenceError(t *testing.T) {
 	mockWriter.EXPECT().Fence(mock.Anything).Return(int64(-1), fmt.Errorf("fence failed"))
 	sp.currentSegmentWriter = mockWriter
 
-	lac, err := sp.Fence(context.Background())
+	result, err := sp.Fence(context.Background())
 	assert.Error(t, err)
-	assert.Equal(t, int64(-1), lac)
+	assert.Equal(t, int64(-1), result.LastEntryID)
 }
 
 // === Complete Tests ===
@@ -846,9 +846,9 @@ func TestSegmentProcessor_Fence_WithLocalStorage(t *testing.T) {
 	sp := newLocalStorageProcessor(t)
 
 	// Writer is created on-the-fly via getOrCreateSegmentWriter
-	lac, err := sp.Fence(context.Background())
+	result, err := sp.Fence(context.Background())
 	assert.NoError(t, err)
-	assert.Equal(t, int64(-1), lac) // no data written, LAC is -1
+	assert.Equal(t, int64(-1), result.LastEntryID) // no data written, LAC is -1
 }
 
 func TestSegmentProcessor_Compact_WithLocalStorage(t *testing.T) {
@@ -1052,9 +1052,9 @@ func TestSegmentProcessor_Fence_GetOrCreateWriterError(t *testing.T) {
 	mockStorage.EXPECT().GetObject(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Return(nil, fmt.Errorf("get object failed")).Maybe()
 
-	lac, err := sp.Fence(context.Background())
+	result, err := sp.Fence(context.Background())
 	assert.Error(t, err)
-	assert.Equal(t, int64(-1), lac)
+	assert.Equal(t, int64(-1), result.LastEntryID)
 }
 
 func TestSegmentProcessor_Compact_GetOrCreateWriterError(t *testing.T) {

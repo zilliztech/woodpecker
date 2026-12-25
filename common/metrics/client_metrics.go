@@ -388,6 +388,8 @@ func RegisterClientMetricsWithRegisterer(registerer prometheus.Registerer) {
 				WpClientOpenWriterReplicaTaskLatency.WithLabelValues(op, result)
 			}
 		}
+		WpClientOpenWriterQuorumLatency.WithLabelValues("complete", "no_coverage")
+		WpClientOpenWriterReplicaTaskLatency.WithLabelValues("complete", "invalid_lac")
 		// Client read metrics
 		registerer.MustRegister(WpClientReadRequestsTotal)
 		registerer.MustRegister(WpClientReadEntriesTotal)

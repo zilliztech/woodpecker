@@ -37,7 +37,7 @@
 <td>
 <code>--max-blocks int</code>
 </td>
-<td>Stop after this many blocks per node (default: the node&#x27;s own bound)</td>
+<td>Limit blocks per node (default: one server page, or all pages with --target-lac)</td>
 </tr>
 <tr>
 <td>
@@ -51,6 +51,12 @@
 </td>
 <td>Use explicit etcd settings only; requires --etcd and --meta-prefix, skips context and Admin discovery</td>
 </tr>
+<tr>
+<td>
+<code>--target-lac int</code>
+</td>
+<td>Compare service replica footers and verified local prefixes with an OpenWriter target (requires --bucket and --root-path, read-only) (default -1)</td>
+</tr>
 </tbody>
 </table>
 <p class="small">Etcd connection flags: see <a href="cli.html#etcd-connection">CLI setup</a>.</p>
@@ -63,7 +69,7 @@
 <code>BLOCK ENTRIES READABLE RECOVERABLE STATUS
 - - - - no_local_blocks</code>
 </pre>
-<p>Walks local blocks and records to locate damage boundaries; it can report later recoverable entries despite a bad block. no_local_blocks says nothing about shared object integrity. Use actual timestamps/metadata separately; --max-blocks bounds the survey.</p>
+<p>Walks local blocks and records to locate damage boundaries. no_local_blocks leaves shared object integrity unknown. For a blocked service writer, set --target-lac to the Active segment&#x27;s pinned completion_target_lac or a verified legacy completion target. Supply --bucket and --root-path. This read-only check compares each local footer and verified prefix from block zero. It follows all pages unless you limit the survey with --max-blocks.</p>
 <details class="ops-help">
 <summary>Finding or error example</summary>
 <pre>
@@ -90,10 +96,11 @@ Flags:
       --etcd-username string            Etcd auth username; explicit per-run setting
       --from-block int                  First block to walk (default: the start of the segment)
   -h, --help                            help for inspect
-      --max-blocks int                  Stop after this many blocks per node (default: the node&#x27;s own bound)
+      --max-blocks int                  Limit blocks per node (default: one server page, or all pages with --target-lac)
       --meta-prefix string              Required full client metadata prefix
       --root-path string                Storage instance root path; pair with --bucket
-      --standalone                      Use explicit etcd settings only; requires --etcd and --meta-prefix, skips context and Admin discovery</code>
+      --standalone                      Use explicit etcd settings only; requires --etcd and --meta-prefix, skips context and Admin discovery
+      --target-lac int                  Compare service replica footers and verified local prefixes with an OpenWriter target (requires --bucket and --root-path, read-only) (default -1)</code>
 </pre>
 </details>
 </article>

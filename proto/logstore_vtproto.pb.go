@@ -321,6 +321,14 @@ func (m *FenceSegmentResponse) CloneVT() *FenceSegmentResponse {
 	r := new(FenceSegmentResponse)
 	r.Status = m.Status.CloneVT()
 	r.LastEntryId = m.LastEntryId
+	if rhs := m.DurableFence; rhs != nil {
+		tmpVal := *rhs
+		r.DurableFence = &tmpVal
+	}
+	if rhs := m.FinalizedLac; rhs != nil {
+		tmpVal := *rhs
+		r.FinalizedLac = &tmpVal
+	}
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -1279,6 +1287,12 @@ func (this *FenceSegmentResponse) EqualVT(that *FenceSegmentResponse) bool {
 		return false
 	}
 	if this.LastEntryId != that.LastEntryId {
+		return false
+	}
+	if p, q := this.DurableFence, that.DurableFence; (p == nil && q != nil) || (p != nil && (q == nil || *p != *q)) {
+		return false
+	}
+	if p, q := this.FinalizedLac, that.FinalizedLac; (p == nil && q != nil) || (p != nil && (q == nil || *p != *q)) {
 		return false
 	}
 	return string(this.unknownFields) == string(that.unknownFields)
@@ -2848,6 +2862,21 @@ func (m *FenceSegmentResponse) MarshalToSizedBufferVT(dAtA []byte) (int, error) 
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
+	}
+	if m.FinalizedLac != nil {
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(*m.FinalizedLac))
+		i--
+		dAtA[i] = 0x20
+	}
+	if m.DurableFence != nil {
+		i--
+		if *m.DurableFence {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x18
 	}
 	if m.LastEntryId != 0 {
 		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.LastEntryId))
@@ -4681,6 +4710,12 @@ func (m *FenceSegmentResponse) SizeVT() (n int) {
 	}
 	if m.LastEntryId != 0 {
 		n += 1 + protohelpers.SizeOfVarint(uint64(m.LastEntryId))
+	}
+	if m.DurableFence != nil {
+		n += 2
+	}
+	if m.FinalizedLac != nil {
+		n += 1 + protohelpers.SizeOfVarint(uint64(*m.FinalizedLac))
 	}
 	n += len(m.unknownFields)
 	return n
@@ -7530,6 +7565,47 @@ func (m *FenceSegmentResponse) UnmarshalVT(dAtA []byte) error {
 					break
 				}
 			}
+		case 3:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field DurableFence", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			b := bool(v != 0)
+			m.DurableFence = &b
+		case 4:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field FinalizedLac", wireType)
+			}
+			var v int64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.FinalizedLac = &v
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
@@ -13731,6 +13807,47 @@ func (m *FenceSegmentResponse) UnmarshalVTUnsafe(dAtA []byte) error {
 					break
 				}
 			}
+		case 3:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field DurableFence", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			b := bool(v != 0)
+			m.DurableFence = &b
+		case 4:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field FinalizedLac", wireType)
+			}
+			var v int64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.FinalizedLac = &v
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])

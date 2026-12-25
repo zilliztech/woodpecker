@@ -42,18 +42,21 @@ import (
 	"github.com/zilliztech/woodpecker/mocks/mocks_meta"
 	"github.com/zilliztech/woodpecker/mocks/mocks_objectstorage"
 	"github.com/zilliztech/woodpecker/proto"
+	"github.com/zilliztech/woodpecker/server/storage"
 	"github.com/zilliztech/woodpecker/server/storage/stagedstorage"
 	"github.com/zilliztech/woodpecker/woodpecker/client"
 )
 
 type quorumFastClient struct {
 	client.LogStoreClient
-	fence    func(context.Context) (int64, error)
-	complete func(context.Context, int64) (int64, error)
+	fence        func(context.Context) (int64, error)
+	finalizedLAC *int64
+	complete     func(context.Context, int64) (int64, error)
 }
 
-func (c *quorumFastClient) FenceSegment(ctx context.Context, _, _ string, _, _ int64) (int64, error) {
-	return c.fence(ctx)
+func (c *quorumFastClient) FenceSegment(ctx context.Context, _, _ string, _, _ int64) (storage.FenceResult, error) {
+	tail, err := c.fence(ctx)
+	return storage.FenceResult{LastEntryID: tail, Durable: err == nil, FinalizedLAC: c.finalizedLAC}, err
 }
 
 func (c *quorumFastClient) CompleteSegment(ctx context.Context, _, _ string, _, _, lac int64) (int64, error) {
@@ -176,9 +179,9 @@ func TestFenceQuorumEqualTailsLetSlowReplicaFinish(t *testing.T) {
 				h, q := newQuorumFastHandle(clients, "service")
 				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 				defer cancel()
-				lac, err := h.fenceSegmentQuorum(ctx, q, returnOnSafeQuorum)
+				fence, err := h.fenceSegmentQuorum(ctx, q, returnOnSafeQuorum)
 				require.NoError(t, err)
-				require.Equal(t, tail, lac)
+				require.Equal(t, tail, fence.lac)
 				require.NoError(t, ctx.Err(), "must not consume or cancel the caller budget")
 				cancel()
 				close(release)
@@ -224,7 +227,7 @@ func TestFenceQuorumUnequalTailsWaitForThirdResult(t *testing.T) {
 				err error
 			}
 			done := make(chan result, 1)
-			go func() { lac, err := h.fenceSegmentQuorum(ctx, q, returnOnSafeQuorum); done <- result{lac, err} }()
+			go func() { fence, err := h.fenceSegmentQuorum(ctx, q, returnOnSafeQuorum); done <- result{fence.lac, err} }()
 			fast.Wait()
 			select {
 			case got := <-done:
@@ -276,9 +279,9 @@ func TestFenceQuorumFiveReplicas(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				start := time.Now()
-				lac, err := h.fenceSegmentQuorum(ctx, q, tc.wait)
+				fence, err := h.fenceSegmentQuorum(ctx, q, tc.wait)
 				require.NoError(t, err)
-				require.Equal(t, tc.wantLAC, lac)
+				require.Equal(t, tc.wantLAC, fence.lac)
 				require.Equal(t, time.Duration(tc.wantReplies)*time.Second, time.Since(start))
 				cancel()
 				for range clients {
@@ -358,8 +361,9 @@ func TestCompleteQuorumMixedTailsCanCompactEmptyTarget(t *testing.T) {
 	cfg.Woodpecker.Storage.RootPath = os.TempDir()
 	store := mocks_objectstorage.NewObjectStorage(t)
 	const footer = "root/1/0/footer.blk"
-	missing := errors.New("remote footer missing")
+	missing := errors.New("object missing")
 	store.EXPECT().StatObject(mock.Anything, "bucket", footer, mock.Anything, mock.Anything).Return(0, false, missing)
+	store.EXPECT().StatObject(mock.Anything, "bucket", "root/1/0/m_0.blk", mock.Anything, mock.Anything).Return(0, false, missing).Once()
 	store.EXPECT().IsObjectNotExistsError(missing).Return(true)
 	store.EXPECT().PutObject(mock.Anything, "bucket", footer, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
 
@@ -397,8 +401,9 @@ func TestCompleteQuorumMixedTailsCanCompactEmptyTarget(t *testing.T) {
 			complete: nonEmpty.Finalize,
 		},
 	}, "service")
-	lac, err := h.fenceSegmentQuorum(ctx, q, returnOnSafeQuorum)
+	fence, err := h.fenceSegmentQuorum(ctx, q, returnOnSafeQuorum)
 	require.NoError(t, err)
+	lac := fence.lac
 	require.EqualValues(t, -1, lac)
 	close(allowFenceC)
 	require.NoError(t, h.completeSegmentQuorum(ctx, q, lac, returnOnSafeQuorum))
@@ -417,8 +422,9 @@ func TestCompleteQuorumWaitsForOnlyReplicaThatCanCompact(t *testing.T) {
 	require.NoError(t, err)
 	cfg.Woodpecker.Storage.RootPath = os.TempDir()
 	store := mocks_objectstorage.NewObjectStorage(t)
-	missing := errors.New("remote footer missing")
+	missing := errors.New("object missing")
 	store.EXPECT().StatObject(mock.Anything, "bucket", "root/1/0/footer.blk", mock.Anything, mock.Anything).Return(0, false, missing)
+	store.EXPECT().StatObject(mock.Anything, "bucket", "root/1/0/m_1.blk", mock.Anything, mock.Anything).Return(0, false, missing).Once()
 	store.EXPECT().IsObjectNotExistsError(missing).Return(true)
 	store.EXPECT().PutObject(mock.Anything, "bucket", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 	covering, err := stagedstorage.NewStagedFileWriter(ctx, "bucket", "root", t.TempDir(), 1, 0, store, cfg)
@@ -451,7 +457,8 @@ func TestCompleteQuorumWaitsForOnlyReplicaThatCanCompact(t *testing.T) {
 	var lac int64
 	synctest.Test(t, func(t *testing.T) {
 		check := trackRecoveryMetrics(t)
-		lac, err = h.fenceSegmentQuorum(t.Context(), q, returnOnSafeQuorum)
+		fence, err := h.fenceSegmentQuorum(t.Context(), q, returnOnSafeQuorum)
+		lac = fence.lac
 		require.NoError(t, err)
 		require.EqualValues(t, 1, lac)
 		// Virtual time advances to A's reply after the fast replies have arrived.
@@ -472,7 +479,7 @@ func TestCompleteQuorumWithoutCoverageWaitsForLastOutcome(t *testing.T) {
 		replyAfter time.Duration
 		wantErr    error
 	}{
-		{"last replica returns an error", time.Second, nil},
+		{"last replica returns an error", time.Second, werr.ErrSegmentNoQualifiedReplica},
 		{"caller deadline expires first", time.Minute, context.DeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -493,6 +500,111 @@ func TestCompleteQuorumWithoutCoverageWaitsForLastOutcome(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 				defer cancel()
 				require.ErrorIs(t, h.completeSegmentQuorum(ctx, q, 100, returnOnSafeQuorum), tc.wantErr)
+			})
+		})
+	}
+}
+
+func TestCompleteQuorumReportsCoverageAndAlignmentSeparately(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		check := trackRecoveryMetrics(t)
+		short := &quorumFastClient{complete: func(context.Context, int64) (int64, error) { return 0, nil }}
+		mismatch := &quorumFastClient{complete: func(context.Context, int64) (int64, error) {
+			return 1, werr.ErrInvalidLACAlignment.WithCauseErrMsg("already finalized at 0")
+		}}
+		h, q := newQuorumFastHandle([]*quorumFastClient{short, short, mismatch}, "service")
+		require.ErrorIs(t, h.completeSegmentQuorum(t.Context(), q, 1, returnOnSafeQuorum), werr.ErrSegmentNoQualifiedReplica)
+		check(map[string]recoveryObservation{
+			"quorum/complete/no_coverage": {1, 0},
+			"task/complete/success":       {2, 0},
+			"task/complete/invalid_lac":   {1, 0},
+		})
+	})
+}
+
+func expectCompletionTarget(md *mocks_meta.MetadataProvider, h *segmentHandleImpl, target int64) {
+	md.EXPECT().UpdateSegmentMetadata(mock.Anything, h.logName, h.logId, mock.MatchedBy(func(m *meta.SegmentMeta) bool {
+		return m.Metadata.State == proto.SegmentState_Active && m.Metadata.LastEntryId == -1 &&
+			m.Metadata.CompletionTime == 0 && m.Metadata.CompletionTargetLac != nil && *m.Metadata.CompletionTargetLac == target
+	}), proto.SegmentState_Active).Run(func(_ context.Context, _ string, _ int64, m *meta.SegmentMeta, _ proto.SegmentState) {
+		m.Revision = 2
+	}).Return(nil).Once()
+}
+
+func TestFenceAndCompleteRetriesMissingCoverageAtFixedTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		attempts int
+		wantErr  error
+	}{
+		{"covering reply lost once", 2, nil},
+		{"covering replica stays unavailable", 3, werr.ErrSegmentNoQualifiedReplica},
+		{"caller deadline during retry delay", 1, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const target int64 = 1
+				var fences [3]int
+				var targets [3][]int64
+				var clients []*quorumFastClient
+				for i, tail := range []int64{-1, 1, 0} {
+					clients = append(clients, &quorumFastClient{
+						fence: func(context.Context) (int64, error) {
+							fences[i]++
+							if i == 0 {
+								return -1, errors.New("fence reply lost")
+							}
+							return tail, nil
+						},
+						complete: func(_ context.Context, lac int64) (int64, error) {
+							targets[i] = append(targets[i], lac)
+							if i == 1 && (tc.wantErr != nil || len(targets[i]) == 1) {
+								return -1, errors.New("complete reply lost")
+							}
+							return tail, nil
+						},
+					})
+				}
+				h, q := newQuorumFastHandle(clients, "service")
+				h.quorumInfo = q
+				md := mocks_meta.NewMetadataProvider(t)
+				h.metadata = md
+				h.segmentMetaCache.Store(&meta.SegmentMeta{Revision: 1, Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Active, LastEntryId: -1, Quorum: q}})
+				expectCompletionTarget(md, h, target)
+				if tc.wantErr == nil {
+					md.EXPECT().UpdateSegmentMetadata(mock.Anything, h.logName, h.logId, mock.MatchedBy(func(m *meta.SegmentMeta) bool {
+						return m.Revision == 2 && m.Metadata.State == proto.SegmentState_Completed && m.Metadata.LastEntryId == target && m.Metadata.CompletionTargetLac == nil
+					}), proto.SegmentState_Active).Return(nil).Once()
+					md.EXPECT().GetSegmentMetadata(mock.Anything, h.logName, h.segmentId).Return(
+						&meta.SegmentMeta{Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Completed, LastEntryId: target, Quorum: q}}, nil).Once()
+				}
+				ctx := t.Context()
+				if tc.wantErr == context.DeadlineExceeded {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, time.Millisecond)
+					defer cancel()
+				}
+				lac, err := h.FenceAndComplete(ctx)
+				synctest.Wait()
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Equal(t, [3]int{1, 1, 1}, fences)
+				for _, calls := range targets {
+					require.Len(t, calls, tc.attempts)
+					for _, got := range calls {
+						require.Equal(t, target, got)
+					}
+				}
+				if tc.wantErr != nil {
+					require.EqualValues(t, -1, lac)
+					require.EqualValues(t, -1, h.confirmedLAC())
+					require.Equal(t, proto.SegmentState_Active, h.segmentMetaCache.Load().Metadata.State)
+					require.Equal(t, target, h.segmentMetaCache.Load().Metadata.GetCompletionTargetLac())
+					require.False(t, h.fencedState.Load())
+					return
+				}
+				require.Equal(t, target, lac)
+				require.Equal(t, target, h.confirmedLAC())
+				require.Equal(t, proto.SegmentState_Completed, h.segmentMetaCache.Load().Metadata.State)
 			})
 		})
 	}
@@ -546,6 +658,11 @@ func TestCompleteQuorumSingleEmbeddedReplica(t *testing.T) {
 				err := h.completeSegmentQuorum(t.Context(), q, target, returnOnSafeQuorum)
 				if tc.err != nil {
 					require.True(t, werr.ErrAppendOpQuorumFailed.Is(err))
+					require.EqualValues(t, -1, h.confirmedLAC())
+					return
+				}
+				if tc.tail < target {
+					require.ErrorIs(t, err, werr.ErrSegmentNoQualifiedReplica)
 					require.EqualValues(t, -1, h.confirmedLAC())
 					return
 				}
@@ -640,7 +757,8 @@ func TestRecoverySlowReplicaFencesBeforeCompleting(t *testing.T) {
 		h.quorumInfo = q
 		md := mocks_meta.NewMetadataProvider(t)
 		h.metadata = md
-		h.segmentMetaCache.Store(&meta.SegmentMeta{Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Active, Quorum: q}})
+		h.segmentMetaCache.Store(&meta.SegmentMeta{Revision: 1, Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Active, LastEntryId: -1, Quorum: q}})
+		expectCompletionTarget(md, h, tail)
 		md.EXPECT().UpdateSegmentMetadata(mock.Anything, h.logName, h.logId, mock.Anything, proto.SegmentState_Active).Return(nil).Once()
 		md.EXPECT().GetSegmentMetadata(mock.Anything, h.logName, h.segmentId).Return(
 			&meta.SegmentMeta{Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Completed, LastEntryId: tail, Quorum: q}}, nil).Once()

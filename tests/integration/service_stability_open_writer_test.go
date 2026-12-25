@@ -38,6 +38,7 @@ import (
 	"github.com/zilliztech/woodpecker/common/objectstorage"
 	"github.com/zilliztech/woodpecker/meta"
 	"github.com/zilliztech/woodpecker/proto"
+	"github.com/zilliztech/woodpecker/server/storage"
 	"github.com/zilliztech/woodpecker/tests/utils"
 	"github.com/zilliztech/woodpecker/tests/utils/stability"
 	"github.com/zilliztech/woodpecker/woodpecker/client"
@@ -116,11 +117,11 @@ func (c *openWriterClient) record(operation string, seg int64, started time.Time
 	c.pool.mu.Unlock()
 }
 
-func (c *openWriterClient) FenceSegment(ctx context.Context, bucket, root string, logID, seg int64) (int64, error) {
+func (c *openWriterClient) FenceSegment(ctx context.Context, bucket, root string, logID, seg int64) (storage.FenceResult, error) {
 	start := time.Now()
-	last, err := c.LogStoreClient.FenceSegment(ctx, bucket, root, logID, seg)
-	c.record("fence", seg, start, last, err)
-	return last, err
+	result, err := c.LogStoreClient.FenceSegment(ctx, bucket, root, logID, seg)
+	c.record("fence", seg, start, result.LastEntryID, err)
+	return result, err
 }
 
 func (c *openWriterClient) CompleteSegment(ctx context.Context, bucket, root string, logID, seg, lac int64) (int64, error) {

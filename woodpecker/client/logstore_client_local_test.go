@@ -27,6 +27,7 @@ import (
 	"github.com/zilliztech/woodpecker/common/channel"
 	mocks_server "github.com/zilliztech/woodpecker/mocks/mocks_server"
 	"github.com/zilliztech/woodpecker/proto"
+	"github.com/zilliztech/woodpecker/server/storage"
 )
 
 func newLocalClientWithMock(t *testing.T) (*logStoreClientLocal, *mocks_server.LogStore) {
@@ -173,11 +174,11 @@ func TestLocalClient_FenceSegment_Success(t *testing.T) {
 	ctx := context.Background()
 
 	mockStore.EXPECT().FenceSegment(mock.Anything, "bucket", "root", int64(1), int64(0)).
-		Return(int64(50), nil)
+		Return(storage.FenceResult{LastEntryID: 50}, nil)
 
-	lastEntryId, err := client.FenceSegment(ctx, "bucket", "root", 1, 0)
+	result, err := client.FenceSegment(ctx, "bucket", "root", 1, 0)
 	assert.NoError(t, err)
-	assert.Equal(t, int64(50), lastEntryId)
+	assert.Equal(t, int64(50), result.LastEntryID)
 }
 
 func TestLocalClient_FenceSegment_Error(t *testing.T) {
@@ -187,11 +188,11 @@ func TestLocalClient_FenceSegment_Error(t *testing.T) {
 	expectedErr := fmt.Errorf("fence failed")
 
 	mockStore.EXPECT().FenceSegment(mock.Anything, "bucket", "root", int64(1), int64(0)).
-		Return(int64(-1), expectedErr)
+		Return(storage.FenceResult{LastEntryID: -1}, expectedErr)
 
-	lastEntryId, err := client.FenceSegment(ctx, "bucket", "root", 1, 0)
+	result, err := client.FenceSegment(ctx, "bucket", "root", 1, 0)
 	assert.Error(t, err)
-	assert.Equal(t, int64(-1), lastEntryId)
+	assert.Equal(t, int64(-1), result.LastEntryID)
 	assert.Equal(t, expectedErr, err)
 }
 

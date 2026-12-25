@@ -28,6 +28,7 @@ import (
 	"github.com/zilliztech/woodpecker/common/werr"
 	"github.com/zilliztech/woodpecker/mocks/mocks_server/mocks_segment"
 	"github.com/zilliztech/woodpecker/server/processor"
+	"github.com/zilliztech/woodpecker/server/storage"
 )
 
 // A retired node must refuse to participate in segment lifecycle. Without this, a peer whose
@@ -115,13 +116,13 @@ func TestLogStore_Decommissioning_StillServesSegmentLifecycleOps(t *testing.T) {
 	store.RejectNewWrites() // decommissioning, not retired
 
 	mp := mocks_segment.NewSegmentProcessor(t)
-	mp.EXPECT().Fence(mock.Anything).Return(int64(4), nil).Once()
+	mp.EXPECT().Fence(mock.Anything).Return(storage.FenceResult{LastEntryID: 4}, nil).Once()
 	mp.EXPECT().Complete(mock.Anything, int64(4)).Return(int64(4), nil).Once()
 	store.segmentProcessors[GetLogKey(testBucketName, testRootPath, testLogId)] = map[int64]processor.SegmentProcessor{segId: mp}
 
-	lastEntryId, err := store.FenceSegment(ctx, testBucketName, testRootPath, testLogId, segId)
+	result, err := store.FenceSegment(ctx, testBucketName, testRootPath, testLogId, segId)
 	require.NoError(t, err)
-	assert.Equal(t, int64(4), lastEntryId)
+	assert.Equal(t, int64(4), result.LastEntryID)
 
 	_, err = store.CompleteSegment(ctx, testBucketName, testRootPath, testLogId, segId, 4)
 	require.NoError(t, err)

@@ -23,6 +23,14 @@ import (
 	"github.com/zilliztech/woodpecker/common/channel"
 )
 
+// FenceResult separates this replica's physical tail from the global completion
+// boundary. FinalizedLAC is absent until the replica has an immutable footer.
+type FenceResult struct {
+	LastEntryID  int64
+	Durable      bool
+	FinalizedLAC *int64
+}
+
 // Writer defines the interface for writing log entries to different storage backends
 //
 //go:generate mockery --dir=./server/storage --name=Writer --structname=Writer --output=mocks/mocks_server/mocks_storage --filename=mock_writer.go --with-expecter=true  --outpkg=mocks_storage

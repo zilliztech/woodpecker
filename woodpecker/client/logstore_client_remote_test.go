@@ -407,15 +407,47 @@ func TestRemoteClient_ReadEntriesBatchAdv_StatusError(t *testing.T) {
 }
 
 func TestRemoteClient_FenceSegment_Success(t *testing.T) {
-	client, mockClient := newRemoteClientWithMock(t)
-	ctx := context.Background()
+	c, rpc := newRemoteClientWithMock(t)
+	ctx := t.Context()
+	durable := true
+	zero := int64(0)
+	rpc.On("FenceSegment", ctx, mock.AnythingOfType("*proto.FenceSegmentRequest")).
+		Return(&proto.FenceSegmentResponse{LastEntryId: 50, DurableFence: &durable, FinalizedLac: &zero}, nil)
+	result, err := c.FenceSegment(ctx, "bucket", "root", 1, 0)
+	require.NoError(t, err)
+	assert.True(t, result.Durable)
+	assert.EqualValues(t, 50, result.LastEntryID)
+	require.NotNil(t, result.FinalizedLAC)
+	assert.Zero(t, *result.FinalizedLAC)
+}
 
-	mockClient.On("FenceSegment", ctx, mock.AnythingOfType("*proto.FenceSegmentRequest")).
-		Return(&proto.FenceSegmentResponse{LastEntryId: 50}, nil)
-
-	lastEntryId, err := client.FenceSegment(ctx, "bucket", "root", 1, 0)
-	assert.NoError(t, err)
-	assert.Equal(t, int64(50), lastEntryId)
+func TestRemoteClient_FenceSegment_RequiresDurability(t *testing.T) {
+	no := false
+	for _, tc := range []struct {
+		name    string
+		proof   *bool
+		want    error
+		message string
+	}{
+		{"legacy", nil, werr.ErrUnsupportedVersionError, "v0.1.51"},
+		{"not persisted", &no, werr.ErrFileWriterFenceFailed, "could not persist"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, rpc := newRemoteClientWithMock(t)
+			c.target = "node-A"
+			response := &proto.FenceSegmentResponse{Status: werr.Success(), LastEntryId: -1, DurableFence: tc.proof}
+			// Verify that an explicit false survives the wire encoding.
+			data, err := response.MarshalVT()
+			require.NoError(t, err)
+			var decoded proto.FenceSegmentResponse
+			require.NoError(t, decoded.UnmarshalVT(data))
+			rpc.On("FenceSegment", mock.Anything, mock.Anything).Return(&decoded, nil)
+			_, err = c.FenceSegment(t.Context(), "bucket", "root", 1, 0)
+			require.ErrorIs(t, err, tc.want)
+			require.ErrorContains(t, err, "node-A")
+			require.ErrorContains(t, err, tc.message)
+		})
+	}
 }
 
 func TestRemoteClient_FenceSegment_GrpcError(t *testing.T) {
@@ -940,12 +972,14 @@ func TestRemoteClient_DoesNotEvictOnSuccess(t *testing.T) {
 	client := &logStoreClientRemote{innerClient: mockClient, pool: pool, target: "pod-3.headless:18080"}
 	ctx := context.Background()
 
+	durable := true
 	mockClient.On("FenceSegment", mock.Anything, mock.Anything).
-		Return(&proto.FenceSegmentResponse{Status: werr.Success(), LastEntryId: 42}, nil)
+		Return(&proto.FenceSegmentResponse{Status: werr.Success(), LastEntryId: 42, DurableFence: &durable}, nil)
 
-	lastId, err := client.FenceSegment(ctx, "bucket", "root", 1, 0)
+	result, err := client.FenceSegment(ctx, "bucket", "root", 1, 0)
 	assert.NoError(t, err)
-	assert.Equal(t, int64(42), lastId)
+	assert.Equal(t, int64(42), result.LastEntryID)
+	assert.Nil(t, result.FinalizedLAC)
 	assert.Empty(t, pool.cleared, "successful RPCs must never evict the cached connection")
 }
 

@@ -185,12 +185,8 @@ func (s *segmentCleanupManagerImpl) handleExistingCleanupStatus(
 				zap.Int64("logId", logId),
 				zap.Int64("segmentId", segmentId))
 		}
-		// Also reap the sibling compacted-mark distribution record (root/marking/<log>/<seg>).
-		// The auditor's marking orphan sweep only removes records BELOW the batch's minSegId, so
-		// the log's last-truncated segment would otherwise never be swept — its COMPLETED /
-		// PENDING_MANUAL record would linger in etcd (and in `wp marking list`) until the whole
-		// log is deleted. The need for a mark dies with the segment, so delete it here too;
-		// best-effort, since the sweep still covers the non-last-segment cases.
+		// Remove the marking record now. An older retained segment can
+		// keep this ID above the orphan sweep bound for several cycles.
 		if deleteNotifyErr := s.metadata.DeleteSegmentCompactedNotifyStatus(ctx, logId, segmentId); deleteNotifyErr != nil {
 			logger.Ctx(ctx).Warn("failed to clean compacted notify status for truncated segment", zap.String("logName", logName), zap.Int64("logId", logId), zap.Int64("segmentId", segmentId), zap.Error(deleteNotifyErr))
 		}
@@ -542,11 +538,8 @@ func (s *segmentCleanupManagerImpl) updateCleanupStatusWithResults(
 	return status, nil
 }
 
-// CleanupOrphanedStatuses cleans up orphaned cleanup status records for a log.
-// It lists all cleanup statuses for the given log and deletes any whose segmentId
-// is less than minSegmentId. These records are orphaned because their segment metadata
-// has already been deleted (segments are cleaned in ascending order), but the cleanup
-// status deletion was interrupted (e.g., by a crash).
+// CleanupOrphanedStatuses deletes leftover records below the smallest
+// segment ID still present in metadata.
 func (s *segmentCleanupManagerImpl) CleanupOrphanedStatuses(ctx context.Context, logId int64, minSegmentId int64) error {
 	// List all cleanup statuses for this log
 	allStatuses, err := s.metadata.ListSegmentCleanupStatus(ctx, logId)
@@ -568,8 +561,6 @@ func (s *segmentCleanupManagerImpl) CleanupOrphanedStatuses(ctx context.Context,
 			continue
 		}
 
-		// This cleanup status is for a segment older than the oldest pending segment,
-		// meaning its segment metadata has already been deleted — this is an orphan.
 		orphanCount++
 		logger.Ctx(ctx).Info("Found orphaned cleanup status, deleting",
 			zap.Int64("logId", logId),

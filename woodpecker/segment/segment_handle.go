@@ -1008,8 +1008,9 @@ func (s *segmentHandleImpl) doCloseWritingAndUpdateMetaIfNecessaryUnsafe(ctx con
 		return nil
 	}
 
-	if lastFlushedEntryId == -1 {
-		// Segment metadata is updated immediately with an exact last flushed entry ID; otherwise, it is updated asynchronously by the auditor.
+	// A pinned -1 is a completed empty segment. Without a decision, leave
+	// the unknown boundary for the auditor as before.
+	if lastFlushedEntryId == -1 && currentSegmentMeta.Metadata.CompletionTargetLac == nil {
 		return nil
 	}
 
@@ -1017,6 +1018,7 @@ func (s *segmentHandleImpl) doCloseWritingAndUpdateMetaIfNecessaryUnsafe(ctx con
 	logIdStr := strconv.FormatInt(s.logId, 10)
 	newSegmentMetadata := currentSegmentMeta.Metadata.CloneVT()
 	newSegmentMetadata.State = proto.SegmentState_Completed
+	newSegmentMetadata.CompletionTargetLac = nil
 	newSegmentMetadata.Size = s.committedBytes() // Update with approximate segment file size, only use for metrics
 	newSegmentMetadata.LastEntryId = lastFlushedEntryId
 	newSegmentMetadata.CompletionTime = time.Now().UnixMilli()
@@ -1175,9 +1177,7 @@ func (s *segmentHandleImpl) doComplete(ctx context.Context) (int64, error) {
 	return lastAddConfirmed, s.completePrepared(ctx, quorumInfo, lastAddConfirmed)
 }
 
-// prepareComplete fences the quorum and fixes the authoritative target LAC for
-// one completion lifecycle. Callers that retry Complete RPCs must reuse the
-// returned target rather than fencing again and changing the target mid-flight.
+// prepareComplete fixes the target once for all Complete RPC retries.
 func (s *segmentHandleImpl) prepareComplete(ctx context.Context) (*proto.QuorumInfo, int64, error) {
 	// Get quorum information for complete operation
 	quorumInfo, err := s.GetQuorumInfo(ctx)
@@ -1190,17 +1190,135 @@ func (s *segmentHandleImpl) prepareComplete(ctx context.Context) (*proto.QuorumI
 		return nil, -1, err
 	}
 
-	lastAddConfirmed, fencedErr := s.fenceSegmentQuorum(ctx, quorumInfo, waitForAllReplicas)
+	lastAddConfirmed, fencedErr := s.fenceForCompletion(ctx, quorumInfo, waitForAllReplicas)
 	if fencedErr != nil {
-		logger.Ctx(ctx).Warn("quorum fence segment failed",
+		logger.Ctx(ctx).Warn("Failed to establish segment completion target",
 			zap.String("logName", s.logName),
 			zap.Int64("logId", s.logId),
 			zap.Int64("segmentId", s.segmentId),
 			zap.Error(fencedErr))
 		return nil, -1, fencedErr
 	}
-	lastAddConfirmed = s.preserveKnownCompletionLAC(ctx, lastAddConfirmed)
 	return quorumInfo, lastAddConfirmed, nil
+}
+
+// A new Fence is required even on recovery to fence restarted replicas. Its
+// replies can change, but a service replica may already have an immutable
+// footer from an earlier Complete. Agree on one target before sending any RPC
+// that can write a footer, without publishing it as a confirmed entry.
+func (s *segmentHandleImpl) fenceForCompletion(ctx context.Context, quorum *proto.QuorumInfo, wait quorumWaitPolicy) (int64, error) {
+	fence, err := s.fenceSegmentQuorum(ctx, quorum, wait)
+	if err != nil {
+		return -1, err
+	}
+	if !s.cfg.Woodpecker.Storage.IsStorageService() {
+		return s.preserveKnownCompletionLAC(ctx, fence.lac), nil
+	}
+
+	current := s.segmentMetaCache.Load()
+	// Revision zero would match a missing etcd key and recreate the segment.
+	if current.Metadata.State != proto.SegmentState_Active || current.Revision <= 0 {
+		return -1, werr.ErrMetadataRevisionInvalid
+	}
+	if current.Metadata.CompletionTargetLac == nil {
+		current, err = s.resolveCompletionTarget(ctx, current, fence, int(quorum.Aq))
+		if err != nil {
+			return -1, err
+		}
+	}
+	target := *current.Metadata.CompletionTargetLac
+	if confirmed := s.confirmedLAC(); target < -1 || target < confirmed {
+		return -1, werr.ErrInvalidLACAlignment.WithCauseErrMsg(
+			fmt.Sprintf("segment %d completion target %d conflicts with confirmed LAC %d", s.segmentId, target, confirmed))
+	}
+	if target != fence.lac {
+		logger.Ctx(ctx).Info("Using persisted completion target after Fence",
+			zap.Int64("logId", s.logId), zap.Int64("segmentId", s.segmentId),
+			zap.Int64("fenceLAC", fence.lac), zap.Int64("targetLAC", target))
+	}
+	return target, nil
+}
+
+func (s *segmentHandleImpl) resolveCompletionTarget(ctx context.Context, current *meta.SegmentMeta, fence fenceQuorumResult, aq int) (*meta.SegmentMeta, error) {
+	candidate := s.preserveKnownCompletionLAC(ctx, fence.lac)
+	if fence.footersMatch(candidate) {
+		return s.pinCompletionTarget(ctx, current, candidate)
+	}
+
+	// Another opener may have pinned a target after this handle was cached.
+	// Check for that decision before interpreting a conflict as a legacy footer.
+	latest, err := s.readCompletionTarget(ctx, current)
+	if err != nil || latest.Metadata.CompletionTargetLac != nil {
+		return latest, err
+	}
+
+	// A short replica can record a higher decision, but its footer cannot prove
+	// physical coverage or justify discarding a potentially acknowledged entry.
+	footer := fence.finalizedLACs[0]
+	if !fence.footersMatch(footer) {
+		return nil, werr.ErrFileWriterFenceFailed.WithCauseErrMsg(
+			fmt.Sprintf("log %d segment %d has conflicting finalized LACs %v, operator verification required", s.logId, s.segmentId, fence.finalizedLACs),
+		)
+	}
+	if footer < candidate {
+		return nil, werr.ErrFileWriterFenceFailed.WithCauseErrMsg(
+			fmt.Sprintf("log %d segment %d finalized LAC %d is below safe completion target %d, verify replica coverage before retrying", s.logId, s.segmentId, footer, candidate),
+		)
+	}
+	if fence.maxLastEntryID < footer {
+		return nil, werr.ErrSegmentNoQualifiedReplica.WithCauseErrMsg(
+			fmt.Sprintf("log %d segment %d highest physical tail %d is below finalized LAC %d, restore a covering replica", s.logId, s.segmentId, fence.maxLastEntryID, footer),
+		)
+	}
+	if fence.successCount < aq {
+		return nil, werr.ErrAppendOpQuorumFailed
+	}
+	return s.pinCompletionTarget(ctx, latest, footer)
+}
+
+// Only a new pin on the same Active segment may supersede this snapshot.
+// FenceAndComplete already holds the segment lock, while background completion
+// runs without it. Use the cache CAS for both paths.
+func (s *segmentHandleImpl) readCompletionTarget(ctx context.Context, current *meta.SegmentMeta) (*meta.SegmentMeta, error) {
+	winner, err := s.metadata.GetSegmentMetadata(ctx, s.logName, s.segmentId)
+	if err != nil {
+		return nil, err
+	}
+	if winner.Revision == current.Revision {
+		return current, nil
+	}
+	if winner.Revision < current.Revision || winner.Metadata.CompletionTargetLac == nil {
+		return nil, werr.ErrMetadataRevisionInvalid
+	}
+	expected := current.Metadata.CloneVT()
+	expected.CompletionTargetLac = winner.Metadata.CompletionTargetLac
+	if !expected.EqualVT(winner.Metadata) || !s.segmentMetaCache.CompareAndSwap(current, winner) {
+		return nil, werr.ErrMetadataRevisionInvalid
+	}
+	return winner, nil
+}
+
+func (s *segmentHandleImpl) pinCompletionTarget(ctx context.Context, current *meta.SegmentMeta, target int64) (*meta.SegmentMeta, error) {
+	next := &meta.SegmentMeta{Metadata: current.Metadata.CloneVT(), Revision: current.Revision}
+	next.Metadata.CompletionTargetLac = &target
+	if err := s.metadata.UpdateSegmentMetadata(ctx, s.logName, s.logId, next, proto.SegmentState_Active); err != nil {
+		if !werr.ErrMetadataRevisionInvalid.Is(err) {
+			return nil, err
+		}
+		// Another handle won the CAS, or our previous write lost its reply.
+		winner, readErr := s.readCompletionTarget(ctx, current)
+		if readErr != nil {
+			return nil, readErr
+		}
+		if winner.Metadata.CompletionTargetLac == nil {
+			return nil, err
+		}
+		return winner, nil
+	}
+	if !s.segmentMetaCache.CompareAndSwap(current, next) {
+		return nil, werr.ErrMetadataRevisionInvalid
+	}
+	return next, nil
 }
 
 func (s *segmentHandleImpl) preserveKnownCompletionLAC(ctx context.Context, fenceLAC int64) int64 {
@@ -1231,11 +1349,9 @@ func (s *segmentHandleImpl) completePrepared(ctx context.Context, quorumInfo *pr
 	return s.completeSegmentQuorum(ctx, quorumInfo, lastAddConfirmed, waitForAllReplicas)
 }
 
-// completeSegmentQuorum sends CompleteSegment requests to all quorum nodes and requires
-// ackQuorum of them to finalize at lac before Completed metadata may be published. A
-// replica whose local tail stops below lac still counts: it has durably recorded the
-// boundary, which is what stops a competing writer from closing the segment elsewhere.
-// Early return also requires a finalized replica with enough local data to compact.
+// A short replica can durably record the boundary. Publication requires
+// an ack quorum of such finalizations and at least one successful reply
+// whose local tail reaches the target, even when all RPCs have returned.
 func (s *segmentHandleImpl) completeSegmentQuorum(ctx context.Context, quorumInfo *proto.QuorumInfo, lac int64, wait quorumWaitPolicy) (retErr error) {
 	nodeCount := len(quorumInfo.Nodes)
 	ackQuorum := int(quorumInfo.Aq)
@@ -1250,12 +1366,18 @@ func (s *segmentHandleImpl) completeSegmentQuorum(ctx context.Context, quorumInf
 	}
 	canReturnEarly := wait.canReturnEarly(quorumInfo)
 	results, release := s.submitQuorumRPCs(ctx, quorumInfo, wait, "complete", &lac,
-		func(ctx context.Context, node string) (int64, error) { return s.completeSegmentOnNode(ctx, node, lac) })
+		func(ctx context.Context, node string) (int64, *int64, error) {
+			tail, err := s.completeSegmentOnNode(ctx, node, lac)
+			return tail, nil, err
+		})
 	defer release()
 
 	// Collect results from nodes
 	var finalizedResults []int64
 	var qualifiedResults []int64
+	canPublish := func() bool {
+		return len(finalizedResults) >= ackQuorum && len(qualifiedResults) > 0
+	}
 	var lastError error
 
 collect:
@@ -1277,7 +1399,7 @@ collect:
 			// A pending RPC may still be finalizing the only replica that can compact at lac.
 			// Early return assumes len(Nodes) == Wq == Es and Aq == Wq/2+1.
 			// For lac == -1, any finalized quorum includes a replica that reported an empty tail to Fence.
-			if canReturnEarly && len(finalizedResults) >= ackQuorum && len(qualifiedResults) > 0 {
+			if canReturnEarly && canPublish() {
 				break collect
 			}
 		case <-ctx.Done():
@@ -1285,30 +1407,22 @@ collect:
 		}
 	}
 
-	// Require the boundary to be durably recorded by an ack quorum of replicas, not to be
-	// covered by one.
-	//
-	// Aq is the threshold a write had to clear to be acknowledged. It says nothing about how the
-	// data is distributed once the writer is gone, and treating it as a requirement on coverage
-	// at recovery time is what made this check unsatisfiable: resolveFenceLAC returns the highest
-	// tail that cannot be shown to be below the acknowledged boundary, and when a fence reply is
-	// missing that tail may be held by a single replica. The entries in question were never
-	// acknowledged, so nothing is owed on them; they become durable when compaction moves the
-	// segment to object storage.
-	//
-	// Once all replies are in, a finalized quorum is sufficient to open the next writer.
-	if len(finalizedResults) < ackQuorum {
-		logger.Ctx(ctx).Warn("Insufficient finalized responses for quorum complete",
+	if !canPublish() {
+		failure := werr.ErrAppendOpQuorumFailed
+		if len(finalizedResults) >= ackQuorum {
+			failure = werr.ErrSegmentNoQualifiedReplica
+		}
+		logger.Ctx(ctx).Warn("Cannot publish completed segment",
 			zap.String("logName", s.logName),
 			zap.Int64("logId", s.logId),
 			zap.Int64("segmentId", s.segmentId),
+			zap.Int64("targetLAC", lac),
 			zap.Int("finalizedCount", len(finalizedResults)),
 			zap.Int("qualifiedCount", len(qualifiedResults)),
-			zap.Int("requiredAckQuorum", ackQuorum))
-		return werr.ErrAppendOpQuorumFailed.WithCauseErrMsg(
-			fmt.Sprintf("insufficient finalized complete responses: finalized=%d qualified=%d required=%d lastError=%v",
-				len(finalizedResults), len(qualifiedResults), ackQuorum, lastError),
-		)
+			zap.Int("requiredAckQuorum", ackQuorum),
+			zap.Error(failure))
+		return failure.WithCauseErr(fmt.Errorf("logId=%d segmentId=%d targetLAC=%d finalized=%d qualified=%d required=%d lastError=%v",
+			s.logId, s.segmentId, lac, len(finalizedResults), len(qualifiedResults), ackQuorum, lastError))
 	}
 
 	if len(qualifiedResults) < ackQuorum {
@@ -1527,11 +1641,9 @@ func (s *segmentHandleImpl) resolveFenceLAC(results []int64, writeQuorum, ackQuo
 	// replica left [0,-1] and selected -1, dropping an entry the client had been told was durable
 	// (#320).
 	//
-	// Because a missing reply is not evidence, a target chosen this way may turn out to be held by
-	// fewer than ackQuorum replicas. That is allowed: completeSegmentQuorum requires ackQuorum
-	// replicas to finalize at the target, not to cover it, precisely so this target can be used.
-	// The entries above the covered tail were never acknowledged, so nothing is owed on them;
-	// publishing a boundary below acknowledged data, by contrast, is unrecoverable.
+	// A missing reply can leave only one reachable replica covering this target.
+	// Requiring Aq covering copies would prevent recovery even with that copy.
+	// If it disappears before Complete, fail without lowering the target.
 	// A quorum where Aq exceeds Wq is not satisfiable -- no entry can ever collect more acks than
 	// the replicas it was written to -- and would make the index below negative. Config derives
 	// Aq as Wq/2+1 so this cannot arise from a valid configuration, but recovery must not panic
@@ -1562,7 +1674,9 @@ func (s *segmentHandleImpl) resolveFenceLAC(results []int64, writeQuorum, ackQuo
 
 // fenceSegmentQuorum sends FenceSegment requests to all quorum nodes
 // and calculates the Log All Committed (LAC) based on majority consensus
-func (s *segmentHandleImpl) fenceSegmentQuorum(ctx context.Context, quorumInfo *proto.QuorumInfo, wait quorumWaitPolicy) (lac int64, retErr error) {
+func (s *segmentHandleImpl) fenceSegmentQuorum(ctx context.Context, quorumInfo *proto.QuorumInfo, wait quorumWaitPolicy) (fence fenceQuorumResult, retErr error) {
+	fence.lac = -1
+	fence.maxLastEntryID = -1
 	nodeCount := len(quorumInfo.Nodes)
 	ackQuorum := int(quorumInfo.Aq)
 	received := 0
@@ -1572,16 +1686,21 @@ func (s *segmentHandleImpl) fenceSegmentQuorum(ctx context.Context, quorumInfo *
 	}
 
 	if err := ctx.Err(); err != nil {
-		return -1, err
+		return fence, err
 	}
 	canReturnEarly := wait.canReturnEarly(quorumInfo)
-	results, release := s.submitQuorumRPCs(ctx, quorumInfo, wait, "fence", nil, s.fenceSegmentOnNode)
+	results, release := s.submitQuorumRPCs(ctx, quorumInfo, wait, "fence", nil,
+		func(ctx context.Context, node string) (int64, *int64, error) {
+			reply, err := s.fenceSegmentOnNode(ctx, node)
+			return reply.LastEntryID, reply.FinalizedLAC, err
+		})
 	defer release()
 
 	// Collect results from nodes
 	var successResults []int64
 	tailCounts := make(map[int64]int)
-	var lastError error
+	var fenceErrors []error
+	var coverageDeadline <-chan time.Time
 
 collect:
 	for range nodeCount {
@@ -1589,22 +1708,43 @@ collect:
 		case result := <-results:
 			received++
 			if err := ctx.Err(); err != nil {
-				return -1, err
+				return fence, err
 			}
 			if result.err != nil {
-				lastError = result.err
+				fenceErrors = append(fenceErrors, result.err)
 				continue
 			}
 			successResults = append(successResults, result.lastEntryId)
-			if canReturnEarly {
-				// When Aq is a majority of all Wq nodes, Aq identical tails fix the LAC.
-				tailCounts[result.lastEntryId]++
-				if tailCounts[result.lastEntryId] == ackQuorum {
-					break collect
-				}
+			fence.maxLastEntryID = max(fence.maxLastEntryID, result.lastEntryId)
+			if result.finalizedLAC != nil {
+				fence.finalizedLACs = append(fence.finalizedLACs, *result.finalizedLAC)
 			}
+			if !canReturnEarly {
+				continue
+			}
+			// Aq identical tails fix the physical LAC. Only an unpinned,
+			// higher legacy footer needs evidence from the outstanding RPCs.
+			tailCounts[result.lastEntryId]++
+			if tailCounts[result.lastEntryId] < ackQuorum && coverageDeadline == nil {
+				continue
+			}
+			if received == nodeCount || !fence.needsCoverage() || !s.cfg.Woodpecker.Storage.IsStorageService() {
+				break collect
+			}
+			current := s.segmentMetaCache.Load()
+			if current == nil || current.Metadata.CompletionTargetLac != nil {
+				break collect
+			}
+			if coverageDeadline == nil {
+				coverageDeadline = time.After(legacyFooterCoverageWait)
+			}
+		case <-coverageDeadline:
+			if err := ctx.Err(); err != nil {
+				return fence, err
+			}
+			break collect
 		case <-ctx.Done():
-			return -1, ctx.Err()
+			return fence, ctx.Err()
 		}
 	}
 
@@ -1618,10 +1758,10 @@ collect:
 			zap.Int64("segmentId", s.segmentId),
 			zap.Int("successCount", len(successResults)),
 			zap.Int("requiredAckQuorum", ackQuorum))
-		if lastError != nil {
-			return -1, lastError
+		if len(fenceErrors) > 0 {
+			return fence, werr.Combine(fenceErrors...)
 		}
-		return -1, resolveErr
+		return fence, resolveErr
 	}
 
 	logger.Ctx(ctx).Info("Calculated LAC from quorum fence responses",
@@ -1635,14 +1775,16 @@ collect:
 		zap.Int("ackQuorum", ackQuorum),
 		zap.Int64s("receivedResults", successResults))
 
-	return lac, nil
+	fence.lac = lac
+	fence.successCount = len(successResults)
+	return fence, nil
 }
 
 // fenceSegmentOnNode sends FenceSegment request to a single node
-func (s *segmentHandleImpl) fenceSegmentOnNode(ctx context.Context, node string) (int64, error) {
+func (s *segmentHandleImpl) fenceSegmentOnNode(ctx context.Context, node string) (storage.FenceResult, error) {
 	cli, err := s.ClientPool.GetLogStoreClient(ctx, node)
 	if err != nil {
-		return -1, err
+		return storage.FenceResult{LastEntryID: -1}, err
 	}
 	return cli.FenceSegment(ctx, s.bucketName, s.rootPath, s.logId, s.segmentId)
 }
@@ -1825,6 +1967,24 @@ func summarizeCompactionFailureReasons(reasons []string) string {
 // SegmentCompactedNotifyManager; the next auditor cycle retries the node).
 const notifySegmentCompactedTimeout = 10 * time.Second
 
+// Retry only a missing covering reply. A lost Complete response may have
+// left a durable footer, so every attempt must use the same Fence decision.
+// Background completion already owns its own retry budget.
+func (s *segmentHandleImpl) completeAfterFence(ctx context.Context, quorum *proto.QuorumInfo, lac int64) error {
+	const maxAttempts = 3
+	for attempt := 1; ; attempt++ {
+		err := s.completeSegmentQuorum(ctx, quorum, lac, returnOnSafeQuorum)
+		if attempt == maxAttempts || !errors.Is(err, werr.ErrSegmentNoQualifiedReplica) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt) * 100 * time.Millisecond):
+		}
+	}
+}
+
 func (s *segmentHandleImpl) FenceAndComplete(ctx context.Context) (int64, error) {
 	ctx, sp := logger.NewIntentCtxWithParent(ctx, SegmentHandleScopeName, "Fence")
 	defer sp.End()
@@ -1871,20 +2031,19 @@ func (s *segmentHandleImpl) FenceAndComplete(ctx context.Context) (int64, error)
 		zap.Int32("ackQuorum", quorumInfo.Aq))
 
 	// Send FenceSegment requests to all quorum nodes in parallel
-	lastEntryId, fencedErr := s.fenceSegmentQuorum(ctx, quorumInfo, returnOnSafeQuorum)
+	lastEntryId, fencedErr := s.fenceForCompletion(ctx, quorumInfo, returnOnSafeQuorum)
 	if fencedErr != nil {
 		metrics.WpSegmentHandleOperationsTotal.WithLabelValues(s.logNs, logIdStr, "fence", "error").Inc()
 		metrics.WpSegmentHandleOperationLatency.WithLabelValues(s.logNs, logIdStr, "fence", "error").Observe(float64(time.Since(start).Milliseconds()))
-		logger.Ctx(ctx).Warn("quorum fence segment failed",
+		logger.Ctx(ctx).Warn("Failed to establish segment completion target",
 			zap.String("logName", s.logName),
 			zap.Int64("logId", s.logId),
 			zap.Int64("segmentId", s.segmentId),
 			zap.Error(fencedErr))
 		return -1, fencedErr
 	}
-	lastEntryId = s.preserveKnownCompletionLAC(ctx, lastEntryId)
 
-	completeErr := s.completeSegmentQuorum(ctx, quorumInfo, lastEntryId, returnOnSafeQuorum)
+	completeErr := s.completeAfterFence(ctx, quorumInfo, lastEntryId)
 	if completeErr != nil {
 		metrics.WpSegmentHandleOperationsTotal.WithLabelValues(s.logNs, logIdStr, "complete", "error").Inc()
 		metrics.WpSegmentHandleOperationLatency.WithLabelValues(s.logNs, logIdStr, "complete", "error").Observe(float64(time.Since(start).Milliseconds()))
@@ -1901,6 +2060,7 @@ func (s *segmentHandleImpl) FenceAndComplete(ctx context.Context) (int64, error)
 	newSegmentMetadata := currentMeta.Metadata.CloneVT()
 	newSegmentMetadata.LastEntryId = lastEntryId
 	newSegmentMetadata.State = proto.SegmentState_Completed
+	newSegmentMetadata.CompletionTargetLac = nil
 	newSegmentMetadata.CompletionTime = time.Now().UnixMilli()
 	newSegMeta := &meta.SegmentMeta{
 		Metadata: newSegmentMetadata,

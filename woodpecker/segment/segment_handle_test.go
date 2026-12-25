@@ -42,6 +42,7 @@ import (
 	"github.com/zilliztech/woodpecker/mocks/mocks_meta"
 	"github.com/zilliztech/woodpecker/mocks/mocks_woodpecker/mocks_logstore_client"
 	"github.com/zilliztech/woodpecker/proto"
+	"github.com/zilliztech/woodpecker/server/storage"
 )
 
 func init() {
@@ -81,7 +82,7 @@ func TestSegmentHandleFenceAndClosed(t *testing.T) {
 	mockClientPool := mocks_logstore_client.NewLogStoreClientPool(t)
 	mockClient := mocks_logstore_client.NewLogStoreClient(t)
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, mock.Anything).Return(mockClient, nil)
-	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(0, nil)
+	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(storage.FenceResult{LastEntryID: 0, Durable: true}, nil)
 	mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), mock.Anything).Return(0, nil)
 	cfg := &config.Configuration{
 		Woodpecker: config.WoodpeckerConfig{
@@ -233,7 +234,7 @@ func TestSendAppendErrorCallbacks(t *testing.T) {
 	mockClientPool := mocks_logstore_client.NewLogStoreClientPool(t)
 	mockClient := mocks_logstore_client.NewLogStoreClient(t)
 	mockClient.EXPECT().UpdateLastAddConfirmed(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), mock.Anything).Return(nil)
-	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(4, nil).Maybe()
+	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(storage.FenceResult{LastEntryID: 4, Durable: true}, nil).Maybe()
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, mock.Anything).Return(mockClient, nil)
 	cfg := &config.Configuration{
 		Woodpecker: config.WoodpeckerConfig{
@@ -324,7 +325,7 @@ func TestFence_WithPendingAppendOps_PartialSuccess(t *testing.T) {
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, mock.Anything).Return(mockClient, nil)
 
 	// Mock FenceSegment to return lastEntryId = 2, meaning entries 0,1,2 are flushed
-	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(int64(2), nil)
+	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(storage.FenceResult{LastEntryID: 2, Durable: true}, nil)
 
 	cfg := &config.Configuration{
 		Woodpecker: config.WoodpeckerConfig{
@@ -431,7 +432,7 @@ func TestFence_AlreadyFencedError_WithPendingAppendOps(t *testing.T) {
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, mock.Anything).Return(mockClient, nil)
 
 	// Mock FenceSegment to return ErrSegmentFenced but with lastEntryId = 1
-	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(int64(1), nil)
+	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(storage.FenceResult{LastEntryID: 1, Durable: true}, nil)
 
 	cfg := &config.Configuration{
 		Woodpecker: config.WoodpeckerConfig{
@@ -528,7 +529,7 @@ func TestSegmentHandle_SetRollingReady_RejectNewAppends(t *testing.T) {
 	mockMetadata.EXPECT().UpdateSegmentMetadata(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 	mockClient := mocks_logstore_client.NewLogStoreClient(t)
 	mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), mock.Anything).Return(int64(-1), nil).Maybe()
-	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(int64(-1), nil)
+	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(storage.FenceResult{LastEntryID: -1, Durable: true}, nil)
 	mockClientPool := mocks_logstore_client.NewLogStoreClientPool(t)
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, mock.Anything).Return(mockClient, nil)
 	cfg := &config.Configuration{
@@ -594,7 +595,7 @@ func TestSegmentHandle_Rolling_AutoCompleteAndClose(t *testing.T) {
 	mockClient := mocks_logstore_client.NewLogStoreClient(t)
 	mockClient.EXPECT().UpdateLastAddConfirmed(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), mock.Anything).Return(nil)
 	mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), mock.Anything).Return(int64(2), nil).Maybe()
-	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(int64(2), nil)
+	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(storage.FenceResult{LastEntryID: 2, Durable: true}, nil)
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, mock.Anything).Return(mockClient, nil).Maybe()
 	mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), mock.Anything).Return(int64(2), nil).Maybe()
 
@@ -706,7 +707,7 @@ func TestSegmentHandle_Rolling_CompleteFlow(t *testing.T) {
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, mock.Anything).Return(mockClient, nil).Maybe()
 	mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), mock.Anything).Return(int64(2), nil).Maybe()
 	mockClient.EXPECT().UpdateLastAddConfirmed(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), mock.Anything).Return(nil)
-	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(int64(2), nil).Maybe()
+	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(storage.FenceResult{LastEntryID: 2, Durable: true}, nil).Maybe()
 
 	cfg := &config.Configuration{
 		Woodpecker: config.WoodpeckerConfig{
@@ -813,7 +814,7 @@ func TestSegmentHandle_Rolling_ErrorTriggersRolling(t *testing.T) {
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, mock.Anything).Return(mockClient, nil).Maybe()
 	mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), mock.Anything).Return(int64(0), nil).Maybe()
 	mockClient.EXPECT().UpdateLastAddConfirmed(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), mock.Anything).Return(nil)
-	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(int64(2), nil).Maybe()
+	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(storage.FenceResult{LastEntryID: 2, Durable: true}, nil).Maybe()
 
 	cfg := &config.Configuration{
 		Woodpecker: config.WoodpeckerConfig{
@@ -923,7 +924,7 @@ func TestSegmentHandle_ForceCompleteAndClose_WithRollingState(t *testing.T) {
 	mockClient := mocks_logstore_client.NewLogStoreClient(t)
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, mock.Anything).Return(mockClient, nil).Maybe()
 	mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), mock.Anything).Return(int64(2), nil).Maybe()
-	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(int64(2), nil)
+	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(storage.FenceResult{LastEntryID: 2, Durable: true}, nil)
 
 	cfg := &config.Configuration{
 		Woodpecker: config.WoodpeckerConfig{
@@ -984,7 +985,7 @@ func TestSegmentHandle_Rolling_ConcurrentAppends(t *testing.T) {
 	mockMetadata.EXPECT().UpdateSegmentMetadata(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 	mockClient := mocks_logstore_client.NewLogStoreClient(t)
 	mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), mock.Anything).Return(int64(2), nil).Maybe()
-	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(int64(2), nil)
+	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(storage.FenceResult{LastEntryID: 2, Durable: true}, nil)
 	mockClientPool := mocks_logstore_client.NewLogStoreClientPool(t)
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, mock.Anything).Return(mockClient, nil)
 
@@ -1059,7 +1060,7 @@ func TestSegmentHandle_Rolling_StateTransitions(t *testing.T) {
 	mockMetadata.EXPECT().UpdateSegmentMetadata(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 	mockClientPool := mocks_logstore_client.NewLogStoreClientPool(t)
 	mockClient := mocks_logstore_client.NewLogStoreClient(t)
-	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(int64(0), nil)
+	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(storage.FenceResult{LastEntryID: 0, Durable: true}, nil)
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, mock.Anything).Return(mockClient, nil).Maybe()
 	mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), mock.Anything).Return(int64(0), nil).Maybe()
 
@@ -1129,7 +1130,7 @@ func TestSegmentHandle_SetRollingReady_EmptyQueueCompletesAsynchronously(t *test
 		Run(func(context.Context, string, string, int64, int64) {
 			close(fenceStarted)
 			<-releaseFence
-		}).Return(int64(0), nil).Once()
+		}).Return(storage.FenceResult{LastEntryID: 0, Durable: true}, nil).Once()
 	mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), int64(0)).
 		Return(int64(0), nil).Once()
 	returned := make(chan error, 1)
@@ -2169,7 +2170,7 @@ func TestComplete_Success(t *testing.T) {
 	mockClientPool := mocks_logstore_client.NewLogStoreClientPool(t)
 	mockClient := mocks_logstore_client.NewLogStoreClient(t)
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, "127.0.0.1").Return(mockClient, nil)
-	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(int64(5), nil)
+	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(storage.FenceResult{LastEntryID: 5, Durable: true}, nil)
 	mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), mock.Anything).Return(int64(5), nil)
 
 	cfg := &config.Configuration{
@@ -2210,7 +2211,7 @@ func TestComplete_FenceFails(t *testing.T) {
 	mockClientPool := mocks_logstore_client.NewLogStoreClientPool(t)
 	mockClient := mocks_logstore_client.NewLogStoreClient(t)
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, "127.0.0.1").Return(mockClient, nil)
-	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(int64(-1), errors.New("fence failed"))
+	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(storage.FenceResult{LastEntryID: -1}, errors.New("fence failed"))
 
 	cfg := &config.Configuration{
 		Woodpecker: config.WoodpeckerConfig{
@@ -3416,7 +3417,7 @@ func TestFenceAndComplete_CompleteError(t *testing.T) {
 
 	// Fence succeeds
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, "node1").Return(mockClient, nil)
-	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(int64(5), nil)
+	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(storage.FenceResult{LastEntryID: 5, Durable: true}, nil)
 	// Complete fails
 	mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), int64(5)).Return(int64(0), errors.New("complete failed"))
 
@@ -3448,7 +3449,7 @@ func TestFenceAndComplete_MetaUpdateError(t *testing.T) {
 
 	// Fence succeeds
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, "node1").Return(mockClient, nil)
-	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(int64(5), nil)
+	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(storage.FenceResult{LastEntryID: 5, Durable: true}, nil)
 	// Complete succeeds
 	mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), int64(5)).Return(int64(5), nil)
 	// Meta update fails
@@ -3481,7 +3482,7 @@ func TestFenceAndComplete_Success(t *testing.T) {
 	}
 
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, "node1").Return(mockClient, nil)
-	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(int64(5), nil)
+	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1)).Return(storage.FenceResult{LastEntryID: 5, Durable: true}, nil)
 	mockClient.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(1), int64(5)).Return(int64(5), nil)
 	mockMetadata.EXPECT().UpdateSegmentMetadata(mock.Anything, "testLog", int64(1), mock.Anything, proto.SegmentState_Active).Return(nil)
 	mockMetadata.EXPECT().GetSegmentMetadata(mock.Anything, "testLog", int64(1)).Return(&meta.SegmentMeta{
@@ -3874,7 +3875,7 @@ func TestFenceSegmentQuorum_PartialRepliesBelowTolerance(t *testing.T) {
 	// node1 answers; node2 and node3 do not.
 	mockClient := mocks_logstore_client.NewLogStoreClient(t)
 	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		Return(int64(5), nil)
+		Return(storage.FenceResult{LastEntryID: 5, Durable: true}, nil)
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, "node1").Return(mockClient, nil)
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, "node2").Return(nil, errors.New("conn error"))
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, "node3").Return(nil, errors.New("conn error"))
@@ -3887,9 +3888,9 @@ func TestFenceSegmentQuorum_PartialRepliesBelowTolerance(t *testing.T) {
 	impl := sh.(*segmentHandleImpl)
 
 	quorum := &proto.QuorumInfo{Id: 1, Es: 3, Aq: 2, Wq: 3, Nodes: []string{"node1", "node2", "node3"}}
-	lastEntryId, err := impl.fenceSegmentQuorum(context.Background(), quorum, waitForAllReplicas)
+	result, err := impl.fenceSegmentQuorum(context.Background(), quorum, waitForAllReplicas)
 	assert.Error(t, err)
-	assert.Equal(t, int64(-1), lastEntryId)
+	assert.Equal(t, int64(-1), result.lac)
 	assert.Contains(t, err.Error(), "conn error", "the node failure should surface as the root cause")
 }
 
@@ -4684,10 +4685,10 @@ func TestFenceSegmentQuorum_CtxTimeout(t *testing.T) {
 	// All nodes return a mock client that blocks on FenceSegment until ctx is cancelled
 	mockClientPool.EXPECT().GetLogStoreClient(mock.Anything, mock.Anything).Return(mockClient, nil).Maybe()
 	mockClient.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		RunAndReturn(func(ctx context.Context, bucketName string, rootPath string, logId int64, segmentId int64) (int64, error) {
+		RunAndReturn(func(ctx context.Context, bucketName string, rootPath string, logId int64, segmentId int64) (storage.FenceResult, error) {
 			// Block until context is cancelled, simulating a slow/unresponsive node
 			<-ctx.Done()
-			return -1, ctx.Err()
+			return storage.FenceResult{LastEntryID: -1}, ctx.Err()
 		}).Maybe()
 
 	segmentMeta := &meta.SegmentMeta{
@@ -4703,9 +4704,9 @@ func TestFenceSegmentQuorum_CtxTimeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 
-	lastEntryId, err := impl.fenceSegmentQuorum(ctx, quorum, waitForAllReplicas)
+	result, err := impl.fenceSegmentQuorum(ctx, quorum, waitForAllReplicas)
 	assert.Error(t, err)
-	assert.Equal(t, int64(-1), lastEntryId)
+	assert.Equal(t, int64(-1), result.lac)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
@@ -4871,11 +4872,16 @@ func TestFenceAndComplete_PartialFenceDoesNotWedgeFinalizedReplicas(t *testing.T
 		r := r
 		cli := mocks_logstore_client.NewLogStoreClient(t)
 		cli.EXPECT().FenceSegment(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-			RunAndReturn(func(ctx context.Context, bucket, root string, logId, segId int64) (int64, error) {
+			RunAndReturn(func(ctx context.Context, bucket, root string, logId, segId int64) (storage.FenceResult, error) {
 				if !r.reachable {
-					return -1, errors.New("node unreachable")
+					return storage.FenceResult{LastEntryID: -1}, errors.New("node unreachable")
 				}
-				return r.tail, nil
+				result := storage.FenceResult{LastEntryID: r.tail, Durable: true}
+				if r.footer != notFinalized {
+					lac := r.footer
+					result.FinalizedLAC = &lac
+				}
+				return result, nil
 			})
 		cli.EXPECT().CompleteSegment(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 			RunAndReturn(func(ctx context.Context, bucket, root string, logId, segId, lac int64) (int64, error) {
@@ -4904,10 +4910,10 @@ func TestFenceAndComplete_PartialFenceDoesNotWedgeFinalizedReplicas(t *testing.T
 		ctx := t.Context()
 
 		// Pass 1: one replica silent at fence.
-		lac, err := impl.fenceSegmentQuorum(ctx, quorum, returnOnSafeQuorum)
+		result, err := impl.fenceSegmentQuorum(ctx, quorum, returnOnSafeQuorum)
 		require.NoError(t, err)
-		assert.Equal(t, int64(1), lac, "a silent replica is unknown, not empty, so the target stays at 1")
-		require.NoError(t, impl.completeSegmentQuorum(ctx, quorum, lac, returnOnSafeQuorum),
+		assert.Equal(t, int64(1), result.lac, "a silent replica is unknown, not empty, so the target stays at 1")
+		require.NoError(t, impl.completeSegmentQuorum(ctx, quorum, result.lac, returnOnSafeQuorum),
 			"two replicas recorded the boundary, which is what completion needs")
 		synctest.Wait()
 		assert.Equal(t, int64(1), replicas["node1"].footer)
@@ -4916,10 +4922,11 @@ func TestFenceAndComplete_PartialFenceDoesNotWedgeFinalizedReplicas(t *testing.T
 		// Pass 2, the counterfactual: the missing replica is back and every reply is in,
 		// so the target drops to 0 -- and the footers already burned at 1 refuse it.
 		replicas["node2"].reachable = true
-		lac, err = impl.fenceSegmentQuorum(ctx, quorum, returnOnSafeQuorum)
+		result, err = impl.fenceSegmentQuorum(ctx, quorum, returnOnSafeQuorum)
 		require.NoError(t, err)
-		assert.Equal(t, int64(0), lac)
-		assert.Error(t, impl.completeSegmentQuorum(ctx, quorum, lac, returnOnSafeQuorum),
+		assert.Equal(t, int64(0), result.lac)
+		assert.Contains(t, result.finalizedLACs, int64(1))
+		assert.Error(t, impl.completeSegmentQuorum(ctx, quorum, result.lac, returnOnSafeQuorum),
 			"only the replica that never finalized can accept 0, which is below the ack quorum")
 	})
 }

@@ -61,6 +61,7 @@ var (
 	ErrSegmentHandleWriteFailed         = newWoodpeckerError("failed to write segment", 1204, true)
 	ErrSegmentHandleCompactionFailed    = newWoodpeckerError("failed to compact segment", 1205, true)
 	ErrSegmentHandleRecoveryFailed      = newWoodpeckerError("failed to recover segment", 1206, true)
+	ErrSegmentNoQualifiedReplica        = newWoodpeckerError("no finalized replica covers target LAC", 1207, true)
 
 	// append_op errors (1300-1399)
 	ErrAppendOpResultChannelClosed     = newWoodpeckerError("result channel is closed", 1300, false)

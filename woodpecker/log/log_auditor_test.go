@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -253,7 +254,7 @@ func TestCompactCompletedSegments_CountsAndSkips(t *testing.T) {
 		2: segMeta(2, proto.SegmentState_Sealed),    // ignored by this pass
 		3: segMeta(3, proto.SegmentState_Truncated), // ignored by this pass
 	}
-	st := compactCompletedSegments(context.Background(), lh, segs, false, 0)
+	st := compactCompletedSegments(context.Background(), lh, segs, false, 0, nil)
 	require.Equal(t, 1, st.processed)
 	assert.Equal(t, 0, st.compacted)
 	assert.Equal(t, 1, st.failed)
@@ -266,7 +267,7 @@ func TestCompactCompletedSegments_CanceledWriterDoesNotStartCompaction(t *testin
 
 	st := compactCompletedSegments(ctx, lh, map[int64]*meta.SegmentMeta{
 		1: segMeta(1, proto.SegmentState_Completed),
-	}, false, 0)
+	}, false, 0, nil)
 
 	assert.Equal(t, compactStats{}, st)
 	lh.AssertNotCalled(t, "GetRecoverableSegmentHandle", mock.Anything, mock.Anything)
@@ -284,7 +285,7 @@ func TestCompactCompletedSegments_LocalModeSkipsPass(t *testing.T) {
 	st := compactCompletedSegments(context.Background(), lh, map[int64]*meta.SegmentMeta{
 		1: segMeta(1, proto.SegmentState_Completed),
 		2: segMeta(2, proto.SegmentState_Completed),
-	}, true, 0)
+	}, true, 0, nil)
 
 	assert.Equal(t, compactStats{}, st)
 	lh.AssertNotCalled(t, "GetRecoverableSegmentHandle", mock.Anything, mock.Anything)
@@ -424,9 +425,7 @@ func TestPublishSegmentsSnapshot_ReplacesStale(t *testing.T) {
 	}
 }
 
-// TestOrphanSweepBound verifies the sweep bound derivation: segments are cleaned in ascending
-// order, so any cleanup-domain record below the smallest EXISTING segment id is an orphan;
-// with no segments left, everything is (MaxInt64).
+// Only IDs below the smallest remaining segment are safe to sweep.
 func TestOrphanSweepBound(t *testing.T) {
 	assert.Equal(t, int64(5), orphanSweepBound(map[int64]*meta.SegmentMeta{
 		5: segMeta(5, proto.SegmentState_Sealed),
@@ -480,9 +479,107 @@ func TestCompactCompletedSegments_BoundedPerCycle(t *testing.T) {
 		segs[i] = segMeta(i, proto.SegmentState_Completed)
 	}
 
-	st := compactCompletedSegments(context.Background(), lh, segs, false, 0)
+	st := compactCompletedSegments(context.Background(), lh, segs, false, 0, nil)
 	assert.Equal(t, maxCompactedPerCycle, st.processed)
 	assert.Equal(t, total-maxCompactedPerCycle, st.deferred)
+}
+
+// A retained Completed segment can fail for many cycles. Neither the time
+// budget nor the count limit should keep the next segment from running.
+func TestCompactCompletedSegments_ResumesAfterFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failures int64
+		delay    time.Duration
+	}{
+		{"time budget", 1, 61 * time.Second},
+		{"count limit", maxCompactedPerCycle, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				lh := &testLogHandleMock{}
+				lh.On("GetName").Return("test-log")
+				lh.On("GetId").Return(int64(1))
+				bad := mocks_segment_handle.NewSegmentHandle(t)
+				bad.EXPECT().Compact(mock.Anything).RunAndReturn(func(context.Context) error {
+					time.Sleep(tc.delay)
+					return errors.New("all replicas failed")
+				})
+				healthy := mocks_segment_handle.NewSegmentHandle(t)
+				healthy.EXPECT().Compact(mock.Anything).Return(nil).Once()
+				segs := map[int64]*meta.SegmentMeta{}
+				for id := int64(0); id < tc.failures; id++ {
+					segs[id] = segMeta(id, proto.SegmentState_Completed)
+					lh.On("GetRecoverableSegmentHandle", mock.Anything, id).Return(bad, nil)
+				}
+				id := tc.failures
+				segs[id] = segMeta(id, proto.SegmentState_Completed)
+				lh.On("GetRecoverableSegmentHandle", mock.Anything, id).Return(healthy, nil)
+				var cursor compactionCursor
+				run := func() compactStats {
+					return compactCompletedSegments(t.Context(), lh, segs, false, time.Minute, &cursor)
+				}
+				first := run()
+				require.EqualValues(t, tc.failures, first.failed)
+				require.Equal(t, 1, first.deferred)
+				second := run()
+				require.Equal(t, 1, second.compacted)
+				require.EqualValues(t, tc.failures, second.deferred)
+				segs[id].Metadata.State = proto.SegmentState_Sealed
+				require.EqualValues(t, tc.failures, run().failed, "retry the older failures after reaching the end")
+			})
+		})
+	}
+}
+
+// Segment 1 disappears between ticks and a new segment 3 arrives. Resume
+// at 2 and return to 0 after the original sweep, even with new work waiting.
+func TestServiceAuditorResumesWithFreshSnapshot(t *testing.T) {
+	for _, mode := range []string{"internal", "session"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				lh := &testLogHandleMock{}
+				lh.On("GetName").Return("test-log")
+				lh.On("GetId").Return(int64(1))
+				lh.On("CheckAndSetSegmentTruncatedIfNeed", mock.Anything).Return(nil)
+				completed := func(ids ...int64) map[int64]*meta.SegmentMeta {
+					segs := make(map[int64]*meta.SegmentMeta)
+					for _, id := range ids {
+						segs[id] = segMeta(id, proto.SegmentState_Completed)
+					}
+					return segs
+				}
+				lh.On("GetSegments", mock.Anything).Return(completed(0, 1, 2), nil).Once()
+				lh.On("GetSegments", mock.Anything).Return(completed(0, 2, 3), nil)
+				var seen []int64
+				sh := mocks_segment_handle.NewSegmentHandle(t)
+				sh.EXPECT().Compact(mock.Anything).RunAndReturn(func(context.Context) error {
+					time.Sleep(2 * time.Second)
+					return errors.New("slow failure")
+				})
+				lh.On("GetRecoverableSegmentHandle", mock.Anything, mock.Anything).Return(sh, nil).Run(func(args mock.Arguments) {
+					seen = append(seen, args.Get(1).(int64))
+				})
+				// Three starts fit before cancellation for any initial jitter.
+				if mode == "internal" {
+					w := createTestInternalWriter(t, lh, nil)
+					w.cfg.Woodpecker.Storage.Type = "service"
+					w.auditorMaxInterval = 1
+					w.compactionPassBudget = time.Second
+					time.AfterFunc(6*time.Second, w.stopMaintenance)
+					w.runAuditor()
+				} else {
+					w := createTestSessionWriter(t, lh, nil, meta.NewSessionLockForTest(nil))
+					w.cfg.Woodpecker.Storage.Type = "service"
+					w.auditorMaxInterval = 1
+					w.compactionPassBudget = time.Second
+					time.AfterFunc(6*time.Second, w.stopMaintenance)
+					w.runAuditor()
+				}
+				require.Equal(t, []int64{0, 2, 0}, seen)
+			})
+		})
+	}
 }
 
 // TestCompactCompletedSegments_OldestFirst verifies the bounded pass drains in ascending segment
@@ -510,7 +607,7 @@ func TestCompactCompletedSegments_OldestFirst(t *testing.T) {
 		segs[i] = segMeta(i, proto.SegmentState_Completed)
 	}
 
-	compactCompletedSegments(context.Background(), lh, segs, false, 0)
+	compactCompletedSegments(context.Background(), lh, segs, false, 0, nil)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -603,7 +700,7 @@ func TestCompactCompletedSegments_BudgetStopsStartingButNeverCutsOffInFlight(t *
 	}
 
 	start := time.Now()
-	st := compactCompletedSegments(context.Background(), lh, segs, false, budget)
+	st := compactCompletedSegments(context.Background(), lh, segs, false, budget, nil)
 	elapsed := time.Since(start)
 
 	// The budget is spent during the first segment, so exactly one is started and the rest are
@@ -634,7 +731,7 @@ func TestCompactCompletedSegments_ZeroBudgetIsUnbounded(t *testing.T) {
 		segs[i] = segMeta(i, proto.SegmentState_Completed)
 	}
 
-	st := compactCompletedSegments(context.Background(), lh, segs, false, 0)
+	st := compactCompletedSegments(context.Background(), lh, segs, false, 0, nil)
 	assert.Equal(t, 5, st.processed)
 	assert.Equal(t, 5, st.compacted)
 	assert.Zero(t, st.deferred)
@@ -666,7 +763,7 @@ func TestCompactCompletedSegments_CountBoundAndBudgetCompose(t *testing.T) {
 		segs[i] = segMeta(i, proto.SegmentState_Completed)
 	}
 
-	st := compactCompletedSegments(context.Background(), lh, segs, false, budget)
+	st := compactCompletedSegments(context.Background(), lh, segs, false, budget, nil)
 
 	// The count bound drops everything past maxCompactedPerCycle; the budget is then spent during
 	// the first of those, leaving the rest of them for a later cycle too.

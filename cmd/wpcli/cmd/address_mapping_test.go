@@ -55,7 +55,7 @@ func TestMappedQuorumRequests(t *testing.T) {
 	quorum := &proto.QuorumInfo{Nodes: append(append([]string{}, addresses...), "unknown.invalid:18080")}
 	positions := collectQuorumPositions(ac, members, quorum, 7, 3)
 	probes := probeEachNode(ac, members, quorum, 7, 3, 0, 10)
-	inspections := inspectEachNode(ac, members, quorum, 7, 3, 0, 10)
+	inspections := inspectEachNode(ac, members, quorum, inspectRequest{logID: 7, segmentID: 3, maxBlocks: 10})
 	fences := fenceEachNode(ac, members, quorum.Nodes, 7, 3, "mapping regression")
 	scans := scanSegmentNodes(ac, members, segmentMeta{id: 3, meta: &proto.SegmentMetadata{Quorum: quorum}}, 7, scanModeQuick)
 	mu.Lock()

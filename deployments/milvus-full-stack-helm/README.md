@@ -10,8 +10,8 @@ The website's [Milvus–Woodpecker Stack Examples](https://zilliztech.github.io/
 explains the goals and connects deployment, monitoring/alerts, wpcli operations and
 E2E experiments, including how to adapt these examples to your own instances.
 
-**Current scope:** deployment, dashboards, and the reference document's 31 Woodpecker
-alerts. Alertmanager defaults to a `local-only` receiver. An optional Mailpit
+The example includes deployment, dashboards, the 31 reference Woodpecker
+alerts and a blocked writer recovery alert. Alertmanager defaults to a `local-only` receiver. An optional Mailpit
 profile tests real SMTP delivery locally, with firing and recovery emails addressed
 to `zhenyuan.wei@zilliz.com`; a separate sample supports a real SMTP relay.
 See [alerting rules, runbooks, and verification](ALERTING.md).
@@ -453,8 +453,8 @@ Use `python3 tests/dashboards.test.py` to check scoping, units and coverage beha
 
 Review changes, redeploy, and rerun the workload/verification. Dashboard sections
 named “Alerts” in the WP templates are charts of threshold-related metrics.
-The supporting chart separately installs the 31 reference alerts, and the monitoring
-chart enables Alertmanager. `./stack.sh alerts-test` runs 16 offline behavioral
+The supporting chart separately installs the 31 reference alerts plus C10. The monitoring
+chart enables Alertmanager. `./stack.sh alerts-test -x` runs 19 offline behavioral
 tests with the pinned Prometheus image; `alerts-smoke` checks firing, delivery,
 resolution, inhibition, and synthetic-event cleanup against the local stack.
 

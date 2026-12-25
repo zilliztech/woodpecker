@@ -615,7 +615,7 @@ func skipRangeAnswers(ac *client.Client, members *client.Memberlist, quorum *pro
 	}
 	askedSet := rangeSet{}.add(asked)
 	answers := make([]replicaAnswer, 0, len(quorum.Nodes))
-	for _, n := range inspectEachNode(ac, members, quorum, logID, segmentID, 0, skipRangeMaxBlocks) {
+	for _, n := range inspectEachNode(ac, members, quorum, inspectRequest{logID: logID, segmentID: segmentID, maxBlocks: skipRangeMaxBlocks}) {
 		a := replicaAnswer{label: inspectLabel(n)}
 		if !n.answered() {
 			a.why, a.unaccounted = n.State, askedSet
