@@ -518,7 +518,7 @@ func TestLogReader_WaitWithContext(t *testing.T) {
 	})
 }
 
-func TestLogReader_IsEntryInSegment(t *testing.T) {
+func TestLogReader_IsEntryInCurrentSegment(t *testing.T) {
 	t.Run("CompletedSegment_EntryInRange", func(t *testing.T) {
 		mockSegHandle := mocks_segment_handle.NewSegmentHandle(t)
 		mockSegHandle.EXPECT().GetMetadata(mock.Anything).Return(&meta.SegmentMeta{
@@ -539,7 +539,7 @@ func TestLogReader_IsEntryInSegment(t *testing.T) {
 		}
 
 		ctx := context.Background()
-		result := reader.isEntryInSegment(ctx, mockSegHandle)
+		result := reader.isEntryInCurrentSegment(ctx)
 		assert.True(t, result)
 	})
 
@@ -562,7 +562,7 @@ func TestLogReader_IsEntryInSegment(t *testing.T) {
 		}
 
 		ctx := context.Background()
-		result := reader.isEntryInSegment(ctx, mockSegHandle)
+		result := reader.isEntryInCurrentSegment(ctx)
 		assert.False(t, result)
 	})
 
@@ -586,7 +586,7 @@ func TestLogReader_IsEntryInSegment(t *testing.T) {
 		}
 
 		ctx := context.Background()
-		result := reader.isEntryInSegment(ctx, mockSegHandle)
+		result := reader.isEntryInCurrentSegment(ctx)
 		assert.True(t, result)
 	})
 
@@ -610,7 +610,7 @@ func TestLogReader_IsEntryInSegment(t *testing.T) {
 		}
 
 		ctx := context.Background()
-		result := reader.isEntryInSegment(ctx, mockSegHandle)
+		result := reader.isEntryInCurrentSegment(ctx)
 		assert.True(t, result)
 	})
 }
@@ -1076,6 +1076,18 @@ func TestLogReader_HandleTailRead(t *testing.T) {
 }
 
 func TestLogReader_GetNextSegHandleAndIDs(t *testing.T) {
+	t.Run("RetryLookupErrorDoesNotAdvance", func(t *testing.T) {
+		logHandle := &testLogHandleMock{}
+		logHandle.Test(t)
+		logHandle.On("GetExistsReadonlySegmentHandle", mock.Anything, int64(3)).Return(nil, werr.ErrInternalError).Once()
+		reader := &logBatchReaderImpl{logHandle: logHandle, pendingReadSegmentId: 3, pendingReadEntryId: 7}
+
+		_, _, _, err := reader.getNextSegHandleAndIDs(context.Background(), 3)
+		require.ErrorIs(t, err, werr.ErrInternalError)
+		assert.Equal(t, int64(3), reader.pendingReadSegmentId)
+		assert.Equal(t, int64(7), reader.pendingReadEntryId)
+	})
+
 	t.Run("GetNextSegmentIdError", func(t *testing.T) {
 		mockLogHandle := &testLogHandleMock{}
 		mockLogHandle.Test(t)
@@ -1093,7 +1105,7 @@ func TestLogReader_GetNextSegHandleAndIDs(t *testing.T) {
 		mockLogHandle.On("GetNextSegmentId", mock.Anything).Return(int64(0), werr.ErrInternalError)
 
 		ctx := context.Background()
-		segHandle, segId, entryId, err := reader.getNextSegHandleAndIDs(ctx, nil)
+		segHandle, segId, entryId, err := reader.getNextSegHandleAndIDs(ctx, -1)
 		assert.Nil(t, segHandle)
 		assert.Equal(t, int64(-1), segId)
 		assert.Equal(t, int64(-1), entryId)
@@ -1121,7 +1133,7 @@ func TestLogReader_GetNextSegHandleAndIDs(t *testing.T) {
 		mockSegHandle.EXPECT().GetId(mock.Anything).Return(int64(1)).Maybe()
 
 		ctx := context.Background()
-		segHandle, segId, entryId, err := reader.getNextSegHandleAndIDs(ctx, nil)
+		segHandle, segId, entryId, err := reader.getNextSegHandleAndIDs(ctx, -1)
 		assert.NotNil(t, segHandle)
 		assert.Equal(t, int64(1), segId)
 		assert.Equal(t, int64(4), entryId) // lastConfirmed + 1
@@ -1153,7 +1165,7 @@ func TestLogReader_GetNextSegHandleAndIDs(t *testing.T) {
 		}).Maybe()
 
 		ctx := context.Background()
-		segHandle, segId, entryId, err := reader.getNextSegHandleAndIDs(ctx, mockSegHandle)
+		segHandle, segId, entryId, err := reader.getNextSegHandleAndIDs(ctx, -1)
 		assert.NotNil(t, segHandle)
 		assert.Equal(t, int64(5), segId)
 		assert.Equal(t, int64(3), entryId)
@@ -1416,52 +1428,62 @@ func TestLogReader_ReadNext_ListsSegmentsOnlyToFindOne(t *testing.T) {
 	}
 }
 
-// A cancelled poll must not pin a newly resolved handle across calls. By the
-// next ReadNext the log handle may have evicted it and GC may have removed it.
-func TestLogReader_ReadNext_CancelBeforeFirstEntryThenGC(t *testing.T) {
-	logHandle := &testLogHandleMock{}
-	logHandle.Test(t)
-	logHandle.On("GetName").Return("test-log")
-	logHandle.On("GetId").Return(int64(1))
-	logHandle.On("GetNextSegmentId", mock.Anything).Return(int64(2), nil)
-	old := mocks_segment_handle.NewSegmentHandle(t)
-	logHandle.On("GetExistsReadonlySegmentHandle", mock.Anything, int64(0)).Return(old, nil).Once()
-	old.EXPECT().GetMetadata(mock.Anything).Return(&meta.SegmentMeta{
-		Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Active},
-	})
-	old.EXPECT().GetId(mock.Anything).Return(int64(0)).Maybe()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	old.EXPECT().ReadBatchAdv(mock.Anything, int64(1), mock.Anything, mock.Anything).
-		Run(func(context.Context, int64, int64, *proto.LastReadState) { cancel() }).
-		Return(nil, werr.ErrEntryNotFound).Once()
+func TestLogReader_ReadNext_EvictedBeforeFirstEntry(t *testing.T) {
+	for name, cancelFirst := range map[string]bool{"SameCall": false, "AfterCancellation": true} {
+		t.Run(name, func(t *testing.T) {
+			logHandle := &testLogHandleMock{}
+			logHandle.Test(t)
+			logHandle.On("GetName").Return("test-log")
+			logHandle.On("GetId").Return(int64(1))
+			logHandle.On("GetNextSegmentId", mock.Anything).Return(int64(2), nil)
+			old := mocks_segment_handle.NewSegmentHandle(t)
+			logHandle.On("GetExistsReadonlySegmentHandle", mock.Anything, int64(0)).Return(old, nil).Once()
+			old.EXPECT().GetMetadata(mock.Anything).Return(&meta.SegmentMeta{
+				Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Completed, LastEntryId: 1},
+			})
+			old.EXPECT().GetId(mock.Anything).Return(int64(0)).Maybe()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			first, stop := context.WithCancel(ctx)
+			defer stop()
+			old.EXPECT().ReadBatchAdv(mock.Anything, int64(1), mock.Anything, mock.Anything).
+				Run(func(context.Context, int64, int64, *proto.LastReadState) {
+					if cancelFirst {
+						stop()
+					}
+				}).Return(nil, werr.ErrEntryNotFound).Once()
 
-	from := &LogMessageId{SegmentId: 0, EntryId: 1}
-	reader, err := NewLogBatchReader(ctx, logHandle, nil, from, "test-reader", &fakeReaderTempSession{logId: 1, readerName: "test-reader"}, newTestConfig())
-	require.NoError(t, err)
-	_, err = reader.ReadNext(ctx)
-	require.ErrorIs(t, err, context.Canceled)
+			// The log handle evicted segment 0 after the initial cache hit. Its metadata
+			// is gone, so the next lookup can detect GC and advance to segment 1.
+			logHandle.On("GetExistsReadonlySegmentHandle", mock.Anything, int64(0)).Return(nil, werr.ErrSegmentNotFound)
+			logHandle.On("GetTruncatedRecordId", mock.Anything).Return(&LogMessageId{SegmentId: 1, EntryId: 0}, nil)
+			live := mocks_segment_handle.NewSegmentHandle(t)
+			logHandle.On("GetExistsReadonlySegmentHandle", mock.Anything, int64(1)).Return(live, nil)
+			live.EXPECT().GetId(mock.Anything).Return(int64(1))
+			live.EXPECT().GetMetadata(mock.Anything).Return(&meta.SegmentMeta{
+				Metadata: &proto.SegmentMetadata{SegNo: 1, State: proto.SegmentState_Active},
+			})
+			provider := mocks_meta.NewMetadataProvider(t)
+			logHandle.On("GetMetadataProvider").Return(provider)
+			provider.EXPECT().UpdateReaderTempInfo(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(0)).Return(nil).Once()
+			data, err := MarshalMessage(&WriteMessage{Payload: []byte("surviving entry")})
+			require.NoError(t, err)
+			live.EXPECT().ReadBatchAdv(mock.Anything, int64(0), mock.Anything, mock.Anything).Return(&proto.BatchReadResult{
+				Entries: []*proto.LogEntry{{SegId: 1, EntryId: 0, Values: data}},
+			}, nil).Once()
 
-	logHandle.On("GetExistsReadonlySegmentHandle", mock.Anything, int64(0)).Return(nil, werr.ErrSegmentNotFound)
-	logHandle.On("GetTruncatedRecordId", mock.Anything).Return(&LogMessageId{SegmentId: 0, EntryId: 1}, nil)
-	live := mocks_segment_handle.NewSegmentHandle(t)
-	logHandle.On("GetExistsReadonlySegmentHandle", mock.Anything, int64(1)).Return(live, nil)
-	live.EXPECT().GetId(mock.Anything).Return(int64(1))
-	live.EXPECT().GetMetadata(mock.Anything).Return(&meta.SegmentMeta{
-		Metadata: &proto.SegmentMetadata{SegNo: 1, State: proto.SegmentState_Active},
-	})
-	provider := mocks_meta.NewMetadataProvider(t)
-	logHandle.On("GetMetadataProvider").Return(provider)
-	provider.EXPECT().UpdateReaderTempInfo(mock.Anything, mock.Anything, mock.Anything, int64(1), int64(0)).Return(nil).Once()
-	data, err := MarshalMessage(&WriteMessage{Payload: []byte("surviving entry")})
-	require.NoError(t, err)
-	live.EXPECT().ReadBatchAdv(mock.Anything, int64(0), mock.Anything, mock.Anything).Return(&proto.BatchReadResult{
-		Entries: []*proto.LogEntry{{SegId: 1, EntryId: 0, Values: data}},
-	}, nil).Once()
-
-	msg, err := reader.ReadNext(context.Background())
-	require.NoError(t, err)
-	assert.Equal(t, LogMessageId{SegmentId: 1, EntryId: 0}, *msg.Id)
+			from := &LogMessageId{SegmentId: 0, EntryId: 1}
+			reader, err := NewLogBatchReader(ctx, logHandle, nil, from, "test-reader", &fakeReaderTempSession{logId: 1, readerName: "test-reader"}, newTestConfig())
+			require.NoError(t, err)
+			msg, err := reader.ReadNext(first)
+			if cancelFirst {
+				require.ErrorIs(t, err, context.Canceled)
+				msg, err = reader.ReadNext(ctx)
+			}
+			require.NoError(t, err)
+			assert.Equal(t, LogMessageId{SegmentId: 1, EntryId: 0}, *msg.Id)
+		})
+	}
 }
 
 // The position report at ReadNext is synchronous and bounded by the etcd
