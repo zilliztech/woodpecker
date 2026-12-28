@@ -65,7 +65,19 @@ type LogReader interface {
 	GetName() string
 }
 
-var _ LogReader = (*logBatchReaderImpl)(nil)
+// ReaderNotifier is an optional capability of a LogReader.
+type ReaderNotifier interface {
+	// Notify hints that new data may be available. It wakes an idle ReadNext
+	// or lets an in-flight attempt retry without waiting if it finds no data.
+	// It is non-blocking, safe to call concurrently with ReadNext and other
+	// Notify calls, and may coalesce multiple hints into a single retry.
+	Notify()
+}
+
+var (
+	_ LogReader      = (*logBatchReaderImpl)(nil)
+	_ ReaderNotifier = (*logBatchReaderImpl)(nil)
+)
 
 // An efficient reader that loads fragments and yields elements one by one during traversal.
 type logBatchReaderImpl struct {
@@ -75,6 +87,7 @@ type logBatchReaderImpl struct {
 	logHandle  LogHandle
 	from       *LogMessageId
 	readerName string
+	notifyCh   chan struct{}
 	logNs      string
 	// readerTempSession keeps this reader's temp info alive in metadata for as
 	// long as the reader lives, independently of read progress, and is what
@@ -145,6 +158,7 @@ func NewLogBatchReader(ctx context.Context, logHandle LogHandle, segmentHandle s
 		pendingReadSegmentId: from.SegmentId,
 		pendingReadEntryId:   from.EntryId,
 		readerName:           readerName,
+		notifyCh:             make(chan struct{}, 1),
 		readerTempSession:    readerTempSession,
 		logNs:                metrics.BuildLogNs(cfg.Minio.BucketName, cfg.Minio.RootPath),
 		batch:                nil,
@@ -168,6 +182,14 @@ func NewLogBatchReader(ctx context.Context, logHandle LogHandle, segmentHandle s
 	// no position yet and gets one from the tail read instead.
 	reader.publishReadFrontierMetric(from.SegmentId, from.EntryId)
 	return reader, nil
+}
+
+// Notify only queues a hint. Leave notifyCh open on Close so late sends are safe.
+func (l *logBatchReaderImpl) Notify() {
+	select {
+	case l.notifyCh <- struct{}{}:
+	default:
+	}
 }
 
 // ReadNext reads the next log message from the log, blocking until a message is returned.
@@ -224,7 +246,13 @@ func (l *logBatchReaderImpl) ReadNext(ctx context.Context) (*LogMessage, error) 
 			return logMsg, nil
 		}
 
-		// try get next read point
+		// This attempt covers earlier hints. Keep any hint arriving during
+		// segment lookup or batch I/O for the next no-data wait.
+		select {
+		case <-l.notifyCh:
+		default:
+		}
+
 		segHandle, segId, entryId, err := l.getNextSegHandleAndIDs(ctx, retrySegmentId)
 		if err != nil && werr.ErrSegmentNotFound.Is(err) {
 			// segment not found, wait and try again
@@ -698,9 +726,11 @@ func (l *logBatchReaderImpl) unmarshalAndCreateLogMessage(ctx context.Context, d
 	return logMsg, nil
 }
 
-// waitWithContext is a helper function to handle backoff with context cancellation
+// waitWithContext waits for a hint, the next poll, or cancellation.
 func (l *logBatchReaderImpl) waitWithContext(ctx context.Context) error {
 	select {
+	case <-l.notifyCh:
+		return ctx.Err()
 	case <-time.After(NoDataReadWaitIntervalMs * time.Millisecond):
 		return nil
 	case <-ctx.Done():
