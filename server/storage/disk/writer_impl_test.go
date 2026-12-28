@@ -899,7 +899,7 @@ func TestLocalFileWriter_Fence_AfterWrite(t *testing.T) {
 	dir := getTempDir(t)
 	cfg := localWriterTestConfig(t, dir)
 
-	// Use recovery mode to avoid creating lock file (which triggers 5s wait in Fence)
+	// Exercise a recovery writer with no write.lock left by a previous owner.
 	writer, err := NewLocalFileWriterWithMode(context.Background(), dir, 1, 0, cfg, true)
 	require.NoError(t, err)
 	defer writer.Close(context.Background())
