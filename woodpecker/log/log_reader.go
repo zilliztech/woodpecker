@@ -185,6 +185,9 @@ func (l *logBatchReaderImpl) ReadNext(ctx context.Context) (*LogMessage, error) 
 		return nil, werr.ErrInternalError.WithCauseErrMsg("log handle is not initialized")
 	}
 
+	// Reuse a newly resolved handle while polling for its first entry. Only
+	// persist it on success so a cancelled read can resolve the segment again.
+	current := l.currentSegmentHandle
 	for {
 		// Reset start time for each iteration to avoid inflating latency
 		// with wait/retry time from previous iterations
@@ -222,7 +225,7 @@ func (l *logBatchReaderImpl) ReadNext(ctx context.Context) (*LogMessage, error) 
 		}
 
 		// try get next read point
-		segHandle, segId, entryId, err := l.getNextSegHandleAndIDs(ctx)
+		segHandle, segId, entryId, err := l.getNextSegHandleAndIDs(ctx, current)
 		if err != nil && werr.ErrSegmentNotFound.Is(err) {
 			// segment not found, wait and try again
 			if waitErr := l.waitWithContext(ctx); waitErr != nil {
@@ -236,6 +239,7 @@ func (l *logBatchReaderImpl) ReadNext(ctx context.Context) (*LogMessage, error) 
 			metrics.WpLogReaderOperationLatency.WithLabelValues(l.logNs, l.logIdStr, "read_next", "error").Observe(float64(time.Since(start).Milliseconds()))
 			return nil, werr.ErrLogReaderReadFailed.WithCauseErr(err)
 		}
+		current = segHandle
 
 		// Report on a segment change, or periodically. The periodic report is what
 		// re-creates the key after a lease loss, so it must keep running even when
@@ -417,10 +421,14 @@ func (l *logBatchReaderImpl) Close(ctx context.Context) error {
 	return err
 }
 
-func (l *logBatchReaderImpl) getNextSegHandleAndIDs(ctx context.Context) (segment.SegmentHandle, int64, int64, error) {
-	// Get latest segment ID first
+func (l *logBatchReaderImpl) getNextSegHandleAndIDs(ctx context.Context, current segment.SegmentHandle) (segment.SegmentHandle, int64, int64, error) {
+	// GetNextSegmentId lists every segment in the log. A batch read or idle
+	// poll within the same segment only needs the handle's cached metadata.
+	if current != nil && current.GetId(ctx) == l.pendingReadSegmentId && l.isEntryInSegment(ctx, current) {
+		return current, l.pendingReadSegmentId, l.pendingReadEntryId, nil
+	}
+
 	nextSegmentId, err := l.logHandle.GetNextSegmentId(ctx)
-	latestSegmentId := nextSegmentId - 1
 	if err != nil {
 		logger.Ctx(ctx).Warn("get next segment id error",
 			zap.String("logName", l.logName),
@@ -430,7 +438,7 @@ func (l *logBatchReaderImpl) getNextSegHandleAndIDs(ctx context.Context) (segmen
 		return nil, -1, -1, err
 	}
 
-	// Case 1: Tail read - if pending segment ID is the latest and the first time to read
+	latestSegmentId := nextSegmentId - 1
 	if l.pendingReadSegmentId == LatestLogMessageID().SegmentId {
 		segHandle, segmentId, entryId, tailErr := l.handleTailRead(ctx, latestSegmentId)
 		// handleTailRead turns the sentinel into a real position - the tail of the
@@ -442,14 +450,6 @@ func (l *logBatchReaderImpl) getNextSegHandleAndIDs(ctx context.Context) (segmen
 		return segHandle, segmentId, entryId, tailErr
 	}
 
-	// Case 2: Check if current exists segment handle contains the target entry
-	if l.currentSegmentHandle != nil && l.currentSegmentHandle.GetId(context.Background()) == l.pendingReadSegmentId {
-		if l.isEntryInCurrentSegment(ctx) {
-			return l.currentSegmentHandle, l.pendingReadSegmentId, l.pendingReadEntryId, nil
-		}
-	}
-
-	// Case 3: Find next readable segment
 	return l.findNextReadableSegment(ctx, latestSegmentId)
 }
 
@@ -525,9 +525,9 @@ func (l *logBatchReaderImpl) handleTailRead(ctx context.Context, latestSegmentId
 	return segHandle, segHandle.GetId(context.Background()), lastConfirmedId + 1, nil
 }
 
-// isEntryInCurrentSegment checks if the pending entry is within the current segment's range
-func (l *logBatchReaderImpl) isEntryInCurrentSegment(ctx context.Context) bool {
-	m := l.currentSegmentHandle.GetMetadata(context.Background())
+// isEntryInSegment checks whether the segment can serve the pending entry.
+func (l *logBatchReaderImpl) isEntryInSegment(ctx context.Context, seg segment.SegmentHandle) bool {
+	m := seg.GetMetadata(ctx)
 
 	// For completed segments, fast check if entry ID is within range
 	if m.Metadata.State != proto.SegmentState_Active {
@@ -535,7 +535,7 @@ func (l *logBatchReaderImpl) isEntryInCurrentSegment(ctx context.Context) bool {
 			logger.Ctx(ctx).Debug("current completed segment contains the pending read entry",
 				zap.String("logName", l.logName),
 				zap.Int64("logId", l.logId),
-				zap.Int64("segmentId", l.currentSegmentHandle.GetId(ctx)),
+				zap.Int64("segmentId", seg.GetId(ctx)),
 				zap.Int64("lastEntryId", m.Metadata.LastEntryId),
 				zap.String("readerName", l.readerName),
 				zap.Int64("pendingReadEntryId", l.pendingReadEntryId))
