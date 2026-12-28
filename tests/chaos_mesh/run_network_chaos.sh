@@ -39,9 +39,19 @@ bringup() {
   preload_image "$MINIO_IMG"
   wp_deploy_operator; wp_build_wp_image
   wp_deploy_deps
+  # Allow slower health checks on the shared Minikube node.
+  local liveness_timeout=5 i pod actual
   # Bound each writer's buffer to fit the 512 MiB server pods.
-  wp_create_cr 2000
+  wp_create_cr 2000 "$liveness_timeout"
   wp_wait_healthy
+
+  for ((i=0; i<REPLICAS; i++)); do
+    pod="${CR_NAME}-server-$i"
+    actual=$(kubectl get pod "$pod" -n "$NAMESPACE" --request-timeout=10s \
+      -o jsonpath='{.spec.containers[?(@.name=="woodpecker")].livenessProbe.timeoutSeconds}')
+    [[ "$actual" == "$liveness_timeout" ]] || fail "$pod liveness timeout: expected ${liveness_timeout}s, got '$actual'"
+  done
+  log "Verified ${liveness_timeout}s liveness timeout on all $REPLICAS server pods"
   wp_launch_client_pod; wp_write_client_config "$REPLICAS"
 }
 

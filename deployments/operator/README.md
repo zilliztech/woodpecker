@@ -87,6 +87,7 @@ kubectl apply -f config/samples/woodpecker_v1alpha1_woodpeckercluster.yaml
 | `servicePort` | int32 | `18080` | gRPC service port |
 | `gossipPort` | int32 | `17946` | Gossip protocol port |
 | `metricsPort` | int32 | `9091` | HTTP metrics/health port |
+| `livenessProbeTimeoutSeconds` | int32 | `1` (Kubernetes default) | Server liveness probe timeout in seconds. Minimum 1. |
 | `configRef` | ConfigMapReference | - | Reference to ConfigMap containing `woodpecker.yaml` |
 | `affinity` | Affinity | - | Pod scheduling affinity |
 | `tolerations` | []Toleration | - | Pod scheduling tolerations |

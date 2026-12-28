@@ -1016,6 +1016,13 @@ spec:
                 default: curlimages/curl:8.7.1
                 description: initImage is the image of the init-topology init container.
                 type: string
+              livenessProbeTimeoutSeconds:
+                description: |-
+                  livenessProbeTimeoutSeconds sets the server liveness probe timeout in seconds.
+                  When omitted, Kubernetes uses its default of 1 second.
+                format: int32
+                minimum: 1
+                type: integer
               metricsPort:
                 default: 9091
                 description: metricsPort is the HTTP metrics/health port.

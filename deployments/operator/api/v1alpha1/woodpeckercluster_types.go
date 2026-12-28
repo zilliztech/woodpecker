@@ -85,6 +85,12 @@ type WoodpeckerClusterSpec struct {
 	// +optional
 	MetricsPort int32 `json:"metricsPort,omitempty"`
 
+	// livenessProbeTimeoutSeconds sets the server liveness probe timeout in seconds.
+	// When omitted, Kubernetes uses its default of 1 second.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	LivenessProbeTimeoutSeconds int32 `json:"livenessProbeTimeoutSeconds,omitempty"`
+
 	// configRef references a ConfigMap containing woodpecker.yaml.
 	// The ConfigMap must have a key "woodpecker.yaml" with the full Woodpecker configuration.
 	// If not set, operator creates a minimal default ConfigMap.
