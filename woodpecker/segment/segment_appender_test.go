@@ -451,6 +451,53 @@ func TestSegmentAppenderCancelledAdmissionDoesNotAllocateEntryID(t *testing.T) {
 	require.NoError(t, receive(t, next))
 }
 
+func TestSegmentAppenderCancellationAtSubmission(t *testing.T) {
+	for _, service := range []bool{false, true} {
+		t.Run(fmt.Sprintf("service=%t", service), func(t *testing.T) {
+			c, sends := controlledAppenderClient(service)
+			h := appenderFixture(t, service, config.SegmentAppendConfig{QueueSize: 1}, c)
+			done := make(chan appendCallbackResult, 1)
+			callback := func(_, id int64, err error) { done <- appendCallbackResult{id: id, err: err} }
+
+			// Hold publication until the request has reserved the only slot.
+			h.Lock()
+			unlock := sync.OnceFunc(h.Unlock)
+			defer unlock()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go h.AppendAsync(ctx, []byte("canceled"), callback)
+			require.Eventually(t, func() bool {
+				h.appender.mu.Lock()
+				defer h.appender.mu.Unlock()
+				return h.appender.count == 1
+			}, 5*time.Second, time.Millisecond)
+			cancel()
+			unlock()
+
+			rejected := receive(t, done)
+			require.ErrorIs(t, rejected.err, context.Canceled)
+			require.False(t, werr.IsSegmentNotWritableErr(rejected.err))
+			require.Equal(t, int64(-1), rejected.id)
+			requireAppenderCredits(t, h, 0, 0)
+			require.True(t, h.appender.drained())
+			require.Empty(t, sends)
+
+			// The next write gets the same ID and survives cancellation after submission.
+			next, cancelNext := context.WithCancel(context.Background())
+			h.AppendAsync(next, []byte("accepted"), callback)
+			cancelNext()
+			attempt := receive(t, sends)
+			require.Equal(t, int64(0), attempt.entries[0].EntryId)
+			require.Equal(t, []byte("accepted"), attempt.entries[0].Values)
+			require.NoError(t, ackEntries(attempt.ctx, attempt.entries, attempt.channels))
+			accepted := receive(t, done)
+			require.NoError(t, accepted.err)
+			require.Equal(t, int64(0), accepted.id)
+			require.Equal(t, int64(0), h.confirmedLAC())
+		})
+	}
+}
+
 func TestSegmentAppenderAdmissionWaitsForACKAndCallbackInBothModes(t *testing.T) {
 	for _, service := range []bool{false, true} {
 		for _, limit := range []struct {
@@ -564,5 +611,5 @@ func waitForAppendCallbacks(h *segmentHandleImpl) {
 func submitTestAppend(g *segmentAppender, ctx context.Context, op *AppendOp, reservation *appendReservation) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.submitUnsafe(ctx, op, reservation)
+	return g.submitUnsafe(ctx, op, reservation) == nil
 }

@@ -196,18 +196,17 @@ func (g *segmentAppender) releaseUnsafe(r *appendReservation) {
 	g.changed = make(chan struct{})
 }
 
-// append allocates an ID and publishes the op under one lock, after reservation.
+// append holds mu so a rejected submission leaves the candidate ID available
+// for the next append.
 func (g *segmentAppender) append(ctx context.Context, value []byte, callback func(int64, int64, error), r *appendReservation) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.admissionStopped {
 		return g.admissionErr
 	}
-	op := g.createPendingAppendOp(ctx, value, g.lastPushed.Load()+1, callback)
-	if !g.submitUnsafe(ctx, op, r) {
-		return werr.ErrSegmentHandleSegmentClosed
-	}
-	return nil
+	nextEntryID := g.lastPushed.Load() + 1
+	op := g.createPendingAppendOp(ctx, value, nextEntryID, callback)
+	return g.submitUnsafe(ctx, op, r)
 }
 
 func (g *segmentAppender) createPendingAppendOp(ctx context.Context, value []byte, entryID int64, callback func(int64, int64, error)) *AppendOp {
@@ -216,24 +215,23 @@ func (g *segmentAppender) createPendingAppendOp(ctx context.Context, value []byt
 	return op
 }
 
-// Caller holds mu. The reservation guarantees queue space, so publication never waits for I/O.
-func (g *segmentAppender) submitUnsafe(ctx context.Context, op *AppendOp, r *appendReservation) bool {
-	if g.admissionStopped {
-		return false
-	}
+// Caller holds mu and has checked that admission is open.
+func (g *segmentAppender) submitUnsafe(ctx context.Context, op *AppendOp, r *appendReservation) error {
 	element := g.appendOpsQueue.PushBack(op)
 	g.records[op.entryId] = r
-	if g.executor.Submit(ctx, op) {
-		g.lastPushed.Store(op.entryId)
-		g.submittedSize.Add(op.Size())
-		logID := strconv.FormatInt(g.logId, 10)
-		metrics.WpClientAppendRequestsTotal.WithLabelValues(g.logNs, logID).Inc()
-		metrics.WpSegmentHandlePendingAppendOps.WithLabelValues(g.logNs, logID).Inc()
-		return true
+	if err := g.executor.submit(ctx, op); err != nil {
+		delete(g.records, op.entryId)
+		g.appendOpsQueue.Remove(element)
+		return err
 	}
-	delete(g.records, op.entryId)
-	g.appendOpsQueue.Remove(element)
-	return false
+
+	// Only an accepted append consumes its entry ID.
+	g.lastPushed.Store(op.entryId)
+	g.submittedSize.Add(op.Size())
+	logID := strconv.FormatInt(g.logId, 10)
+	metrics.WpClientAppendRequestsTotal.WithLabelValues(g.logNs, logID).Inc()
+	metrics.WpSegmentHandlePendingAppendOps.WithLabelValues(g.logNs, logID).Inc()
+	return nil
 }
 
 func (g *segmentAppender) dispatch(ops []*AppendOp) {

@@ -22,6 +22,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/zilliztech/woodpecker/common/werr"
 )
 
 func executorOp(id int64) *AppendOp { return &AppendOp{entryId: id, value: []byte("data")} }
@@ -62,13 +64,19 @@ func TestSequentialExecutorRejectsFullCancelledOrStopped(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	require.False(t, e.Submit(ctx, executorOp(0)), "cancelled submission must fail even with free capacity")
+	require.ErrorIs(t, e.submit(ctx, executorOp(0)), context.Canceled)
+	expired, cancelDeadline := context.WithTimeout(context.Background(), 0)
+	defer cancelDeadline()
+	require.ErrorIs(t, e.submit(expired, executorOp(0)), context.DeadlineExceeded)
 	require.True(t, e.Submit(context.Background(), executorOp(1)))
-	done := make(chan bool, 1)
-	go func() { done <- e.Submit(context.Background(), executorOp(2)) }()
-	require.False(t, receive(t, done), "full queue must reject without waiting for capacity or Stop")
+	done := make(chan error, 1)
+	go func() { done <- e.submit(context.Background(), executorOp(2)) }()
+	require.ErrorIs(t, receive(t, done), werr.ErrAppendOpMaxConcurrentOpsReached)
+	require.False(t, e.Submit(context.Background(), executorOp(2)))
 	e.Stop(context.Background()) // drains only the accepted entry
 	require.Equal(t, []int64{1}, dispatched)
 	require.False(t, e.Submit(context.Background(), executorOp(3)))
+	require.ErrorIs(t, e.submit(ctx, executorOp(3)), werr.ErrSegmentHandleSegmentClosed)
 	e.Stop(context.Background()) // idempotent
 }
 

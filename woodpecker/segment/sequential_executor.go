@@ -19,6 +19,8 @@ package segment
 import (
 	"context"
 	"sync"
+
+	"github.com/zilliztech/woodpecker/common/werr"
 )
 
 // SequentialExecutor preserves submission order and opportunistically batches
@@ -55,20 +57,27 @@ func (se *SequentialExecutor) Start(context.Context) {
 	se.startOnce.Do(func() { go se.worker() })
 }
 
-// Submit publishes an append whose capacity was reserved by segmentAppender.
-// The lock serializes publication with stop. A full queue is rejected rather
-// than waited on; all capacity waiting belongs to segmentAppender.reserve.
+// Submit reports whether the executor accepted the append.
 func (se *SequentialExecutor) Submit(ctx context.Context, op *AppendOp) bool {
+	return se.submit(ctx, op) == nil
+}
+
+// submit serializes publication with stop and preserves the reason for rejection.
+// Only segmentAppender.reserve waits for capacity.
+func (se *SequentialExecutor) submit(ctx context.Context, op *AppendOp) error {
 	se.mu.Lock()
 	defer se.mu.Unlock()
-	if se.closed || ctx.Err() != nil {
-		return false
+	if se.closed {
+		return werr.ErrSegmentHandleSegmentClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	select {
 	case se.operationQueue <- op:
-		return true
+		return nil
 	default:
-		return false
+		return werr.ErrAppendOpMaxConcurrentOpsReached
 	}
 }
 
