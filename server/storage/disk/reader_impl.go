@@ -223,6 +223,7 @@ func (r *LocalFileReaderAdv) tryParseFooterAndIndexesIfExists(ctx context.Contex
 		zap.Int32("totalBlocks", r.footer.TotalBlocks))
 
 	// Parse index records - they are located before the footer
+	r.blockIndexes = nil
 	if r.footer.TotalBlocks > 0 {
 		if err := r.parseIndexRecordsUnsafe(ctx, currentFileSize); err != nil {
 			logger.Ctx(ctx).Debug("failed to decode index records, performing raw scan",
@@ -288,7 +289,8 @@ func (r *LocalFileReaderAdv) parseIndexRecordsUnsafe(ctx context.Context, curren
 		return r.blockIndexes[i].BlockNumber < r.blockIndexes[j].BlockNumber
 	})
 
-	return nil
+	r.blockIndexes, err = codec.VerifiedLocalTail(r.file, r.blockIndexes, indexStartOffset)
+	return err
 }
 
 func (r *LocalFileReaderAdv) ReadNextBatchAdv(ctx context.Context, opt storage.ReaderOpt, lastReadBatchInfo *proto.LastReadState) (*proto.BatchReadResult, error) {
@@ -640,6 +642,11 @@ func (r *LocalFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt stora
 
 	// extract data from blocks
 	for i := startBlockID; readBytes < maxBytes && entriesCollected < maxEntries; i++ {
+		// A finalized WAL may retain an unindexed torn suffix before its
+		// footer. Sequential and resumed reads must respect the same end.
+		if r.footer != nil && startOffset >= codec.BlocksEnd(r.blockIndexes) {
+			break
+		}
 		currentBlockID := i
 
 		headersLen := codec.RecordHeaderSize + codec.BlockHeaderRecordSize
@@ -698,6 +705,13 @@ func (r *LocalFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt stora
 				zap.String("filePath", r.filePath),
 				zap.Int64("blockNumber", currentBlockID),
 				zap.Error(err))
+			// A resume can bypass footer loading. A torn payload may
+			// still end in a short read after Finalize appends the footer.
+			if err == io.EOF && r.footer == nil && len(entries) == 0 {
+				if footer := r.readFooterFromDiskUnsafe(ctx); footer != nil && footer.Version >= 6 && opt.StartEntryID > footer.LAC {
+					return nil, werr.ErrFileReaderEndOfFile
+				}
+			}
 			hasDataReadError = true
 			break // Stop reading on error, return what we have so far
 		}
@@ -830,6 +844,10 @@ func (r *LocalFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt stora
 }
 
 func (r *LocalFileReaderAdv) isFooterExistsUnsafe(ctx context.Context) bool {
+	return r.readFooterFromDiskUnsafe(ctx) != nil
+}
+
+func (r *LocalFileReaderAdv) readFooterFromDiskUnsafe(ctx context.Context) *codec.FooterRecord {
 	ctx, sp := logger.NewIntentCtxWithParent(ctx, SegmentReaderScope, "isFooterExists")
 	defer sp.End()
 
@@ -839,7 +857,7 @@ func (r *LocalFileReaderAdv) isFooterExistsUnsafe(ctx context.Context) bool {
 		logger.Ctx(ctx).Warn("failed to stat file",
 			zap.String("filePath", r.filePath),
 			zap.Error(err))
-		return false
+		return nil
 	}
 	currentSize := stat.Size()
 
@@ -850,7 +868,7 @@ func (r *LocalFileReaderAdv) isFooterExistsUnsafe(ctx context.Context) bool {
 		logger.Ctx(ctx).Debug("file too small for footer, no footer exists yet",
 			zap.String("filePath", r.filePath),
 			zap.Int64("fileSize", currentSize))
-		return false
+		return nil
 	}
 
 	// Try to read and parse footer from the end of the file using compatibility parsing
@@ -860,20 +878,19 @@ func (r *LocalFileReaderAdv) isFooterExistsUnsafe(ctx context.Context) bool {
 		logger.Ctx(ctx).Debug("failed to read footer data, no footer exists yet",
 			zap.String("filePath", r.filePath),
 			zap.Error(err))
-		return false
+		return nil
 	}
 
 	// Try to parse footer with compatibility parsing
-	_, err = codec.ParseFooterFromBytes(footerData)
+	footer, err := codec.ParseFooterFromBytes(footerData)
 	if err != nil {
 		logger.Ctx(ctx).Debug("failed to parse footer record, no footer exists yet",
 			zap.String("filePath", r.filePath),
 			zap.Error(err))
-		return false
+		return nil
 	}
 
-	// footer exists
-	return true
+	return footer
 }
 
 func (r *LocalFileReaderAdv) verifyBlockDataIntegrity(ctx context.Context, blockHeaderRecord *codec.BlockHeaderRecord, currentBlockID int64, dataRecordsBuffer []byte) error {

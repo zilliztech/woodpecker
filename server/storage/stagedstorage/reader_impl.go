@@ -516,6 +516,7 @@ func (r *StagedFileReaderAdv) tryParseLocalFooterUnsafe(ctx context.Context) err
 		zap.Int32("totalBlocks", r.footer.TotalBlocks))
 
 	// Parse index records - they are located before the footer
+	r.blockIndexes = nil
 	if r.footer.TotalBlocks > 0 {
 		if err := r.parseIndexRecordsUnsafe(ctx, currentFileSize); err != nil {
 			logger.Ctx(ctx).Debug("failed to decode index records from staged local file, performing raw scan",
@@ -597,7 +598,8 @@ func (r *StagedFileReaderAdv) parseIndexRecordsUnsafe(ctx context.Context, curre
 		return r.blockIndexes[i].BlockNumber < r.blockIndexes[j].BlockNumber
 	})
 
-	return nil
+	r.blockIndexes, err = codec.VerifiedLocalTail(r.file, r.blockIndexes, indexStartOffset)
+	return err
 }
 
 // ReadNextBatchAdv reads the next batch of entries from the file according to read opt
@@ -1042,6 +1044,11 @@ func (r *StagedFileReaderAdv) readDataBlocksWithFinalizedFooterLACUnsafe(ctx con
 
 	// extract data from blocks
 	for i := startBlockID; readBytes < maxBytes && entriesCollected < maxEntries; i++ {
+		// A finalized WAL may retain an unindexed torn suffix before its
+		// footer. Sequential and resumed reads must respect the same end.
+		if r.footer != nil && startOffset >= codec.BlocksEnd(r.blockIndexes) {
+			break
+		}
 		currentLAC = r.lastAddConfirmed.Load() // Obtain the lac before each block starts reading, more aggressive realtime read
 		if r.footer != nil && r.footer.LAC > currentLAC {
 			currentLAC = r.footer.LAC
@@ -1107,6 +1114,13 @@ func (r *StagedFileReaderAdv) readDataBlocksWithFinalizedFooterLACUnsafe(ctx con
 				zap.String("filePath", r.filePath),
 				zap.Int64("blockNumber", currentBlockID),
 				zap.Error(err))
+			// A resume can bypass footer loading. A torn payload may
+			// still end in a short read after Finalize appends the footer.
+			if err == io.EOF && r.footer == nil && len(entries) == 0 {
+				if footer := r.readFooterFromDiskUnsafe(ctx); footer != nil && footer.Version >= 6 && opt.StartEntryID > footer.LAC {
+					return nil, werr.ErrFileReaderEndOfFile
+				}
+			}
 			hasDataReadError = true
 			break // Stop reading on error, return what we have so far
 		}
