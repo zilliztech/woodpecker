@@ -270,17 +270,7 @@ func (f *MinioFileWriter) recoverFromFooter(ctx context.Context, footerBlockKey 
 		zap.Int64("footerBlkSize", footerBlockSize),
 		zap.Int("footerBlkDataLength", len(footerBlkData)))
 
-	// Parse footer record from the end of the file using compatibility parsing
-	minFooterSize := codec.RecordHeaderSize + codec.FooterRecordSizeV5
-	if len(footerBlkData) < minFooterSize {
-		return fmt.Errorf("footer.blk too small: %d bytes, need at least %d bytes", len(footerBlkData), minFooterSize)
-	}
-
-	// Use the last maxFooterSize bytes for compatibility parsing
-	maxFooterSize := codec.GetMaxFooterReadSize()
-	footerData := footerBlkData[len(footerBlkData)-maxFooterSize:]
-
-	footerRecord, err := codec.ParseFooterFromBytes(footerData)
+	footerRecord, indexData, err := splitFooterBlock(footerBlkData)
 	if err != nil {
 		return fmt.Errorf("failed to parse footer record with compatibility: %w", err)
 	}
@@ -289,12 +279,6 @@ func (f *MinioFileWriter) recoverFromFooter(ctx context.Context, footerBlockKey 
 
 	// If footer exists, the segment is finalized and should not be writable
 	f.storageWritable.Store(false)
-
-	// Parse index records sequentially from the beginning of the file
-	// Calculate the actual footer size from the parsed footer
-	actualFooterSize := codec.RecordHeaderSize + codec.GetFooterRecordSize(footerRecord.Version)
-	footerRecordStart := len(footerBlkData) - actualFooterSize
-	indexData := footerBlkData[:footerRecordStart]
 
 	logger.Ctx(ctx).Debug("parsing index records sequentially",
 		zap.String("segmentFileKey", f.segmentFileKey),
@@ -2748,6 +2732,25 @@ func getHostname() string {
 		return "unknown"
 	}
 	return hostname
+}
+
+// splitFooterBlock separates the trailing footer record from the preceding indexes.
+// An empty V5 segment has only a 45-byte footer, shorter than the V6 record.
+func splitFooterBlock(data []byte) (*codec.FooterRecord, []byte, error) {
+	const minSize = codec.RecordHeaderSize + codec.FooterRecordSizeV5
+	if len(data) < minSize {
+		return nil, nil, fmt.Errorf("footer.blk too small: %d bytes, need at least %d bytes", len(data), minSize)
+	}
+
+	footer, err := codec.ParseFooterFromBytes(data)
+	if err != nil {
+		return nil, nil, err
+	}
+	footerSize := codec.RecordHeaderSize + footer.GetFooterSize()
+	if len(data) < footerSize {
+		return nil, nil, fmt.Errorf("footer.blk too small for V%d: %d bytes, need %d bytes", footer.Version, len(data), footerSize)
+	}
+	return footer, data[:len(data)-footerSize], nil
 }
 
 func serializeFooterAndIndexes(ctx context.Context, blocks []*codec.IndexRecord) ([]byte, *codec.FooterRecord) {

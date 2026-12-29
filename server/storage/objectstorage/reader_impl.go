@@ -154,25 +154,11 @@ func (f *MinioFileReaderAdv) readFooterAndIndexUnsafe(ctx context.Context) (*Foo
 		zap.Int64("footerBlkSize", statSize),
 		zap.Int("footerBlkDataLength", len(footerBlkData)))
 
-	// Parse footer record from the end of the file
-	if len(footerBlkData) < codec.RecordHeaderSize+codec.FooterRecordSize {
-		return nil, fmt.Errorf("footer.blk too small: %d bytes", len(footerBlkData))
-	}
-
-	// Use the last maxFooterSize bytes for compatibility parsing
-	maxFooterSize := codec.GetMaxFooterReadSize()
-	footerData := footerBlkData[len(footerBlkData)-maxFooterSize:]
-
-	fr, err := codec.ParseFooterFromBytes(footerData)
+	fr, indexData, err := splitFooterBlock(footerBlkData)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode footer record: %w", err)
 	}
 
-	// Parse index records sequentially from the beginning of the file
-	// Calculate the actual footer size from the parsed footer
-	actualFooterSize := codec.RecordHeaderSize + codec.GetFooterRecordSize(fr.Version)
-	footerRecordStart := len(footerBlkData) - actualFooterSize
-	indexData := footerBlkData[:footerRecordStart]
 	refreshBlocks := make([]*codec.IndexRecord, 0, fr.TotalBlocks)
 
 	logger.Ctx(ctx).Debug("parsing index records sequentially",

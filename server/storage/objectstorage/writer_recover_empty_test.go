@@ -19,21 +19,79 @@ package objectstorage
 
 import (
 	"context"
+	"encoding/hex"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zilliztech/woodpecker/common/werr"
 	"github.com/zilliztech/woodpecker/mocks/mocks_objectstorage"
+	"github.com/zilliztech/woodpecker/server/storage"
 	"github.com/zilliztech/woodpecker/server/storage/codec"
 )
+
+func TestMinioEmptyV5Segment(t *testing.T) {
+	// A complete footer.blk from the v0.1.13 layout, with no indexes or LAC.
+	data, err := hex.DecodeString("670caff80424000000000000000000000000000000000000000000000000000000000000000500000046545201")
+	require.NoError(t, err)
+	require.Len(t, data, 45)
+
+	newClient := func(t *testing.T) *mocks_objectstorage.ObjectStorage {
+		client := mocks_objectstorage.NewObjectStorage(t)
+		const key = "test-base/1/0/footer.blk"
+		size := int64(len(data))
+		client.EXPECT().StatObject(mock.Anything, "test-bucket", key, mock.Anything, mock.Anything).
+			Return(size, false, nil).Once()
+		client.EXPECT().GetObject(mock.Anything, "test-bucket", key, int64(0), size, mock.Anything, mock.Anything).
+			Return(&writerMockFileReader{data: data}, nil).Once()
+		return client
+	}
+
+	t.Run("reader", func(t *testing.T) {
+		ctx := t.Context()
+		r, err := NewMinioFileReaderAdv(ctx, "test-bucket", "test-base", 1, 0, newClient(t), 4096, 1)
+		require.NoError(t, err)
+		defer r.Close(ctx)
+		require.NotNil(t, r.GetFooter())
+		assert.EqualValues(t, 5, r.GetFooter().Version)
+		assert.EqualValues(t, -1, r.GetFooter().LAC)
+		_, err = r.ReadNextBatchAdv(ctx, storage.ReaderOpt{StartEntryID: 0}, nil)
+		require.ErrorIs(t, err, werr.ErrFileReaderEndOfFile)
+	})
+
+	t.Run("writer recovery", func(t *testing.T) {
+		ctx := t.Context()
+		w, err := NewMinioFileWriterWithMode(ctx, "test-bucket", "test-base", 1, 0, newClient(t), newTestConfig(), true)
+		require.NoError(t, err)
+		defer w.Close(ctx)
+		state := w.Snapshot()
+		assert.True(t, state.Finalized)
+		assert.False(t, state.Writable)
+		assert.Zero(t, w.GetBlockCount(ctx))
+		assert.EqualValues(t, -1, w.GetLastEntryId(ctx))
+	})
+}
+
+func TestSplitFooterBlockRejectsShortV6(t *testing.T) {
+	data := codec.EncodeRecord(&codec.FooterRecord{Version: 6, LAC: -1})
+	for size := codec.RecordHeaderSize + codec.FooterRecordSizeV5; size < len(data); size++ {
+		_, _, err := splitFooterBlock(data[:size])
+		require.Error(t, err, "truncated V6 footer of %d bytes", size)
+	}
+
+	// The payload declares V6 but omits the LAC. Its length field and CRC are valid.
+	short, err := hex.DecodeString("840b20760424000000000000000000000000000000000000000000000000000000000000000600000046545201")
+	require.NoError(t, err)
+	_, _, err = splitFooterBlock(short)
+	require.Error(t, err)
+}
 
 // A segment finalized with zero blocks uploads a footer.blk that carries only
 // the footer record: TotalBlocks=0, IndexLength=0. Recovery has to accept it,
 // or the segment can never be fenced -- the failure that left a local-storage
-// WAL unopenable in #306. This backend was never affected, and had no test
-// saying so.
+// WAL unopenable in #306.
 func TestMinioFileWriter_RecoverFromFooter_EmptyFinalizedSegment(t *testing.T) {
 	ctx := context.Background()
 	mockClient := mocks_objectstorage.NewObjectStorage(t)
