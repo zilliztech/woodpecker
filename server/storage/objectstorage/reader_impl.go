@@ -95,7 +95,6 @@ func NewMinioFileReaderAdv(ctx context.Context, bucket string, baseDir string, l
 		footer: nil,
 
 		maxBatchSize: maxBatchSize,
-		pool:         conc.NewPool[*BlockReadResult](maxFetchThreads),
 	}
 	reader.flags.Store(0)
 	reader.version.Store(codec.FormatVersion)
@@ -111,6 +110,7 @@ func NewMinioFileReaderAdv(ctx context.Context, bucket string, baseDir string, l
 		return nil, readFooterErr
 	}
 
+	reader.pool = conc.NewPool[*BlockReadResult](maxFetchThreads)
 	metrics.WpFileReaders.WithLabelValues(metrics.NodeID, reader.logNs, reader.logIdStr).Inc()
 	logger.Ctx(ctx).Info("create new minio file readerAdv finish", zap.String("segmentFileKey", segmentFileKey), zap.Int64("logId", logId), zap.Int64("segId", segId), zap.Int64("maxBatchSize", maxBatchSize), zap.Int("maxFetchThreads", maxFetchThreads))
 	return reader, nil
@@ -154,55 +154,9 @@ func (f *MinioFileReaderAdv) readFooterAndIndexUnsafe(ctx context.Context) (*Foo
 		zap.Int64("footerBlkSize", statSize),
 		zap.Int("footerBlkDataLength", len(footerBlkData)))
 
-	fr, indexData, err := splitFooterBlock(footerBlkData)
+	fr, refreshBlocks, err := codec.DecodeFooterBlock(footerBlkData)
 	if err != nil {
-		return nil, fmt.Errorf("failed to decode footer record: %w", err)
-	}
-
-	refreshBlocks := make([]*codec.IndexRecord, 0, fr.TotalBlocks)
-
-	logger.Ctx(ctx).Debug("parsing index records sequentially",
-		zap.String("segmentFileKey", f.segmentFileKey),
-		zap.Int("indexDataLength", len(indexData)),
-		zap.Int32("expectedTotalBlocks", fr.TotalBlocks))
-
-	// Parse all index records sequentially
-	offset := 0
-	for offset < len(indexData) {
-		if offset+codec.RecordHeaderSize > len(indexData) {
-			break // Not enough data for a complete record header
-		}
-
-		record, err := codec.DecodeRecord(indexData[offset:])
-		if err != nil {
-			logger.Ctx(ctx).Warn("failed to decode index record",
-				zap.String("segmentFileKey", f.segmentFileKey),
-				zap.Int("offset", offset),
-				zap.Error(err))
-			break
-		}
-
-		if record.Type() != codec.IndexRecordType {
-			logger.Ctx(ctx).Warn("unexpected record type in index section",
-				zap.String("segmentFileKey", f.segmentFileKey),
-				zap.Int("offset", offset),
-				zap.Uint8("recordType", record.Type()))
-			break
-		}
-
-		indexRecord := record.(*codec.IndexRecord)
-		refreshBlocks = append(refreshBlocks, indexRecord)
-
-		// Move to next record (header + payload)
-		recordSize := codec.RecordHeaderSize + codec.IndexRecordSize // IndexRecord payload size
-		offset += recordSize
-
-		logger.Ctx(ctx).Debug("parsed index record",
-			zap.String("segmentFileKey", f.segmentFileKey),
-			zap.Int32("blockNumber", indexRecord.BlockNumber),
-			zap.Int64("startOffset", indexRecord.StartOffset),
-			zap.Int64("firstEntryID", indexRecord.FirstEntryID),
-			zap.Int64("lastEntryID", indexRecord.LastEntryID))
+		return nil, werr.ErrFileReaderCorrupted.WithCauseErr(err)
 	}
 
 	result := &FooterAndIndex{

@@ -157,7 +157,6 @@ func NewMinioFileWriterWithMode(ctx context.Context, bucket string, baseDir stri
 		fileClose:           make(chan struct{}, 1),
 
 		fastSyncTriggerSize: syncPolicyConfig.MaxFlushSize.Int64(), // set sync trigger size equal to maxFlushSize(single block max size) to make pipeline flush soon
-		pool:                conc.NewPool[*blockUploadResult](cfg.Woodpecker.Logstore.SegmentSyncPolicy.MaxFlushThreads, conc.WithPreAlloc(true)),
 
 		flushingTaskList: make(chan *blockUploadTask, cfg.Woodpecker.Logstore.SegmentSyncPolicy.MaxFlushThreads),
 
@@ -183,7 +182,7 @@ func NewMinioFileWriterWithMode(ctx context.Context, bucket string, baseDir stri
 	if recoveryMode {
 		// Try to recover existing state from MinIO before creating lock
 		if err := segmentFileWriter.recoverFromStorageUnsafe(ctx); err != nil {
-			logger.Ctx(ctx).Warn("Failed to recover from storage, starting fresh",
+			logger.Ctx(ctx).Warn("Failed to recover from storage",
 				zap.String("segmentFileKey", segmentFileKey),
 				zap.Error(err))
 			return nil, err
@@ -210,6 +209,7 @@ func NewMinioFileWriterWithMode(ctx context.Context, bucket string, baseDir stri
 		}
 	}
 
+	segmentFileWriter.pool = conc.NewPool[*blockUploadResult](syncPolicyConfig.MaxFlushThreads, conc.WithPreAlloc(true))
 	go segmentFileWriter.run()
 	go segmentFileWriter.ack()
 	logger.Ctx(ctx).Info("create new minio file writer finish", zap.String("segmentFileKey", segmentFileKey), zap.Int64("logId", logId), zap.Int64("segId", segId))
@@ -258,7 +258,6 @@ func (f *MinioFileWriter) recoverFromFooter(ctx context.Context, footerBlockKey 
 		return err
 	}
 	defer footerObj.Close()
-	f.lastModifiedTime.Store(time.Now().UnixMilli()) // Use current time since we don't have LastModified info
 
 	footerBlkData, err := minioHandler.ReadObjectFull(ctx, footerObj, footerBlockSize, f.logNs, f.logIdStr)
 	if err != nil {
@@ -270,88 +269,29 @@ func (f *MinioFileWriter) recoverFromFooter(ctx context.Context, footerBlockKey 
 		zap.Int64("footerBlkSize", footerBlockSize),
 		zap.Int("footerBlkDataLength", len(footerBlkData)))
 
-	footerRecord, indexData, err := splitFooterBlock(footerBlkData)
+	footerRecord, indexes, err := codec.DecodeFooterBlock(footerBlkData)
 	if err != nil {
-		return fmt.Errorf("failed to parse footer record with compatibility: %w", err)
+		return werr.ErrFileWriterCorrupted.WithCauseErr(err)
+	}
+
+	firstEntryID, lastEntryID, maxBlockID := int64(-1), int64(-1), int64(-1)
+	for _, index := range indexes {
+		if firstEntryID == -1 || index.FirstEntryID < firstEntryID {
+			firstEntryID = index.FirstEntryID
+		}
+		lastEntryID = max(lastEntryID, index.LastEntryID)
+		maxBlockID = max(maxBlockID, int64(index.BlockNumber))
 	}
 
 	f.footerRecord = footerRecord
-
-	// If footer exists, the segment is finalized and should not be writable
+	f.blockIndexes = indexes
 	f.storageWritable.Store(false)
-
-	logger.Ctx(ctx).Debug("parsing index records sequentially",
-		zap.String("segmentFileKey", f.segmentFileKey),
-		zap.Int("indexDataLength", len(indexData)),
-		zap.Int32("expectedTotalBlocks", f.footerRecord.TotalBlocks))
-
-	// Parse all index records sequentially
-	offset := 0
-	var firstEntryID int64 = -1
-	var lastEntryID int64 = -1
-	var maxBlockID int64 = -1
-
-	for offset < len(indexData) {
-		if offset+codec.RecordHeaderSize > len(indexData) {
-			break // Not enough data for a complete record header
-		}
-
-		record, err := codec.DecodeRecord(indexData[offset:])
-		if err != nil {
-			logger.Ctx(ctx).Warn("failed to decode index record",
-				zap.String("segmentFileKey", f.segmentFileKey),
-				zap.Int("offset", offset),
-				zap.Error(err))
-			break
-		}
-
-		if record.Type() != codec.IndexRecordType {
-			logger.Ctx(ctx).Warn("unexpected record type in index section",
-				zap.String("segmentFileKey", f.segmentFileKey),
-				zap.Int("offset", offset),
-				zap.Uint8("recordType", record.Type()))
-			break
-		}
-
-		indexRecord := record.(*codec.IndexRecord)
-		f.blockIndexes = append(f.blockIndexes, indexRecord)
-
-		// Update state tracking
-		if firstEntryID == -1 || indexRecord.FirstEntryID < firstEntryID {
-			firstEntryID = indexRecord.FirstEntryID
-		}
-		if indexRecord.LastEntryID > lastEntryID {
-			lastEntryID = indexRecord.LastEntryID
-		}
-		if int64(indexRecord.BlockNumber) > maxBlockID {
-			maxBlockID = int64(indexRecord.BlockNumber)
-		}
-
-		// Move to next record (header + payload)
-		recordSize := codec.RecordHeaderSize + codec.IndexRecordSize // IndexRecord payload size
-		offset += recordSize
-
-		logger.Ctx(ctx).Debug("parsed index record",
-			zap.String("segmentFileKey", f.segmentFileKey),
-			zap.Int32("blockNumber", indexRecord.BlockNumber),
-			zap.Int64("startOffset", indexRecord.StartOffset),
-			zap.Int64("firstEntryID", indexRecord.FirstEntryID),
-			zap.Int64("lastEntryID", indexRecord.LastEntryID))
-	}
-
-	// Update writer state
-	if firstEntryID != -1 {
-		f.firstEntryID.Store(firstEntryID)
-	}
-	if lastEntryID != -1 {
-		f.lastEntryID.Store(lastEntryID)
-	}
-	if maxBlockID != -1 {
-		f.lastBlockID.Store(maxBlockID)
-		f.lastSubmittedUploadingBlockID.Store(maxBlockID)
-		f.lastSubmittedUploadingEntryID.Store(lastEntryID)
-	}
-
+	f.firstEntryID.Store(firstEntryID)
+	f.lastEntryID.Store(lastEntryID)
+	f.lastBlockID.Store(maxBlockID)
+	f.lastSubmittedUploadingBlockID.Store(maxBlockID)
+	f.lastSubmittedUploadingEntryID.Store(lastEntryID)
+	f.lastModifiedTime.Store(time.Now().UnixMilli())
 	f.finalized.Store(true)
 	logger.Ctx(ctx).Info("successfully parsed footer and index records",
 		zap.String("segmentFileKey", f.segmentFileKey),
@@ -2732,25 +2672,6 @@ func getHostname() string {
 		return "unknown"
 	}
 	return hostname
-}
-
-// splitFooterBlock separates the trailing footer record from the preceding indexes.
-// An empty V5 segment has only a 45-byte footer, shorter than the V6 record.
-func splitFooterBlock(data []byte) (*codec.FooterRecord, []byte, error) {
-	const minSize = codec.RecordHeaderSize + codec.FooterRecordSizeV5
-	if len(data) < minSize {
-		return nil, nil, fmt.Errorf("footer.blk too small: %d bytes, need at least %d bytes", len(data), minSize)
-	}
-
-	footer, err := codec.ParseFooterFromBytes(data)
-	if err != nil {
-		return nil, nil, err
-	}
-	footerSize := codec.RecordHeaderSize + footer.GetFooterSize()
-	if len(data) < footerSize {
-		return nil, nil, fmt.Errorf("footer.blk too small for V%d: %d bytes, need %d bytes", footer.Version, len(data), footerSize)
-	}
-	return footer, data[:len(data)-footerSize], nil
 }
 
 func serializeFooterAndIndexes(ctx context.Context, blocks []*codec.IndexRecord) ([]byte, *codec.FooterRecord) {

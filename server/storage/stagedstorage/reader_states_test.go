@@ -520,3 +520,57 @@ func TestStagedReaderStates_CompactedStateIntoLocalReader_ResolvesByEntryId(t *t
 	assert.False(t, codec.IsCompacted(uint16(result.LastReadState.Flags)),
 		"the local reader's emitted state must carry local provenance even after absorbing compacted flags")
 }
+
+func TestStagedCorruptRemoteIndex(t *testing.T) {
+	ctx := t.Context()
+	footerData, _ := compactedSingleBlockFixture(t)
+	footerData[codec.RecordHeaderSize] ^= 1
+	client := func(t *testing.T) *mocks_objectstorage.ObjectStorage {
+		c := mocks_objectstorage.NewObjectStorage(t)
+		const key = "test-root/1/0/footer.blk"
+		size := int64(len(footerData))
+		c.EXPECT().StatObject(mock.Anything, "test-bucket", key, mock.Anything, mock.Anything).
+			Return(size, false, nil).Once()
+		c.EXPECT().GetObject(mock.Anything, "test-bucket", key, int64(0), size, mock.Anything, mock.Anything).
+			Return(&readerMockFileReader{data: footerData}, nil).Once()
+		return c
+	}
+
+	t.Run("local fallback", func(t *testing.T) {
+		dir := t.TempDir()
+		cfg := newTestConfig(t)
+		cfg.Woodpecker.Storage.RootPath = dir
+		w, err := NewStagedFileWriter(ctx, "test-bucket", "test-root", dir, 1, 0, nil, cfg)
+		require.NoError(t, err)
+		_, err = w.WriteDataAsync(ctx, 0, []byte("local"), nil)
+		require.NoError(t, err)
+		_, err = w.Finalize(ctx, 0)
+		require.NoError(t, err)
+		require.NoError(t, w.Close(ctx))
+		r, err := NewStagedFileReaderAdv(ctx, "test-bucket", "test-root", dir, 1, 0, client(t), cfg)
+		require.NoError(t, err)
+		defer r.Close(ctx)
+		require.False(t, r.isCompacted.Load())
+		require.EqualValues(t, 0, r.footer.LAC)
+		batch, err := r.ReadNextBatchAdv(ctx, storage.ReaderOpt{StartEntryID: 0}, nil)
+		require.NoError(t, err)
+		require.Len(t, batch.Entries, 1)
+		require.Equal(t, []byte("local"), batch.Entries[0].Values)
+	})
+
+	t.Run("local file reclaimed", func(t *testing.T) {
+		dir := t.TempDir()
+		cfg := newTestConfig(t)
+		cfg.Woodpecker.Storage.RootPath = dir
+		segDir := getSegmentDir(dir, 1, 0)
+		require.NoError(t, os.MkdirAll(segDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(segDir, CompactedMarkFileName), nil, 0o644))
+
+		c := client(t)
+		c.EXPECT().IsObjectNotExistsError(mock.Anything).Return(false).Maybe()
+		_, err := NewStagedFileReaderAdv(ctx, "test-bucket", "test-root", dir, 1, 0, c, cfg)
+		require.ErrorIs(t, err, werr.ErrFileReaderCorrupted)
+		_, err = NewStagedFileWriterWithMode(ctx, "test-bucket", "test-root", dir, 1, 0, client(t), cfg, true)
+		require.ErrorIs(t, err, werr.ErrFileWriterCorrupted)
+	})
+}

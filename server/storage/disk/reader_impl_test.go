@@ -478,28 +478,6 @@ func TestLocalFileReaderAdv_TryParseFooter_IndexRecordsParseFail(t *testing.T) {
 	assert.Nil(t, reader.footer)
 }
 
-// === parseIndexRecordsUnsafe error paths ===
-
-func TestLocalFileReaderAdv_ParseIndexRecords_InvalidOffset(t *testing.T) {
-	ctx := context.Background()
-	baseDir, _ := createTempFileWithContent(t, []byte("some data that is longer than a few bytes"))
-	defer os.RemoveAll(baseDir)
-
-	reader, err := NewLocalFileReaderAdv(ctx, baseDir, 1, 1, readerTestConfig(baseDir, 100))
-	require.NoError(t, err)
-	defer reader.Close(ctx)
-
-	// Set footer with a huge TotalBlocks to force negative indexStartOffset
-	reader.footer = &codec.FooterRecord{
-		TotalBlocks: 100000,
-		Version:     codec.FormatVersion,
-	}
-
-	err = reader.parseIndexRecordsUnsafe(ctx, 100)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "invalid index start offset")
-}
-
 // === NewLocalFileReaderAdv error paths ===
 
 func TestLocalFileReaderAdv_NewReader_PermissionDenied(t *testing.T) {
@@ -1315,35 +1293,6 @@ func TestGetLastEntryID_IncompleteFile_NoBlocksAfterScan(t *testing.T) {
 	assert.True(t, werr.ErrFileReaderNoBlockFound.Is(err))
 }
 
-func TestParseIndexRecords_ReadIndexDataError(t *testing.T) {
-	ctx := context.Background()
-	// Create a sufficiently large file so the reader constructor doesn't fail
-	content := make([]byte, 200)
-	baseDir, _ := createTempFileWithContent(t, content)
-	defer os.RemoveAll(baseDir)
-
-	reader, err := NewLocalFileReaderAdv(ctx, baseDir, 1, 1, readerTestConfig(baseDir, 100))
-	require.NoError(t, err)
-	defer reader.Close(ctx)
-
-	// Manually set footer with 1 block, then call parseIndexRecordsUnsafe
-	// with a fileSize that makes indexStartOffset valid but ReadAt returns EOF
-	reader.footer = &codec.FooterRecord{
-		TotalBlocks: 1,
-		Version:     codec.FormatVersion,
-	}
-
-	// Use a fileSize where indexStartOffset is valid (>= 0) but
-	// the index data region extends beyond the actual file content
-	// footerRecordSize = RecordHeaderSize + FooterRecordSizeV6 = 9 + 44 = 53
-	// indexRecordSize = RecordHeaderSize + IndexRecordSize = 9 + 32 = 41
-	// indexStartOffset = fileSize - 53 - 41 = fileSize - 94
-	// With fileSize=500, indexStartOffset=406, but actual file is only 200 bytes → read fails
-	err = reader.parseIndexRecordsUnsafe(ctx, 500)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "read index data")
-}
-
 func TestIsFooterExistsUnsafe_StatError(t *testing.T) {
 	ctx := context.Background()
 	baseDir, _ := createTempFileWithContent(t, make([]byte, 200))
@@ -1384,24 +1333,25 @@ func TestIsFooterExistsUnsafe_ReadFooterDataError(t *testing.T) {
 func TestParseIndexRecords_WrongRecordType(t *testing.T) {
 	ctx := context.Background()
 
-	// Build a file: [DataRecord with IndexRecordSize payload] [FooterRecord]
+	// Build a file: [Header] [DataRecord with IndexRecordSize payload] [FooterRecord]
 	// The DataRecord has the same encoded size as an IndexRecord (9+32=41 bytes)
 	// but with Type=DataRecordType instead of IndexRecordType
+	header := codec.EncodeRecord(&codec.HeaderRecord{Version: codec.FormatVersion})
 	fakeIndexPayload := make([]byte, codec.IndexRecordSize)
 	fakeIndex := codec.EncodeRecord(&codec.DataRecord{Payload: fakeIndexPayload})
 
 	footerRecord := &codec.FooterRecord{
 		TotalBlocks:  1,
 		TotalRecords: 1,
-		TotalSize:    uint64(len(fakeIndex) + codec.RecordHeaderSize + codec.FooterRecordSizeV6),
-		IndexOffset:  0,
+		TotalSize:    uint64(len(header) + len(fakeIndex)),
+		IndexOffset:  uint64(len(header)),
 		IndexLength:  uint32(len(fakeIndex)),
 		Version:      codec.FormatVersion,
 		LAC:          -1,
 	}
 	encodedFooter := codec.EncodeRecord(footerRecord)
 
-	content := append(fakeIndex, encodedFooter...)
+	content := append(append(header, fakeIndex...), encodedFooter...)
 
 	baseDir, _ := createTempFileWithContent(t, content)
 	defer os.RemoveAll(baseDir)
@@ -1410,16 +1360,13 @@ func TestParseIndexRecords_WrongRecordType(t *testing.T) {
 	require.NoError(t, err)
 	defer reader.Close(ctx)
 
-	// The constructor's tryParseFooterAndIndexesIfExists would have failed on index parsing
-	// and set isIncompleteFile=true, footer=nil. Now test directly:
-	reader.footer = footerRecord
-	err = reader.parseIndexRecordsUnsafe(ctx, int64(len(content)))
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "expected index record type")
+	require.True(t, reader.isIncompleteFile.Load())
+	require.Nil(t, reader.footer)
+	require.Empty(t, reader.blockIndexes)
 }
 
 func TestParseIndexRecords_MultipleBlocks_SortComparator(t *testing.T) {
-	// Create a finalized file with multiple small blocks so parseIndexRecordsUnsafe
+	// Create a finalized file with multiple small blocks so the reader
 	// processes 2+ index records and exercises the sort.Slice comparator
 	dir, err := os.MkdirTemp("", "test_woodpecker_sort_*")
 	require.NoError(t, err)

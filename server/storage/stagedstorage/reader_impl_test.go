@@ -983,63 +983,34 @@ func TestStagedFileReaderAdv_ParseMinioFooterData_TooSmall(t *testing.T) {
 
 	err := reader.parseCompactedFooterDataUnsafe(context.Background(), []byte{0x01, 0x02})
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "footer data too small")
+	assert.ErrorIs(t, err, werr.ErrFileReaderCorrupted)
 }
 
-// === parseIndexDataUnsafe ===
-
-func TestStagedFileReaderAdv_ParseIndexData_Valid(t *testing.T) {
-	dir := t.TempDir()
-	reader := createTestReaderFromWriter(t, dir, 32, 32, 3, 2)
-	defer reader.Close(context.Background())
-
-	// Build valid index data
-	idx := &codec.IndexRecord{
-		BlockNumber:  0,
-		StartOffset:  0,
-		BlockSize:    100,
-		FirstEntryID: 0,
-		LastEntryID:  2,
+func TestStagedReaderRejectsPartialCompactedIndex(t *testing.T) {
+	first := codec.EncodeRecord(&codec.IndexRecord{FirstEntryID: 0, LastEntryID: 4})
+	second := codec.EncodeRecord(&codec.IndexRecord{BlockNumber: 1, FirstEntryID: 5, LastEntryID: 9})
+	second[codec.RecordHeaderSize] ^= 1
+	for name, index := range map[string][]byte{
+		"bad CRC":        append(first, second...),
+		"missing record": first,
+		"wrong type":     append(first, codec.EncodeRecord(&codec.DataRecord{Payload: make([]byte, codec.IndexRecordSize)})...),
+	} {
+		t.Run(name, func(t *testing.T) {
+			old := &codec.FooterRecord{Version: 5}
+			reader := &StagedFileReaderAdv{footer: old}
+			reader.version.Store(5)
+			footer := &codec.FooterRecord{
+				Version: codec.FormatVersion, TotalBlocks: 2,
+				IndexLength: uint32(len(index)), LAC: 9, Flags: codec.SetCompacted(0),
+			}
+			err := reader.parseCompactedFooterDataUnsafe(t.Context(), append(index, codec.EncodeRecord(footer)...))
+			require.ErrorIs(t, err, werr.ErrFileReaderCorrupted)
+			require.Same(t, old, reader.footer)
+			require.Empty(t, reader.blockIndexes)
+			require.EqualValues(t, 5, reader.version.Load())
+			require.Zero(t, reader.flags.Load())
+		})
 	}
-	indexData := codec.EncodeRecord(idx)
-
-	reader.blockIndexes = nil
-	err := reader.parseIndexDataUnsafe(context.Background(), indexData, 1)
-	assert.NoError(t, err)
-	assert.Len(t, reader.blockIndexes, 1)
-	assert.Equal(t, int32(0), reader.blockIndexes[0].BlockNumber)
-}
-
-func TestStagedFileReaderAdv_ParseIndexData_WrongRecordType(t *testing.T) {
-	dir := t.TempDir()
-	reader := createTestReaderFromWriter(t, dir, 33, 33, 3, 2)
-	defer reader.Close(context.Background())
-
-	// Write a data record instead of index record
-	dataRecord := &codec.DataRecord{Payload: []byte("test")}
-	data := codec.EncodeRecord(dataRecord)
-
-	reader.blockIndexes = nil
-	err := reader.parseIndexDataUnsafe(context.Background(), data, 1)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "unexpected record type")
-}
-
-func TestStagedFileReaderAdv_ParseIndexData_CountMismatch(t *testing.T) {
-	dir := t.TempDir()
-	reader := createTestReaderFromWriter(t, dir, 34, 34, 3, 2)
-	defer reader.Close(context.Background())
-
-	// Build one index record but expect 2
-	idx := &codec.IndexRecord{
-		BlockNumber: 0, StartOffset: 0, BlockSize: 100, FirstEntryID: 0, LastEntryID: 2,
-	}
-	indexData := codec.EncodeRecord(idx)
-
-	reader.blockIndexes = nil
-	err := reader.parseIndexDataUnsafe(context.Background(), indexData, 2)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "parsed 1 blocks, expected 2")
 }
 
 // === scanForAllBlockInfoUnsafe ===
@@ -2484,7 +2455,7 @@ func TestStagedFileReaderAdv_TryParseCompactedFooter_InvalidFooterData(t *testin
 	assert.True(t, reader.isIncompleteFile.Load())
 }
 
-// === tryParseLocalFooterUnsafe: parseIndexRecordsUnsafe error ===
+// === tryParseLocalFooterUnsafe: inline index error ===
 
 func TestStagedFileReaderAdv_TryParseLocalFooter_IndexParseError(t *testing.T) {
 	ctx := context.Background()
@@ -2524,6 +2495,7 @@ func TestStagedFileReaderAdv_TryParseLocalFooter_IndexParseError(t *testing.T) {
 		TotalBlocks:  1,
 		TotalRecords: 5,
 		TotalSize:    100,
+		IndexOffset:  uint64(codec.RecordHeaderSize + codec.HeaderRecordSize),
 		IndexLength:  uint32(indexRecordSize),
 		Version:      codec.FormatVersion,
 		Flags:        0,

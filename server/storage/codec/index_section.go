@@ -22,91 +22,114 @@ import (
 	"io"
 )
 
-// ValidateIndexSection checks that a parsed footer describes a readable index
-// section of a segment file that stores its index inline -- the local-file
-// backends, disk and stagedstorage, whose data.log is
-// header | blocks | index records | footer.
-//
-// It is NOT valid for footers whose index lives in a separate object. In
-// objectstorage, and for stagedstorage's compacted footer, the index records
-// start at offset 0 of footer.blk, so those footers carry IndexOffset = 0 as
-// their normal value and the readers never consult IndexOffset at all
-// (objectstorage.recoverFromFooter and stagedstorage's parseIndexDataUnsafe
-// slice the object instead). Routing them through this function would reject
-// every object-storage segment as corrupt.
-//
-// A segment that was finalized with zero blocks is valid: Finalize writes the
-// header and the footer with nothing in between, so IndexOffset equals the
-// header size and IndexLength is 0. Such a file is complete, it just carries no
-// entries; it must not be reported as corrupt, or the segment can never be
-// fenced or read again.
-func ValidateIndexSection(footer *FooterRecord) error {
+const indexRecordWidth = RecordHeaderSize + IndexRecordSize
+
+// validateIndexLength checks the fixed-width layout before any allocation
+// based on the footer. TotalBlocks is signed and the product may exceed uint32.
+func validateIndexLength(footer *FooterRecord) error {
 	if footer == nil {
 		return fmt.Errorf("invalid footer record: nil")
 	}
-	if footer.IndexOffset == 0 {
-		// An inline index always follows the header record, so it can never
-		// begin at offset 0. (A footer describing a separate index object may
-		// legitimately say 0 -- such footers do not belong here, see above.)
-		return fmt.Errorf("invalid footer record: IndexOffset=%d, IndexLength=%d",
-			footer.IndexOffset, footer.IndexLength)
-	}
-	if footer.IndexLength == 0 && footer.TotalBlocks != 0 {
-		return fmt.Errorf("invalid footer record: IndexLength=0 but TotalBlocks=%d", footer.TotalBlocks)
+	if footer.TotalBlocks < 0 || int64(footer.TotalBlocks)*indexRecordWidth != int64(footer.IndexLength) {
+		return fmt.Errorf("invalid footer record: IndexLength=%d, TotalBlocks=%d", footer.IndexLength, footer.TotalBlocks)
 	}
 	return nil
 }
 
-// ParseIndexRecords parses the index section of a finalized segment. indexData
-// is exactly the IndexLength bytes starting at IndexOffset. Every record must be
-// a well-formed IndexRecord; a trailing fragment shorter than a record header is
-// ignored. For an empty index section (a segment finalized with zero blocks)
-// the result is an empty, non-nil slice.
+// ValidateIndexSection validates an inline index in data.log. Even an empty
+// segment has a header before its index. Standalone footer.blk objects use
+// offset zero and are decoded separately by DecodeFooterBlock.
+func ValidateIndexSection(footer *FooterRecord) error {
+	if err := validateIndexLength(footer); err != nil {
+		return err
+	}
+	if footer.IndexOffset < RecordHeaderSize+HeaderRecordSize {
+		return fmt.Errorf("invalid footer record: IndexOffset=%d", footer.IndexOffset)
+	}
+	return nil
+}
+
+// ParseIndexRecords parses the exact inline index section of a finalized segment.
 func ParseIndexRecords(indexData []byte, footer *FooterRecord) ([]*IndexRecord, error) {
 	if err := ValidateIndexSection(footer); err != nil {
 		return nil, err
 	}
-	records := make([]*IndexRecord, 0, footer.TotalBlocks)
-	if footer.IndexLength == 0 {
-		return records, nil
-	}
-	if len(indexData) != int(footer.IndexLength) {
-		return nil, fmt.Errorf("index section is %d bytes, footer says %d", len(indexData), footer.IndexLength)
-	}
+	return decodeIndexRecords(indexData, footer)
+}
 
-	recordSize := RecordHeaderSize + IndexRecordSize
-	offset := 0
-	for offset < len(indexData) {
-		if offset+RecordHeaderSize > len(indexData) {
-			break
-		}
-		record, err := DecodeRecord(indexData[offset:])
+// decodeIndexRecords requires a validated count and length. It never returns
+// a partial index: callers use the final record to establish the segment tail.
+func decodeIndexRecords(data []byte, footer *FooterRecord) ([]*IndexRecord, error) {
+	if int64(len(data)) != int64(footer.IndexLength) {
+		return nil, fmt.Errorf("index section is %d bytes, footer says %d", len(data), footer.IndexLength)
+	}
+	records := make([]*IndexRecord, 0, len(data)/indexRecordWidth)
+	for off := 0; off < len(data); off += indexRecordWidth {
+		record, err := DecodeRecord(data[off : off+indexRecordWidth])
 		if err != nil {
-			return nil, fmt.Errorf("failed to decode index record at offset %d: %w", offset, err)
+			return nil, fmt.Errorf("failed to decode index record at offset %d: %w", off, err)
 		}
-		if record.Type() != IndexRecordType {
-			return nil, fmt.Errorf("expected index record type %d, got %d at offset %d",
-				IndexRecordType, record.Type(), offset)
+		index, ok := record.(*IndexRecord)
+		if !ok {
+			return nil, fmt.Errorf("expected index record type %d, got %d at offset %d", IndexRecordType, record.Type(), off)
 		}
-		records = append(records, record.(*IndexRecord))
-		offset += recordSize
+		records = append(records, index)
 	}
 	return records, nil
 }
 
-// ReadIndexSection reads the index section described by footer from r and
-// parses it with ParseIndexRecords. It is what a local-file backend calls when
-// it reopens a finalized segment for recovery.
+// ReadInlineIndex bounds the index against the file size observed when reading
+// the footer. Unindexed bytes may precede the index after a torn write.
+func ReadInlineIndex(r io.ReaderAt, fileSize int64, footer *FooterRecord) ([]*IndexRecord, error) {
+	if footer == nil {
+		return nil, fmt.Errorf("invalid footer record: nil")
+	}
+	// Nonempty indexes end at the footer. Older writers recovering a torn
+	// header could omit its bytes from the offset of an empty index.
+	footerStart := fileSize - int64(RecordHeaderSize+footer.GetFooterSize())
+	indexEnd := footer.IndexOffset + uint64(footer.IndexLength)
+	if footerStart < 0 || footer.IndexOffset > uint64(footerStart) || (footer.IndexLength > 0 && indexEnd != uint64(footerStart)) {
+		return nil, fmt.Errorf("invalid index start offset: IndexOffset=%d, IndexLength=%d, file size=%d", footer.IndexOffset, footer.IndexLength, fileSize)
+	}
+	return ReadIndexSection(r, footer)
+}
+
+// ReadIndexSection reads an inline index at its declared offset. Use
+// ReadInlineIndex when the size of the containing file is available.
 func ReadIndexSection(r io.ReaderAt, footer *FooterRecord) ([]*IndexRecord, error) {
 	if err := ValidateIndexSection(footer); err != nil {
 		return nil, err
 	}
-	if footer.IndexLength == 0 {
-		return make([]*IndexRecord, 0), nil
+	data := make([]byte, footer.IndexLength)
+	if len(data) > 0 {
+		if _, err := r.ReadAt(data, int64(footer.IndexOffset)); err != nil {
+			return nil, fmt.Errorf("failed to read index section: %w", err)
+		}
 	}
-	indexData := make([]byte, footer.IndexLength)
-	if _, err := r.ReadAt(indexData, int64(footer.IndexOffset)); err != nil {
-		return nil, fmt.Errorf("failed to read index section: %w", err)
+	return decodeIndexRecords(data, footer)
+}
+
+// DecodeFooterBlock decodes the full standalone footer.blk object. A V5
+// segment with no blocks has only a 45-byte footer, shorter than V6.
+func DecodeFooterBlock(data []byte) (*FooterRecord, []*IndexRecord, error) {
+	const minSize = RecordHeaderSize + FooterRecordSizeV5
+	if len(data) < minSize {
+		return nil, nil, fmt.Errorf("footer.blk too small: %d bytes, need at least %d bytes", len(data), minSize)
 	}
-	return ParseIndexRecords(indexData, footer)
+	footer, err := ParseFooterFromBytes(data)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to parse footer record: %w", err)
+	}
+	footerSize := RecordHeaderSize + footer.GetFooterSize()
+	if len(data) < footerSize {
+		return nil, nil, fmt.Errorf("footer.blk too small for V%d: %d bytes, need %d bytes", footer.Version, len(data), footerSize)
+	}
+	if err := validateIndexLength(footer); err != nil {
+		return nil, nil, err
+	}
+	indexes, err := decodeIndexRecords(data[:len(data)-footerSize], footer)
+	if err != nil {
+		return nil, nil, err
+	}
+	return footer, indexes, nil
 }

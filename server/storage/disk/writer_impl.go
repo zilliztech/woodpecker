@@ -1187,8 +1187,7 @@ func (w *LocalFileWriter) recoverFromExistingFileUnsafe(ctx context.Context) err
 			footerRecord, err := codec.ParseFooterFromBytes(footerData)
 			if err == nil {
 				// File is already finalized, can't recover for writing
-				w.finalized.Store(true)
-				return w.recoverBlocksFromFooterUnsafe(context.TODO(), file, footerRecord)
+				return w.recoverBlocksFromFooterUnsafe(ctx, file, footerRecord)
 			}
 		}
 	}
@@ -1214,18 +1213,9 @@ func (w *LocalFileWriter) recoverBlocksFromFooterUnsafe(ctx context.Context, fil
 		zap.Uint32("indexLength", footerRecord.IndexLength),
 		zap.Int32("totalBlocks", footerRecord.TotalBlocks))
 
-	// The footer validation and index parsing are shared with the other
-	// local-file backend (codec.ReadIndexSection), so a segment that was
-	// finalized with zero blocks is accepted the same way everywhere.
-	blockIndexes, err := codec.ReadIndexSection(file, footerRecord)
+	blockIndexes, err := codec.ReadInlineIndex(file, w.writtenBytes, footerRecord)
 	if err != nil {
 		return err
-	}
-	if len(blockIndexes) != int(footerRecord.TotalBlocks) {
-		logger.Ctx(ctx).Warn("Recovered index record count differs from footer, using recovered records",
-			zap.String("segmentFilePath", w.segmentFilePath),
-			zap.Int("recovered", len(blockIndexes)),
-			zap.Int32("footerTotalBlocks", footerRecord.TotalBlocks))
 	}
 
 	w.blockIndexes = blockIndexes
@@ -1237,6 +1227,7 @@ func (w *LocalFileWriter) recoverBlocksFromFooterUnsafe(ctx context.Context, fil
 		w.currentBlockNumber.Store(int64(len(blockIndexes))) // Next block number
 	}
 
+	w.finalized.Store(true)
 	logger.Ctx(ctx).Info("Recovered blocks from footer",
 		zap.String("segmentFilePath", w.segmentFilePath),
 		zap.Int("recoveredBlocks", len(blockIndexes)),
