@@ -138,6 +138,7 @@ func BenchmarkStagedFileWriter_FinalizeManyBlocks(b *testing.B) {
 						LastEntryID:  int64(n),
 					})
 				}
+				w.lastEntryID.Store(int64(blocks - 1))
 				b.StartTimer()
 
 				_, err = w.Finalize(ctx, int64(blocks-1))

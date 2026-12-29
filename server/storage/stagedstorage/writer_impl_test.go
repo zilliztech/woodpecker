@@ -1966,7 +1966,7 @@ func TestRecoverBlocksFromFullScan_BlockNumberMismatch(t *testing.T) {
 		FirstEntryID: 0,
 		LastEntryID:  1,
 		BlockLength:  uint32(len(blockDataBuf)),
-		BlockCrc:     0, // We won't verify CRC in full scan recovery
+		BlockCrc:     crc32.ChecksumIEEE(blockDataBuf),
 	}
 	_, err = file.Write(codec.EncodeRecord(blockHeader))
 	require.NoError(t, err)
@@ -2248,7 +2248,6 @@ func TestRecoverBlocksFromFullScan_UnknownRecordType(t *testing.T) {
 	require.NoError(t, err)
 
 	// Now write an IndexRecord which is an unexpected type during block scan
-	// This will trigger the default case -> goto exitLoop
 	indexRecord := &codec.IndexRecord{
 		BlockNumber:  0,
 		StartOffset:  0,

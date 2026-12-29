@@ -93,6 +93,7 @@ type LocalFileWriter struct {
 	finalizing      atomic.Bool
 	fenced          atomic.Bool
 	recovered       atomic.Bool
+	damagedTail     bool         // An O_APPEND writer cannot start another block after discarded bytes.
 	lockFile        *flock.Flock // Set once at open. Fence can check Locked concurrently with Close.
 	lockFilePath    string       // Path to the lock file
 
@@ -511,6 +512,23 @@ func (w *LocalFileWriter) processFlushTask(ctx context.Context, task *blockFlush
 		logger.Ctx(ctx).Warn("process flush task: storage not writable", zap.Int64("logId", w.logId), zap.Int64("segId", w.segmentId), zap.Int32("blockID", task.blockNumber), zap.Int64("firstEntryId", task.firstEntryId), zap.Int64("lastEntryId", task.lastEntryId))
 		w.notifyFlushError(ctx, task.entries, werr.ErrStorageNotWritable)
 		return
+	}
+
+	// LocalFS permits recovery followed by more writes. Only remove the
+	// unindexed suffix when actually continuing the log. Fence/Finalize
+	// alone leave it intact for inspection.
+	if w.damagedTail {
+		end := int64(0)
+		if w.headerWritten.Load() {
+			end = codec.BlocksEnd(w.blockIndexes)
+		}
+		if err := w.file.Truncate(end); err != nil {
+			w.storageWritable.Store(false)
+			w.notifyFlushError(ctx, task.entries, werr.ErrStorageNotWritable.WithCauseErr(err))
+			return
+		}
+		w.writtenBytes = end
+		w.damagedTail = false
 	}
 
 	// Write header if not written yet
@@ -945,14 +963,16 @@ func (w *LocalFileWriter) Finalize(ctx context.Context, lac int64 /*not used, ca
 	// writing them one at a time costs a syscall per block: thousands of them
 	// for a segment written at a trickle, all spent while readers wait for the
 	// segment to end.
+	lastEntryID := codec.LastEntryID(w.blockIndexes)
+	if lastEntryID != w.lastEntryID.Load() {
+		return w.lastEntryID.Load(), fmt.Errorf("cannot finalize: last indexed entry %d differs from local tail %d", lastEntryID, w.lastEntryID.Load())
+	}
 	indexStartOffset := w.writtenBytes
 	blockIndexesLen := len(w.blockIndexes)
 
 	var tail bytes.Buffer
-	lastEntryID := int64(-1)
 	for _, indexRecord := range w.blockIndexes {
 		tail.Write(codec.EncodeRecord(indexRecord))
-		lastEntryID = indexRecord.LastEntryID
 	}
 	indexLength := uint32(tail.Len())
 
@@ -1188,7 +1208,7 @@ func (w *LocalFileWriter) recoverFromExistingFileUnsafe(ctx context.Context) err
 			if err == nil {
 				// File is already finalized, can't recover for writing
 				w.finalized.Store(true)
-				return w.recoverBlocksFromFooterUnsafe(context.TODO(), file, footerRecord)
+				return w.recoverBlocksFromFooterUnsafe(ctx, file, footerRecord)
 			}
 		}
 	}
@@ -1218,6 +1238,10 @@ func (w *LocalFileWriter) recoverBlocksFromFooterUnsafe(ctx context.Context, fil
 	// local-file backend (codec.ReadIndexSection), so a segment that was
 	// finalized with zero blocks is accepted the same way everywhere.
 	blockIndexes, err := codec.ReadIndexSection(file, footerRecord)
+	if err != nil {
+		return err
+	}
+	blockIndexes, err = codec.VerifiedLocalTail(file, blockIndexes, int64(footerRecord.IndexOffset))
 	if err != nil {
 		return err
 	}
@@ -1260,126 +1284,29 @@ func (w *LocalFileWriter) recoverBlocksFromFullScanUnsafe(ctx context.Context, f
 		return fmt.Errorf("read file content: %w", err)
 	}
 
-	// Parse records sequentially
-	offset := 0
-	currentBlockStart := int64(0)
-	currentBlockNumber := int64(0)
-	var headerFound bool
-	currentEntryId := int64(0)
-	var currentBlockFirstEntryID int64 = -1
-	var currentBlockLastEntryID int64 = -1
-	var inBlock bool = false
-
-	for offset < len(data) {
-		// Check if we have enough data for a record header
-		if offset+codec.RecordHeaderSize > len(data) {
-			break
-		}
-
-		// Try to decode the record
-		record, err := codec.DecodeRecord(data[offset:])
-		if err != nil {
-			// If we can't decode a record, the file might be truncated
-			break
-		}
-
-		recordSize := codec.RecordHeaderSize
-		switch record.Type() {
-		case codec.HeaderRecordType:
-			headerFound = true
-			w.headerWritten.Store(true)
-			recordSize += 16 // HeaderRecord size: Version(2) + Flags(2) + FirstEntryID(8) + Magic(4)
-
-			// Set first entry ID from header
-			headerRecord := record.(*codec.HeaderRecord)
-			currentEntryId = headerRecord.FirstEntryID
-			if w.firstEntryID.Load() == -1 {
-				w.firstEntryID.Store(currentEntryId)
-			}
-
-		case codec.DataRecordType:
-			dataRecord := record.(*codec.DataRecord)
-			recordSize += len(dataRecord.Payload)
-
-			// If we're not in a block yet, this shouldn't happen in normal files
-			// but we can handle it for legacy compatibility
-			if !inBlock {
-				// Start a new block with this DataRecord
-				currentBlockStart = int64(offset)
-				currentBlockFirstEntryID = currentEntryId
-				inBlock = true
-			}
-
-			// Update last entry ID for current block
-			currentBlockLastEntryID = currentEntryId
-			// Update global last entry ID
-			w.lastEntryID.Store(currentEntryId)
-			currentEntryId++
-
-		case codec.BlockHeaderRecordType:
-			blockHeaderRecord := record.(*codec.BlockHeaderRecord)
-			recordSize += codec.BlockHeaderRecordSize
-
-			// If we were in a previous block, finalize it first
-			if inBlock {
-				// Create index record for the previous block
-				indexRecord := &codec.IndexRecord{
-					BlockNumber:  int32(currentBlockNumber),
-					StartOffset:  currentBlockStart,
-					BlockSize:    uint32(int64(offset) - currentBlockStart), // Calculate block size
-					FirstEntryID: currentBlockFirstEntryID,
-					LastEntryID:  currentBlockLastEntryID,
-				}
-				w.blockIndexes = append(w.blockIndexes, indexRecord)
-				currentBlockNumber++
-			}
-
-			// Start new block with this BlockHeaderRecord
-			currentBlockStart = int64(offset)
-			if currentBlockNumber != int64(blockHeaderRecord.BlockNumber) {
-				logger.Ctx(ctx).Warn("Block number mismatch",
-					zap.Int64("logId", w.logId),
-					zap.Int64("segId", w.segmentId),
-					zap.Int32("expectedBlockNumber", blockHeaderRecord.BlockNumber),
-					zap.Int64("actualBlockNumber", currentBlockNumber))
-				currentBlockNumber = int64(blockHeaderRecord.BlockNumber)
-			}
-			currentBlockFirstEntryID = blockHeaderRecord.FirstEntryID
-			currentBlockLastEntryID = blockHeaderRecord.LastEntryID
-			inBlock = true
-
-		default:
-			// Unknown record type, might be corrupted
-			break
-		}
-
-		offset += recordSize
+	header, indexes, stop := codec.ScanLocalBlocks(data)
+	if header != nil {
+		w.headerWritten.Store(true)
+		w.firstEntryID.Store(header.FirstEntryID)
 	}
-
-	// Handle the last block if we were still in one
-	if inBlock {
-		indexRecord := &codec.IndexRecord{
-			BlockNumber:  int32(currentBlockNumber),
-			StartOffset:  currentBlockStart,
-			BlockSize:    uint32(int64(offset) - currentBlockStart), // Calculate block size
-			FirstEntryID: currentBlockFirstEntryID,
-			LastEntryID:  currentBlockLastEntryID,
-		}
-		w.blockIndexes = append(w.blockIndexes, indexRecord)
-		currentBlockNumber++
+	w.blockIndexes = indexes
+	w.lastEntryID.Store(codec.LastEntryID(indexes))
+	if len(indexes) > 0 {
+		w.currentBlockNumber.Store(int64(indexes[len(indexes)-1].BlockNumber) + 1)
 	}
-
-	w.currentBlockNumber.Store(currentBlockNumber)
-
-	// If no header was found, we'll need to write one
-	if !headerFound {
-		w.headerWritten.Store(false)
-		w.writtenBytes = 0
-		// Lock to protect blockIndexes during reset
-		w.blockIndexes = w.blockIndexes[:0]
-		w.firstEntryID.Store(-1)
-		w.lastEntryID.Store(-1)
-		w.currentBlockNumber.Store(0)
+	if stop != nil {
+		// Keep the original bytes for inspection. Finalize appends the
+		// verified index at the physical EOF, even after a torn write.
+		offset := int64(0)
+		if header != nil {
+			offset = codec.BlocksEnd(indexes)
+		}
+		w.damagedTail = true
+		logger.Ctx(ctx).Warn("segment recovery truncated at an invalid block",
+			zap.String("segmentFilePath", w.segmentFilePath),
+			zap.Int64("logId", w.logId), zap.Int64("segId", w.segmentId),
+			zap.Int64("offset", offset), zap.Int64("nextEntryId", w.lastEntryID.Load()+1),
+			zap.Int64("discardedBytes", w.writtenBytes-offset), zap.Error(stop))
 	}
 
 	// update metrics
