@@ -129,6 +129,7 @@ type segmentProcessor struct {
 	createTime     int64
 	lastAccessTime atomic.Int64
 	compacting     atomic.Bool
+	corruptionWarn logger.Cooldown
 
 	// for segment Impl
 	currentSegmentImpl   storage.Segment
@@ -334,6 +335,13 @@ func (s *segmentProcessor) ReadBatchEntriesAdv(ctx context.Context, fromEntryId 
 		// silent on it (issue #190) and only log genuine EOF/errors.
 		if werr.ErrFileReaderEndOfFile.Is(err) {
 			logger.Ctx(ctx).Info("failed to read entry", zap.Int64("logId", s.logId), zap.Int64("segId", s.segId), zap.Int64("fromEntryId", fromEntryId), zap.Error(err))
+		} else if werr.ErrFileReaderCorrupted.Is(err) {
+			// Limit this warning per replica even if many readers hit the
+			// same bad segment. A healthy peer can mask it at the client.
+			if s.corruptionWarn.Allow(time.Minute) {
+				logger.Ctx(ctx).Warn("get batch entries failed", zap.Int64("logId", s.logId), zap.Int64("segId", s.segId),
+					zap.Int64("fromEntryId", fromEntryId), zap.Int64("maxEntries", maxEntries), zap.Error(err))
+			}
 		} else if !werr.ErrEntryNotFound.Is(err) {
 			logger.Ctx(ctx).Warn("failed to read entry", zap.Int64("logId", s.logId), zap.Int64("segId", s.segId), zap.Int64("fromEntryId", fromEntryId), zap.Error(err))
 		}

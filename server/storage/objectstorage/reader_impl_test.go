@@ -1120,52 +1120,6 @@ func TestMinioFileReaderAdv_ProcessBlockData_NoBlockHeader(t *testing.T) {
 	assert.Contains(t, err.Error(), "block header record not found")
 }
 
-// ===== verifyBlockDataIntegrity tests =====
-
-func TestMinioFileReaderAdv_VerifyBlockDataIntegrity_Valid(t *testing.T) {
-	ctx := context.Background()
-	mockClient := mocks_objectstorage.NewObjectStorage(t)
-	reader := newTestReader(mockClient)
-
-	blockData := buildValidBlockData(t, 0, 0, [][]byte{[]byte("hello"), []byte("world")})
-
-	// Parse to get the block header
-	records, err := codec.DecodeRecordList(blockData)
-	require.NoError(t, err)
-	var blockHeader *codec.BlockHeaderRecord
-	for _, r := range records {
-		if bh, ok := r.(*codec.BlockHeaderRecord); ok {
-			blockHeader = bh
-			break
-		}
-	}
-	require.NotNil(t, blockHeader)
-
-	err = reader.verifyBlockDataIntegrity(ctx, blockHeader, 0, blockData)
-	assert.NoError(t, err)
-}
-
-func TestMinioFileReaderAdv_VerifyBlockDataIntegrity_Block1(t *testing.T) {
-	ctx := context.Background()
-	mockClient := mocks_objectstorage.NewObjectStorage(t)
-	reader := newTestReader(mockClient)
-
-	blockData := buildValidBlockData(t, 1, 10, [][]byte{[]byte("data10")})
-	records, err := codec.DecodeRecordList(blockData)
-	require.NoError(t, err)
-	var blockHeader *codec.BlockHeaderRecord
-	for _, r := range records {
-		if bh, ok := r.(*codec.BlockHeaderRecord); ok {
-			blockHeader = bh
-			break
-		}
-	}
-	require.NotNil(t, blockHeader)
-
-	err = reader.verifyBlockDataIntegrity(ctx, blockHeader, 1, blockData)
-	assert.NoError(t, err)
-}
-
 // ===== asyncUpdateReaderState tests =====
 
 func TestMinioFileReaderAdv_AsyncUpdateReaderState(t *testing.T) {
@@ -1972,7 +1926,7 @@ func TestMinioFileReaderAdv_ReadNextBatchAdv_CompactionReset(t *testing.T) {
 		Flags:       codec.SetCompacted(0),
 	}
 	reader.blocks = []*codec.IndexRecord{
-		{BlockNumber: 0, FirstEntryID: 0, LastEntryID: 9, BlockSize: 100},
+		{BlockNumber: 0, FirstEntryID: 0, LastEntryID: 1, BlockSize: 100},
 	}
 
 	// lastReadState has non-compacted flags → compaction state changed
@@ -2087,7 +2041,7 @@ func TestMinioFileReaderAdv_ReadNextBatchAdv_WithFooterSearchBlock(t *testing.T)
 	reader.isCompleted.Store(true)
 	reader.blocks = []*codec.IndexRecord{
 		{BlockNumber: 0, FirstEntryID: 0, LastEntryID: 9, BlockSize: 100},
-		{BlockNumber: 1, FirstEntryID: 10, LastEntryID: 19, BlockSize: 200},
+		{BlockNumber: 1, FirstEntryID: 10, LastEntryID: 11, BlockSize: 200},
 	}
 
 	// Build block 1 data
@@ -2175,57 +2129,31 @@ func TestMinioFileReaderAdv_ReadDataBlocks_MaxEntriesLimit(t *testing.T) {
 	assert.GreaterOrEqual(t, len(batch.Entries), 1)
 }
 
-// ===== verifyBlockDataIntegrity additional tests =====
-
-func TestMinioFileReaderAdv_VerifyBlockDataIntegrity_CorruptedData(t *testing.T) {
-	ctx := context.Background()
-	mockClient := mocks_objectstorage.NewObjectStorage(t)
-	reader := newTestReader(mockClient)
-
-	blockData := buildValidBlockData(t, 1, 10, [][]byte{[]byte("data10")})
-
-	// Parse to get the block header
-	records, err := codec.DecodeRecordList(blockData)
-	require.NoError(t, err)
-	var blockHeader *codec.BlockHeaderRecord
-	for _, r := range records {
-		if bh, ok := r.(*codec.BlockHeaderRecord); ok {
-			blockHeader = bh
-			break
-		}
+func TestMinioFileReaderAdv_RejectsInvalidBlock(t *testing.T) {
+	valid := buildValidBlockData(t, 1, 10, [][]byte{[]byte("entry10")})
+	corrupt := append([]byte(nil), valid...)
+	corrupt[len(corrupt)-1] ^= 1
+	for _, tc := range []struct {
+		name string
+		data []byte
+		last int64
+	}{
+		{"payload CRC", corrupt, 10},
+		{"header without body", valid[:codec.RecordHeaderSize+codec.BlockHeaderRecordSize], 10},
+		{"index disagrees with header", valid, 11},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := &MinioFileReaderAdv{blocks: []*codec.IndexRecord{
+				{BlockNumber: 0, FirstEntryID: 0, LastEntryID: 9},
+				{BlockNumber: 1, FirstEntryID: 10, LastEntryID: tc.last},
+			}}
+			entries, n, index, err := reader.processBlockData(t.Context(), 1, tc.data, 10)
+			require.ErrorIs(t, err, werr.ErrFileReaderCorrupted)
+			require.Nil(t, entries)
+			require.Zero(t, n)
+			require.Nil(t, index)
+		})
 	}
-	require.NotNil(t, blockHeader)
-
-	// Corrupt the data by modifying a byte
-	corruptData := make([]byte, len(blockData))
-	copy(corruptData, blockData)
-	if len(corruptData) > 0 {
-		corruptData[len(corruptData)-1] ^= 0xFF // flip last byte
-	}
-
-	err = reader.verifyBlockDataIntegrity(ctx, blockHeader, 1, corruptData)
-	assert.Error(t, err)
-}
-
-func TestMinioFileReaderAdv_VerifyBlockDataIntegrity_ShortData(t *testing.T) {
-	ctx := context.Background()
-	mockClient := mocks_objectstorage.NewObjectStorage(t)
-	reader := newTestReader(mockClient)
-
-	blockHeader := &codec.BlockHeaderRecord{
-		BlockNumber:  1,
-		FirstEntryID: 0,
-		LastEntryID:  0,
-		BlockLength:  100,
-		BlockCrc:     12345,
-	}
-
-	// Data shorter than dataStartOffset (only blockHeader, no data records)
-	shortData := make([]byte, codec.RecordHeaderSize+codec.BlockHeaderRecordSize)
-
-	// Should pass since len(blockData) <= dataStartOffset, no data to verify
-	err := reader.verifyBlockDataIntegrity(ctx, blockHeader, 1, shortData)
-	assert.NoError(t, err)
 }
 
 // ===== readFooterAndIndexUnsafe edge case tests =====

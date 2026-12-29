@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zilliztech/woodpecker/common/channel"
 	"github.com/zilliztech/woodpecker/common/config"
 	"github.com/zilliztech/woodpecker/common/werr"
 	"github.com/zilliztech/woodpecker/proto"
@@ -75,10 +76,6 @@ func TestLocalFileReaderAdv_ReadDataBlocks_FileDeleted_ShouldReturnEntryNotFound
 	require.NoError(t, err)
 	defer reader.Close(ctx)
 
-	// Set file as completed (has footer) to test the bug fix
-	reader.footer = &codec.FooterRecord{}
-	reader.isIncompleteFile.Store(false)
-
 	// Delete the file after opening (simulates file being deleted during operation)
 	os.Remove(filePath)
 
@@ -89,52 +86,34 @@ func TestLocalFileReaderAdv_ReadDataBlocks_FileDeleted_ShouldReturnEntryNotFound
 
 	batch, err := reader.readDataBlocksUnsafe(ctx, opt, 0, 0)
 
-	// Should return EntryNotFound because read error occurred, even though file is completed
+	// The open descriptor still has only a partial block header.
 	assert.Nil(t, batch)
 	assert.True(t, errors.Is(err, werr.ErrEntryNotFound))
 	assert.Contains(t, err.Error(), "no record extract")
-
-	t.Logf("BUG FIX VERIFIED: File with footer + read error = EntryNotFound (not EOF)")
 }
 
-func TestLocalFileReaderAdv_ReadDataBlocks_PermissionError_ShouldReturnEntryNotFound(t *testing.T) {
-	// Test: File permission error → should return EntryNotFound
-	ctx := context.Background()
+func TestLocalFileReaderAdv_ReadDataBlocks_ClosedFile(t *testing.T) {
+	ctx := t.Context()
+	dir := getTempDir(t)
+	writer, err := NewLocalFileWriter(ctx, dir, 1, 0, localWriterTestConfig(t, dir))
+	require.NoError(t, err)
+	defer writer.Close(ctx)
+	_, err = writer.WriteDataAsync(ctx, 0, []byte("data"), nil)
+	require.NoError(t, err)
+	_, err = writer.Finalize(ctx, 0)
+	require.NoError(t, err)
 
-	// Create a temporary file structure
-	baseDir, filePath := createTempFileWithContent(t, []byte("test content"))
-	defer func() {
-		// Restore permissions for cleanup
-		os.Chmod(filePath, 0o644)
-		os.RemoveAll(baseDir)
-	}()
-
-	// Create reader first
-	reader, err := NewLocalFileReaderAdv(ctx, baseDir, 1, 1, readerTestConfig(baseDir, 4*1024*1024))
+	reader, err := NewLocalFileReaderAdv(ctx, dir, 1, 0, readerTestConfig(dir, 4096))
 	require.NoError(t, err)
 	defer reader.Close(ctx)
+	require.NotNil(t, reader.footer)
+	require.NoError(t, reader.file.Close())
 
-	// Set as completed file to test bug fix
-	reader.footer = &codec.FooterRecord{}
-	reader.isIncompleteFile.Store(false)
-
-	// Close the file and change permissions to make it unreadable
-	reader.file.Close()
-	err = os.Chmod(filePath, 0o000)
-	require.NoError(t, err)
-
-	opt := storage.ReaderOpt{
-		StartEntryID:    0,
-		MaxBatchEntries: 10,
-	}
-
-	batch, err := reader.readDataBlocksUnsafe(ctx, opt, 0, 0)
-
-	// Should return EntryNotFound because of permission error
-	assert.Nil(t, batch)
-	assert.True(t, errors.Is(err, werr.ErrEntryNotFound))
-
-	t.Logf("Permission error correctly returns EntryNotFound")
+	// A real I/O failure is neither a short append nor corrupt bytes.
+	batch, err := reader.ReadNextBatchAdv(ctx, storage.ReaderOpt{}, nil)
+	require.Nil(t, batch)
+	require.ErrorIs(t, err, werr.ErrEntryNotFound)
+	require.ErrorIs(t, err, os.ErrClosed)
 }
 
 func TestLocalFileReaderAdv_ReadDataBlocks_IncompleteFileNoError_ShouldReturnEntryNotFound(t *testing.T) {
@@ -205,31 +184,38 @@ func TestLocalFileReaderAdv_ReadAt_FileNotExist_ShouldReturnError(t *testing.T) 
 	t.Logf("readAt correctly handles file deletion errors")
 }
 
-func TestLocalFileReaderAdv_verifyBlockDataIntegrity_ErrorHandling(t *testing.T) {
-	// Test that data integrity errors are properly handled
-	ctx := context.Background()
+func TestLocalFileReaderAdv_ResumeAtInlineIndex(t *testing.T) {
+	ctx := t.Context()
+	dir := getTempDir(t)
+	writer, err := NewLocalFileWriter(ctx, dir, 1, 0, localWriterTestConfig(t, dir))
+	require.NoError(t, err)
+	defer writer.Close(ctx)
+	ack := channel.NewLocalResultChannel(t.Name())
+	_, err = writer.WriteDataAsync(ctx, 0, []byte("data"), ack)
+	require.NoError(t, err)
+	require.NoError(t, writer.Sync(ctx))
+	// Sync queues the flush. Wait for the entry to reach disk before reading.
+	ackCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	result, err := ack.ReadResult(ackCtx)
+	require.NoError(t, err)
+	require.NoError(t, result.Err)
 
-	reader := &LocalFileReaderAdv{
-		filePath: "/test/path",
-		logId:    1,
-		segId:    1,
-		logIdStr: "1",
-	}
+	reader, err := NewLocalFileReaderAdv(ctx, dir, 1, 0, readerTestConfig(dir, 4096))
+	require.NoError(t, err)
+	defer reader.Close(ctx)
+	batch, err := reader.ReadNextBatchAdv(ctx, storage.ReaderOpt{}, nil)
+	require.NoError(t, err)
+	require.Len(t, batch.Entries, 1)
+	require.NotNil(t, batch.LastReadState)
 
-	// Create a block header with invalid CRC that will fail verification
-	blockHeader := &codec.BlockHeaderRecord{
-		BlockNumber: 0,
-		BlockLength: 10,
-		BlockCrc:    12345, // Invalid CRC
-	}
-
-	invalidData := []byte{0x01, 0x02, 0x03} // Data that won't match CRC
-
-	err := reader.verifyBlockDataIntegrity(ctx, blockHeader, 0, invalidData)
-
-	// Should return an error for integrity verification failure
-	assert.Error(t, err)
-	t.Logf("Integrity verification correctly failed with: %v", err)
+	next := storage.ReaderOpt{StartEntryID: 1}
+	_, err = reader.ReadNextBatchAdv(ctx, next, batch.LastReadState)
+	require.ErrorIs(t, err, werr.ErrEntryNotFound)
+	_, err = writer.Finalize(ctx, 0)
+	require.NoError(t, err)
+	_, err = reader.ReadNextBatchAdv(ctx, next, batch.LastReadState)
+	require.ErrorIs(t, err, werr.ErrFileReaderEndOfFile)
 }
 
 // === readAtUnsafe negative parameters ===
@@ -1097,8 +1083,7 @@ func TestReadDataBlocks_BlockHeaderDecodeError(t *testing.T) {
 	opt := storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 10}
 	// Start from offset 0 so it reads header + block header
 	_, err = reader.readDataBlocksUnsafe(ctx, opt, 0, 0)
-	assert.Error(t, err)
-	assert.True(t, errors.Is(err, werr.ErrEntryNotFound))
+	assert.ErrorIs(t, err, werr.ErrFileReaderCorrupted)
 }
 
 func TestReadDataBlocks_HeaderRecordFromBlockZero(t *testing.T) {
@@ -1160,9 +1145,9 @@ func TestReadDataBlocks_BlockDataReadError(t *testing.T) {
 	reader.footer = nil
 
 	opt := storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 10}
-	// Start at block 1, offset past header so it reads BlockHeaderRecord directly
+	// Start at block 0, offset past header so it reads BlockHeaderRecord directly
 	headerSize := int64(codec.RecordHeaderSize + codec.HeaderRecordSize)
-	_, err = reader.readDataBlocksUnsafe(ctx, opt, 1, headerSize)
+	_, err = reader.readDataBlocksUnsafe(ctx, opt, 0, headerSize)
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, werr.ErrEntryNotFound))
 }
@@ -1196,9 +1181,8 @@ func TestReadDataBlocks_VerifyIntegrityError(t *testing.T) {
 
 	opt := storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 10}
 	headerSize := int64(codec.RecordHeaderSize + codec.HeaderRecordSize)
-	_, err = reader.readDataBlocksUnsafe(ctx, opt, 1, headerSize)
-	assert.Error(t, err)
-	assert.True(t, errors.Is(err, werr.ErrEntryNotFound))
+	_, err = reader.readDataBlocksUnsafe(ctx, opt, 0, headerSize)
+	assert.ErrorIs(t, err, werr.ErrFileReaderCorrupted)
 }
 
 func TestReadDataBlocks_BlockDataDecodeError(t *testing.T) {
@@ -1209,7 +1193,7 @@ func TestReadDataBlocks_BlockDataDecodeError(t *testing.T) {
 		Flags:        0,
 		FirstEntryID: 0,
 	}
-	// Create garbage that will pass CRC but fail DecodeRecordList
+	// Use a valid block CRC over an invalid record.
 	garbage := []byte{0x00, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00} // Invalid record
 	blockCrc := crc32.ChecksumIEEE(garbage)
 	blockHeader := &codec.BlockHeaderRecord{
@@ -1232,11 +1216,8 @@ func TestReadDataBlocks_BlockDataDecodeError(t *testing.T) {
 
 	opt := storage.ReaderOpt{StartEntryID: 0, MaxBatchEntries: 10}
 	headerSize := int64(codec.RecordHeaderSize + codec.HeaderRecordSize)
-	_, err = reader.readDataBlocksUnsafe(ctx, opt, 1, headerSize)
-	// DecodeRecordList may succeed with partial decode or fail entirely
-	// Either way, no valid entries → ErrEntryNotFound
-	assert.Error(t, err)
-	assert.True(t, errors.Is(err, werr.ErrEntryNotFound))
+	_, err = reader.readDataBlocksUnsafe(ctx, opt, 0, headerSize)
+	assert.ErrorIs(t, err, werr.ErrFileReaderCorrupted)
 }
 
 // ============================================================================
@@ -1496,7 +1477,7 @@ func TestReadDataBlocks_DecodeBlockHeaderError(t *testing.T) {
 	// The garbage after header should cause decode errors
 	batch, err := reader.readDataBlocksUnsafe(ctx, opt, 0, 0)
 	assert.Nil(t, batch)
-	assert.Error(t, err) // Should get entryNotFound or EOF
+	assert.ErrorIs(t, err, werr.ErrFileReaderCorrupted)
 }
 
 func TestReadDataBlocks_CorruptedBlockData(t *testing.T) {
@@ -1548,7 +1529,7 @@ func TestReadDataBlocks_CorruptedBlockData(t *testing.T) {
 	// Read should fail on CRC verification
 	batch, err := reader.readDataBlocksUnsafe(ctx, opt, 0, 0)
 	assert.Nil(t, batch)
-	assert.Error(t, err)
+	assert.ErrorIs(t, err, werr.ErrFileReaderCorrupted)
 }
 
 func TestScanForAllBlockInfo_TruncatedBlockHeader(t *testing.T) {

@@ -64,6 +64,7 @@ type LocalFileReaderAdv struct {
 	blockIndexes     []*codec.IndexRecord
 	isIncompleteFile atomic.Bool // Whether this file is incomplete (no footer)
 	closed           atomic.Bool
+	corruptionWarn   logger.Cooldown
 }
 
 // NewLocalFileReaderAdv creates a new local filesystem reader
@@ -636,99 +637,29 @@ func (r *LocalFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt stora
 	startOffset := startBlockOffset
 	entriesCollected := int64(0)
 	readBytes := int64(0)
-	hasDataReadError := false
+	blocks := storage.LocalBlockReader{
+		Path: r.filePath, ReadAt: r.readAtUnsafe, ReadFooter: r.readFooterFromDiskUnsafe,
+		Footer: r.footer, Indexes: r.blockIndexes, CorruptionWarn: &r.corruptionWarn,
+	}
+	var blockErr error
 
 	// extract data from blocks
-	for i := startBlockID; readBytes < maxBytes && entriesCollected < maxEntries; i++ {
-		currentBlockID := i
-
-		headersLen := codec.RecordHeaderSize + codec.BlockHeaderRecordSize
-		if currentBlockID == 0 && startOffset == 0 {
-			// if we start from the beginning, we need to read the file header to init version&flags
-			headersLen = codec.RecordHeaderSize + codec.HeaderRecordSize + codec.RecordHeaderSize + codec.BlockHeaderRecordSize
-		}
-
-		// Read header Record
-		headersData, readErr := r.readAtUnsafe(ctx, startOffset, headersLen)
-		if readErr != nil {
-			// if EOF, maybe the file is at the beginning or EOF, otherwise it maybe in error state
-			if io.EOF == readErr {
-				logger.Ctx(ctx).Debug("no block header to read currently, retry later", zap.String("filePath", r.filePath), zap.Int64("blockNumber", currentBlockID))
-			} else {
-				logger.Ctx(ctx).Warn("Failed to read block header", zap.String("filePath", r.filePath), zap.Int64("blockNumber", currentBlockID), zap.Error(readErr))
-			}
-			hasDataReadError = true
+	for currentBlockID := startBlockID; readBytes < maxBytes && entriesCollected < maxEntries; currentBlockID++ {
+		fileHeader, block, records, err := blocks.Read(ctx, currentBlockID, startOffset)
+		if err != nil || block == nil {
+			blockErr = err
 			break
 		}
-		headerRecords, decodeErr := codec.DecodeRecordList(headersData)
-		if decodeErr != nil {
-			logger.Ctx(ctx).Warn("Failed to decode block",
-				zap.String("filePath", r.filePath),
-				zap.Int64("blockNumber", currentBlockID),
-				zap.Error(decodeErr))
-			break
-		}
-		// Find BlockHeaderRecord and verify data integrity
-		var blockHeaderRecord *codec.BlockHeaderRecord
-		for _, record := range headerRecords {
-			if record.Type() == codec.HeaderRecordType {
-				// if no footer/no advOpt, it may start from 0, and header record will be read to init version&flags
-				fileHeaderRecord := record.(*codec.HeaderRecord)
-				r.version.Store(uint32(fileHeaderRecord.Version))
-				r.flags.Store(uint32(fileHeaderRecord.Flags))
-				continue
-			}
-			if record.Type() == codec.BlockHeaderRecordType {
-				blockHeaderRecord = record.(*codec.BlockHeaderRecord)
-				break
-			}
-		}
-		if blockHeaderRecord == nil {
-			logger.Ctx(ctx).Info("block header record not ready, stop reading",
-				zap.String("filePath", r.filePath),
-				zap.Int64("blockNumber", currentBlockID))
-			break
-		}
-		blockDataLen := int(blockHeaderRecord.BlockLength)
-
-		// Read the block data
-		blockData, err := r.readAtUnsafe(ctx, startOffset+int64(headersLen), blockDataLen)
-		if err != nil {
-			logger.Ctx(ctx).Warn("Failed to read block data",
-				zap.String("filePath", r.filePath),
-				zap.Int64("blockNumber", currentBlockID),
-				zap.Error(err))
-			hasDataReadError = true
-			break // Stop reading on error, return what we have so far
-		}
-		// Verify the block data integrity
-		if err := r.verifyBlockDataIntegrity(ctx, blockHeaderRecord, currentBlockID, blockData); err != nil {
-			logger.Ctx(ctx).Warn("verify block data integrity failed, stop reading",
-				zap.String("filePath", r.filePath),
-				zap.Int64("blockNumber", currentBlockID),
-				zap.Error(err))
-			break // Stop reading on data integrity error, return what we have so far
+		if fileHeader != nil {
+			r.version.Store(uint32(fileHeader.Version))
+			r.flags.Store(uint32(fileHeader.Flags))
 		}
 
-		// decode block data to extract data records
-		records, decodeErr := codec.DecodeRecordList(blockData)
-		if decodeErr != nil {
-			logger.Ctx(ctx).Warn("Failed to decode block",
-				zap.String("filePath", r.filePath),
-				zap.Int64("blockNumber", currentBlockID),
-				zap.Error(decodeErr))
-			break // Stop reading on error, return what we have so far
-		}
-
-		currentEntryID := blockHeaderRecord.FirstEntryID
+		currentEntryID := block.FirstEntryID
 		// Parse all data records in the block even if it exceeds the maxSize or maxBytes, because one block should be read once
-		for j := 0; j < len(records); j++ {
-			if records[j].Type() != codec.DataRecordType {
-				continue
-			}
+		for _, dr := range records {
 			// Only include entries from the start sequence number onwards
 			if opt.StartEntryID <= currentEntryID {
-				dr := records[j].(*codec.DataRecord)
 				entry := &proto.LogEntry{
 					SegId:   r.segId,
 					EntryId: currentEntryID,
@@ -744,23 +675,17 @@ func (r *LocalFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt stora
 		logger.Ctx(ctx).Debug("Extracted data from block",
 			zap.String("filePath", r.filePath),
 			zap.Int64("blockNumber", currentBlockID),
-			zap.Int32("recordBlockNumber", blockHeaderRecord.BlockNumber),
-			zap.Int64("blockFirstEntryID", blockHeaderRecord.FirstEntryID),
-			zap.Int64("blockLastEntryID", blockHeaderRecord.LastEntryID),
+			zap.Int32("recordBlockNumber", block.BlockNumber),
+			zap.Int64("blockFirstEntryID", block.FirstEntryID),
+			zap.Int64("blockLastEntryID", block.LastEntryID),
 			zap.Int64("lastCollectedEntryID", currentEntryID),
 			zap.Int64("totalCollectedEntries", entriesCollected),
 			zap.Int64("totalCollectedBytes", readBytes))
 
-		lastBlockInfo = &codec.IndexRecord{
-			BlockNumber:  int32(currentBlockID),
-			StartOffset:  startOffset,
-			BlockSize:    uint32(headersLen + blockDataLen),
-			FirstEntryID: blockHeaderRecord.FirstEntryID,
-			LastEntryID:  blockHeaderRecord.LastEntryID,
-		}
+		lastBlockInfo = block
 
 		// Move to the next block
-		startOffset += int64(headersLen + blockDataLen)
+		startOffset += int64(block.BlockSize)
 	}
 
 	if len(entries) == 0 {
@@ -776,16 +701,17 @@ func (r *LocalFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt stora
 			zap.Int64("startBlockOffset", startBlockOffset),
 			zap.Int64("endOffset", startOffset),
 			zap.Any("lastBlockInfo", lastBlockInfo),
-			zap.Bool("hasDataReadError", hasDataReadError),
+			zap.Error(blockErr),
 			zap.Duration("duration", time.Since(startTime)))
-		if !hasDataReadError {
-			// only read without dataReadError, determine whether it is an EOF
-			if !r.isIncompleteFile.Load() || r.footer != nil {
-				return nil, werr.ErrFileReaderEndOfFile
-			}
-			if r.isFooterExistsUnsafe(ctx) {
-				return nil, werr.ErrFileReaderEndOfFile.WithCauseErrMsg("no more data")
-			}
+		if blockErr != nil {
+			return nil, blocks.EmptyBatchError(ctx, blockErr, startOffset, opt.StartEntryID)
+		}
+		// only read without dataReadError, determine whether it is an EOF
+		if !r.isIncompleteFile.Load() || r.footer != nil {
+			return nil, werr.ErrFileReaderEndOfFile
+		}
+		if r.isFooterExistsUnsafe(ctx) {
+			return nil, werr.ErrFileReaderEndOfFile.WithCauseErrMsg("no more data")
 		}
 		// return entryNotFound to let read caller retry later
 		return nil, werr.ErrEntryNotFound.WithCauseErrMsg("no record extract")
@@ -801,7 +727,7 @@ func (r *LocalFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt stora
 			zap.Int64("startBlockID", startBlockID),
 			zap.Int64("startBlockOffset", startBlockOffset),
 			zap.Int64("endOffset", startOffset),
-			zap.Bool("hasDataReadError", hasDataReadError),
+			zap.Error(blockErr),
 			zap.Duration("duration", time.Since(startTime)),
 			zap.Any("lastBlockInfo", lastBlockInfo))
 	}
@@ -830,6 +756,10 @@ func (r *LocalFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt stora
 }
 
 func (r *LocalFileReaderAdv) isFooterExistsUnsafe(ctx context.Context) bool {
+	return r.readFooterFromDiskUnsafe(ctx) != nil
+}
+
+func (r *LocalFileReaderAdv) readFooterFromDiskUnsafe(ctx context.Context) *codec.FooterRecord {
 	ctx, sp := logger.NewIntentCtxWithParent(ctx, SegmentReaderScope, "isFooterExists")
 	defer sp.End()
 
@@ -839,7 +769,7 @@ func (r *LocalFileReaderAdv) isFooterExistsUnsafe(ctx context.Context) bool {
 		logger.Ctx(ctx).Warn("failed to stat file",
 			zap.String("filePath", r.filePath),
 			zap.Error(err))
-		return false
+		return nil
 	}
 	currentSize := stat.Size()
 
@@ -850,7 +780,7 @@ func (r *LocalFileReaderAdv) isFooterExistsUnsafe(ctx context.Context) bool {
 		logger.Ctx(ctx).Debug("file too small for footer, no footer exists yet",
 			zap.String("filePath", r.filePath),
 			zap.Int64("fileSize", currentSize))
-		return false
+		return nil
 	}
 
 	// Try to read and parse footer from the end of the file using compatibility parsing
@@ -860,34 +790,19 @@ func (r *LocalFileReaderAdv) isFooterExistsUnsafe(ctx context.Context) bool {
 		logger.Ctx(ctx).Debug("failed to read footer data, no footer exists yet",
 			zap.String("filePath", r.filePath),
 			zap.Error(err))
-		return false
+		return nil
 	}
 
 	// Try to parse footer with compatibility parsing
-	_, err = codec.ParseFooterFromBytes(footerData)
+	footer, err := codec.ParseFooterFromBytes(footerData)
 	if err != nil {
 		logger.Ctx(ctx).Debug("failed to parse footer record, no footer exists yet",
 			zap.String("filePath", r.filePath),
 			zap.Error(err))
-		return false
+		return nil
 	}
 
-	// footer exists
-	return true
-}
-
-func (r *LocalFileReaderAdv) verifyBlockDataIntegrity(ctx context.Context, blockHeaderRecord *codec.BlockHeaderRecord, currentBlockID int64, dataRecordsBuffer []byte) error {
-	// Verify block data integrity
-	if err := codec.VerifyBlockDataIntegrity(blockHeaderRecord, dataRecordsBuffer); err != nil {
-		logger.Ctx(ctx).Warn("block data integrity verification failed",
-			zap.String("filePath", r.filePath),
-			zap.Int64("blockNumber", currentBlockID),
-			zap.Int32("recordBlockNumber", blockHeaderRecord.BlockNumber),
-			zap.Error(err))
-		return err // Stop reading on error, return what we have so far
-	}
-
-	return nil
+	return footer
 }
 
 // Close closes the reader

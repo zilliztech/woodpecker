@@ -19,7 +19,10 @@ package logger
 import (
 	"context"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -33,6 +36,25 @@ import (
 	"github.com/zilliztech/woodpecker/common/tracer"
 	"github.com/zilliztech/woodpecker/common/werr"
 )
+
+func TestCooldown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var c Cooldown
+		var logged atomic.Int32
+		var wg sync.WaitGroup
+		for range 10 {
+			wg.Go(func() {
+				if c.Allow(time.Minute) {
+					logged.Add(1)
+				}
+			})
+		}
+		wg.Wait()
+		require.EqualValues(t, 1, logged.Load())
+		time.Sleep(time.Minute)
+		require.True(t, c.Allow(time.Minute))
+	})
+}
 
 // TestSetLevel_UpdatesCtxLogger verifies that SetLevel flips the enabled
 // level observed via Ctx(ctx) for every supported level.

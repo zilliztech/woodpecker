@@ -509,7 +509,10 @@ func (l *logStore) GetBatchEntriesAdv(ctx context.Context, bucketName string, ro
 			status = "end_of_file"
 		} else {
 			status = "error"
-			logger.Ctx(ctx).Warn("get batch entries failed", zap.Int64("logId", logId), zap.Int64("segId", segmentId), zap.Int64("fromEntryId", fromEntryId), zap.Int64("maxEntries", maxEntries), zap.Error(err))
+			// The processor rate-limits corruption warnings per segment.
+			if !werr.ErrFileReaderCorrupted.Is(err) {
+				logger.Ctx(ctx).Warn("get batch entries failed", zap.Int64("logId", logId), zap.Int64("segId", segmentId), zap.Int64("fromEntryId", fromEntryId), zap.Int64("maxEntries", maxEntries), zap.Error(err))
+			}
 		}
 		return nil, err
 	}

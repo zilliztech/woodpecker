@@ -401,7 +401,7 @@ func (s *segmentHandleImpl) ReadBatchAdv(ctx context.Context, from int64, maxEnt
 					zap.String("logName", s.logName), zap.Int64("logId", s.logId),
 					zap.Int64("segId", s.segmentId), zap.Int64("from", from),
 					zap.Error(err))
-			} else {
+			} else if !werr.ErrFileReaderCorrupted.Is(err) {
 				logger.Ctx(ctx).Warn("direct read batch failed",
 					zap.String("logName", s.logName), zap.Int64("logId", s.logId),
 					zap.Int64("segId", s.segmentId), zap.Int64("from", from),
@@ -656,7 +656,7 @@ func (s *segmentHandleImpl) quorumReadBatch(ctx context.Context, from int64, max
 		}
 	}
 
-	if !werr.ErrEntryNotFound.Is(lastError) {
+	if !werr.ErrEntryNotFound.Is(lastError) && !werr.ErrFileReaderCorrupted.Is(lastError) {
 		logger.Ctx(ctx).Warn("read batch failed on all quorum nodes",
 			zap.String("logName", s.logName), zap.Int64("logId", s.logId), zap.Int64("segId", s.segmentId), zap.Int("totalNodes", nodeCount), zap.Error(lastError))
 	}
@@ -773,7 +773,7 @@ func (s *segmentHandleImpl) quorumReadPass(ctx context.Context, candidates []quo
 			continue
 		}
 		if err != nil {
-			if !werr.ErrEntryNotFound.Is(err) {
+			if !werr.ErrEntryNotFound.Is(err) && !werr.ErrFileReaderCorrupted.Is(err) {
 				logger.Ctx(ctx).Warn("read batch failed on node",
 					zap.String("logName", s.logName), zap.Int64("logId", s.logId), zap.Int64("segId", s.segmentId), zap.String("node", node), zap.Error(err))
 			}
