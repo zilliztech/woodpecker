@@ -35,6 +35,7 @@ func (m *LogMeta) CloneVT() *LogMeta {
 	r.ModificationTimestamp = m.ModificationTimestamp
 	r.TruncatedSegmentId = m.TruncatedSegmentId
 	r.TruncatedEntryId = m.TruncatedEntryId
+	r.State = m.State
 	if len(m.unknownFields) > 0 {
 		r.unknownFields = make([]byte, len(m.unknownFields))
 		copy(r.unknownFields, m.unknownFields)
@@ -357,6 +358,9 @@ func (this *LogMeta) EqualVT(that *LogMeta) bool {
 		return false
 	}
 	if this.TruncatedEntryId != that.TruncatedEntryId {
+		return false
+	}
+	if this.State != that.State {
 		return false
 	}
 	return string(this.unknownFields) == string(that.unknownFields)
@@ -834,6 +838,11 @@ func (m *LogMeta) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
+	}
+	if m.State != 0 {
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.State))
+		i--
+		dAtA[i] = 0x50
 	}
 	if m.TruncatedEntryId != 0 {
 		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.TruncatedEntryId))
@@ -1680,6 +1689,9 @@ func (m *LogMeta) SizeVT() (n int) {
 	if m.TruncatedEntryId != 0 {
 		n += 1 + protohelpers.SizeOfVarint(uint64(m.TruncatedEntryId))
 	}
+	if m.State != 0 {
+		n += 1 + protohelpers.SizeOfVarint(uint64(m.State))
+	}
 	n += len(m.unknownFields)
 	return n
 }
@@ -2192,6 +2204,25 @@ func (m *LogMeta) UnmarshalVT(dAtA []byte) error {
 				b := dAtA[iNdEx]
 				iNdEx++
 				m.TruncatedEntryId |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 10:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field State", wireType)
+			}
+			m.State = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.State |= LogState(b&0x7F) << shift
 				if b < 0x80 {
 					break
 				}
@@ -4658,6 +4689,25 @@ func (m *LogMeta) UnmarshalVTUnsafe(dAtA []byte) error {
 				b := dAtA[iNdEx]
 				iNdEx++
 				m.TruncatedEntryId |= int64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 10:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field State", wireType)
+			}
+			m.State = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.State |= LogState(b&0x7F) << shift
 				if b < 0x80 {
 					break
 				}

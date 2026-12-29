@@ -265,6 +265,9 @@ func (l *logBatchReaderImpl) ReadNext(ctx context.Context) (*LogMessage, error) 
 		if err != nil {
 			// A segment reading error is returned to the application caller, who should decide whether to attempt the call again
 			metrics.WpLogReaderOperationLatency.WithLabelValues(l.logNs, l.logIdStr, "read_next", "error").Observe(float64(time.Since(start).Milliseconds()))
+			if werr.ErrLogBeingDeleted.Is(err) || werr.ErrSegmentFenced.Is(err) {
+				return nil, err
+			}
 			return nil, werr.ErrLogReaderReadFailed.WithCauseErr(err)
 		}
 		retrySegmentId = segId
@@ -632,7 +635,10 @@ func (l *logBatchReaderImpl) findNextReadableSegment(ctx context.Context, latest
 			// Segment metadata is gone. Decide whether it was physically GC'd (skip
 			// forward) or simply not written yet (stop and let the caller wait).
 			if !truncatedFetched {
-				truncatedSegmentId = l.fetchTruncatedSegmentIdForSkip(ctx)
+				truncatedSegmentId, err = l.fetchTruncatedSegmentIdForSkip(ctx)
+				if err != nil {
+					return nil, -1, -1, err
+				}
 				truncatedFetched = true
 			}
 			if truncatedSegmentId >= 0 && nextSegmentId <= truncatedSegmentId {
@@ -686,20 +692,22 @@ func (l *logBatchReaderImpl) findNextReadableSegment(ctx context.Context, latest
 }
 
 // fetchTruncatedSegmentIdForSkip returns the current truncation point's segment id,
-// used to decide whether a missing segment was physically GC'd. If the truncation
-// point cannot be read, it degrades to the legacy bounded scan (skip the missing
-// segment within [pending, latest]) instead of blocking, by returning math.MaxInt64.
-func (l *logBatchReaderImpl) fetchTruncatedSegmentIdForSkip(ctx context.Context) int64 {
+// used to decide whether a missing segment was physically GC'd. A transient
+// metadata error permits a bounded scan. A deleted or replaced log stops it.
+func (l *logBatchReaderImpl) fetchTruncatedSegmentIdForSkip(ctx context.Context) (int64, error) {
 	truncatedId, err := l.logHandle.GetTruncatedRecordId(ctx)
+	if werr.IsSegmentNotWritableErr(err) {
+		return -1, err
+	}
 	if err != nil {
 		logger.Ctx(ctx).Warn("failed to get truncation point while resolving a missing segment, falling back to skip",
 			zap.String("logName", l.logName),
 			zap.Int64("logId", l.logId),
 			zap.String("readerName", l.readerName),
 			zap.Error(err))
-		return math.MaxInt64
+		return math.MaxInt64, nil
 	}
-	return truncatedId.SegmentId
+	return truncatedId.SegmentId, nil
 }
 
 func (l *logBatchReaderImpl) GetName() string {

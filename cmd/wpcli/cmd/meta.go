@@ -147,6 +147,15 @@ func metaGet(cli *clientv3.Client, key string) (*mvccpb.KeyValue, error) {
 	return r.Kvs[0], nil
 }
 
+// Direct metadata writes must check the parent state and guard its revision
+// at commit, since deletion relies on a stable log and segment snapshot.
+func checkLogMetadataWrite(log *proto.LogMeta) error {
+	if log.State != proto.LogState_LOG_STATE_ACTIVE {
+		return wperrors.NewStateConflictError(fmt.Sprintf("cannot modify metadata for log %d in state %s", log.LogId, log.State))
+	}
+	return nil
+}
+
 // canonicalMetaSegmentID checks both the key's spelling and the immutable payload identity.
 func canonicalMetaSegmentID(key, logKey string, segment *proto.SegmentMetadata) (int64, error) {
 	prefix := logKey + "/segments/"

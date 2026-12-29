@@ -44,11 +44,13 @@ type Client interface {
 	CreateLog(ctx context.Context, logName string) error
 	// OpenLog opens an existing log with the specified name and returns a log handle.
 	OpenLog(ctx context.Context, logName string) (log.LogHandle, error)
-	// DeleteLog deletes the log with the specified name.
+	// DeleteLog marks the log deleting before cleaning up its data. Once marked,
+	// it cannot be reopened. On failure, call DeleteLog or DeleteLogSync again
+	// to resume cleanup. A new call after name reuse targets the replacement.
 	DeleteLog(ctx context.Context, logName string) error
 	// DeleteAllLogs deletes all logs managed by this client.
 	DeleteAllLogs(ctx context.Context) error
-	// DeleteLogSync deletes a log and waits until every node has reclaimed its local data,
+	// DeleteLogSync uses the same resumable deletion and waits until every node has reclaimed its local data,
 	// so the return means the log holds nothing anywhere. The stats report what was actually
 	// removed per tier; see DeleteStats for why that is worth returning.
 	// Options are optional; see WithSkipUnreachableNodes for the only one that changes

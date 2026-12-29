@@ -1025,6 +1025,17 @@ func TestLogReader_FindNextReadableSegment(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
+	t.Run("MissingSegmentOnDeletedLogStopsScan", func(t *testing.T) {
+		h := &testLogHandleMock{}
+		h.On("GetNextSegmentId", mock.Anything).Return(int64(2), nil)
+		h.On("GetExistsReadonlySegmentHandle", mock.Anything, int64(0)).Return(nil, werr.ErrSegmentNotFound)
+		h.On("GetTruncatedRecordId", mock.Anything).Return(nil, werr.ErrLogBeingDeleted)
+		reader := &logBatchReaderImpl{logHandle: h}
+		_, err := reader.ReadNext(context.Background())
+		assert.ErrorIs(t, err, werr.ErrLogBeingDeleted)
+		assert.False(t, werr.IsRetryableErr(err))
+	})
+
 	t.Run("IdleReaderBeyondLatestDoesNotFetchTruncationPoint", func(t *testing.T) {
 		// pending(5) > latest(4): the scan loop never runs, so an idle tail reader must
 		// return ErrSegmentNotFound WITHOUT reading the truncation point (no per-poll

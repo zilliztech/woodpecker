@@ -18,6 +18,7 @@ package log
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -234,9 +235,32 @@ func (l *logHandleImpl) GetSegments(ctx context.Context) (map[int64]*meta.Segmen
 	return result, err
 }
 
+// A missing parent is conclusive. Other metadata errors can be transient.
+func parentLogError(err error) error {
+	if errors.Is(err, werr.ErrMetadataKeyNotExists) {
+		return werr.ErrLogBeingDeleted.WithCauseErr(err)
+	}
+	return err
+}
+
+// activeLogMeta checks that a handle still refers to the same live log.
+func (l *logHandleImpl) activeLogMeta(ctx context.Context) (*meta.LogMeta, error) {
+	m, err := l.Metadata.GetLogMeta(ctx, l.Name)
+	if err != nil {
+		return nil, parentLogError(err)
+	}
+	if err := m.CheckActive(l.Id); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
 // OpenLogWriter opens an appropriate log writer based on fence policy configuration.
 // Uses distributed lock writer when condition write is disabled, otherwise uses internal writer with condition write.
 func (l *logHandleImpl) OpenLogWriter(ctx context.Context) (LogWriter, error) {
+	if _, err := l.activeLogMeta(ctx); err != nil {
+		return nil, err
+	}
 	fencePolicy := l.cfg.Woodpecker.Logstore.FencePolicy
 
 	// Use distributed lock writer when condition write is disabled
@@ -266,7 +290,7 @@ func (l *logHandleImpl) openLogWriterWithDistributedLocks(ctx context.Context) (
 	logIdStr := fmt.Sprintf("%d", l.Id)
 	logger.Ctx(ctx).Info("open log writer start", zap.String("logName", l.Name), zap.Int64("logId", l.Id))
 
-	sessionLock, acquireLockErr := l.Metadata.AcquireLogWriterLock(ctx, l.Name)
+	sessionLock, acquireLockErr := l.Metadata.AcquireLogWriterLock(ctx, l.Name, l.Id)
 	if acquireLockErr != nil {
 		metrics.WpLogHandleOperationsTotal.WithLabelValues(l.logNs, logIdStr, "open_log_writer", "lock_error").Inc()
 		metrics.WpLogHandleOperationLatency.WithLabelValues(l.logNs, logIdStr, "open_log_writer", "lock_error").Observe(float64(time.Since(start).Milliseconds()))
@@ -275,10 +299,10 @@ func (l *logHandleImpl) openLogWriterWithDistributedLocks(ctx context.Context) (
 	}
 
 	// Fence all active segments to prevent split-brain scenarios
-	err := l.fenceAllActiveSegments(ctx)
+	err := l.prepareLogWriter(ctx)
 	if err != nil {
 		// Release the acquired lock before returning error
-		if releaseErr := l.Metadata.ReleaseLogWriterLock(ctx, l.Name); releaseErr != nil {
+		if releaseErr := l.Metadata.ReleaseLogWriterLock(ctx, l.Name, sessionLock); releaseErr != nil {
 			logger.Ctx(ctx).Warn("failed to release log writer lock after fence error",
 				zap.String("logName", l.Name),
 				zap.Int64("logId", l.Id),
@@ -305,7 +329,7 @@ func (l *logHandleImpl) openInternalLogWriter(ctx context.Context) (LogWriter, e
 	logger.Ctx(ctx).Info("open internal log writer start", zap.String("logName", l.Name), zap.Int64("logId", l.Id))
 
 	// Fence all active segments to prevent split-brain scenarios
-	err := l.fenceAllActiveSegments(ctx)
+	err := l.prepareLogWriter(ctx)
 	if err != nil {
 		metrics.WpLogHandleOperationsTotal.WithLabelValues(l.logNs, logIdStr, "open_log_writer", "fence_error").Inc()
 		metrics.WpLogHandleOperationLatency.WithLabelValues(l.logNs, logIdStr, "open_log_writer", "fence_error").Observe(float64(time.Since(start).Milliseconds()))
@@ -318,6 +342,16 @@ func (l *logHandleImpl) openInternalLogWriter(ctx context.Context) (LogWriter, e
 	metrics.WpLogHandleOperationLatency.WithLabelValues(l.logNs, logIdStr, "open_log_writer", "success").Observe(float64(time.Since(start).Milliseconds()))
 	logger.Ctx(ctx).Info("open log writer success", zap.String("logName", l.Name), zap.Int64("logId", l.Id))
 	return NewInternalLogWriter(ctx, l, l.cfg), nil
+}
+
+// Lock acquisition and fencing can outlast a concurrent deletion. Revalidate
+// before starting a writer and its maintenance goroutines.
+func (l *logHandleImpl) prepareLogWriter(ctx context.Context) error {
+	if err := l.fenceAllActiveSegments(ctx); err != nil {
+		return err
+	}
+	_, err := l.activeLogMeta(ctx)
+	return err
 }
 
 // fenceAllActiveSegments fences all active segments to prevent split-brain scenarios
@@ -803,7 +837,7 @@ func (l *logHandleImpl) storeNewSegmentMeta(ctx context.Context, segmentNo int64
 	// create segment metadata
 	err := l.Metadata.StoreSegmentMetadata(ctx, l.Name, l.Id, segMeta)
 	if err != nil {
-		return nil, err
+		return nil, parentLogError(err)
 	}
 
 	return segMeta, nil
@@ -871,7 +905,12 @@ func (l *logHandleImpl) OpenLogReader(ctx context.Context, from *LogMessageId, r
 	if len(readerBaseName) > 0 {
 		readerName = fmt.Sprintf("%s-r-%s-%d", l.Name, readerBaseName, time.Now().UnixNano())
 	}
-	startPoint := l.adjustPendingReadPointIfTruncated(ctx, readerName, from)
+	startPoint, err := l.adjustPendingReadPointIfTruncated(ctx, readerName, from)
+	if err != nil {
+		metrics.WpLogHandleOperationsTotal.WithLabelValues(l.logNs, logIdStr, "open_log_reader", "error").Inc()
+		metrics.WpLogHandleOperationLatency.WithLabelValues(l.logNs, logIdStr, "open_log_reader", "error").Observe(float64(time.Since(start).Milliseconds()))
+		return nil, err
+	}
 
 	// Register the reader temp info first: the session it returns is owned by
 	// the reader created below and lives exactly as long as that reader.
@@ -918,10 +957,13 @@ func (l *logHandleImpl) Truncate(ctx context.Context, recordId *LogMessageId) er
 		zap.Int64("truncationEntryId", recordId.EntryId))
 
 	// 1. Get current LogMeta
-	logMeta, err := l.Metadata.GetLogMeta(ctx, l.Name)
+	logMeta, err := l.activeLogMeta(ctx)
 	if err != nil {
 		metrics.WpLogHandleOperationsTotal.WithLabelValues(l.logNs, logIdStr, "truncate", "error").Inc()
 		metrics.WpLogHandleOperationLatency.WithLabelValues(l.logNs, logIdStr, "truncate", "error").Observe(float64(time.Since(start).Milliseconds()))
+		if werr.IsSegmentNotWritableErr(err) {
+			return err
+		}
 		return werr.ErrLogHandleTruncateFailed.WithCauseErr(err)
 	}
 
@@ -1012,11 +1054,14 @@ func (l *logHandleImpl) CheckAndSetSegmentTruncatedIfNeed(ctx context.Context) e
 	logIdStr := strconv.FormatInt(l.Id, 10)
 
 	// 1. Get current LogMeta
-	logMeta, err := l.Metadata.GetLogMeta(ctx, l.Name)
+	logMeta, err := l.activeLogMeta(ctx)
 	if err != nil {
 		metrics.WpLogHandleOperationsTotal.WithLabelValues(l.logNs, logIdStr, "check_segment_truncated", "error").Inc()
 		metrics.WpLogHandleOperationLatency.WithLabelValues(l.logNs, logIdStr, "check_segment_truncated", "error").Observe(float64(time.Since(start).Milliseconds()))
 		logger.Ctx(ctx).Warn("check segment truncated state failed", zap.String("logName", l.Name), zap.Int64("logId", l.Id), zap.Error(err))
+		if werr.IsSegmentNotWritableErr(err) {
+			return err
+		}
 		return werr.ErrLogHandleTruncateFailed.WithCauseErr(err)
 	}
 
@@ -1087,7 +1132,11 @@ func (l *logHandleImpl) CheckAndSetSegmentTruncatedIfNeed(ctx context.Context) e
 				zap.String("logName", l.Name),
 				zap.Int64("segmentId", segId),
 				zap.Error(err))
-			// Continue with other segments, we'll log the error but not fail the operation
+			// Losing the parent invalidates the whole pass. Other errors are local
+			// to this segment and can be retried during the next audit.
+			if err = parentLogError(err); werr.IsSegmentNotWritableErr(err) {
+				return err
+			}
 		} else {
 			segmentsTruncated++
 			truncatedSegments = append(truncatedSegments, struct {
@@ -1117,8 +1166,11 @@ func (l *logHandleImpl) CheckAndSetSegmentTruncatedIfNeed(ctx context.Context) e
 	return nil
 }
 
-func (l *logHandleImpl) adjustPendingReadPointIfTruncated(ctx context.Context, readerName string, from *LogMessageId) *LogMessageId {
+func (l *logHandleImpl) adjustPendingReadPointIfTruncated(ctx context.Context, readerName string, from *LogMessageId) (*LogMessageId, error) {
 	truncatedId, err := l.GetTruncatedRecordId(ctx)
+	if werr.IsSegmentNotWritableErr(err) {
+		return nil, err
+	}
 	if err != nil {
 		logger.Ctx(ctx).Warn("Failed to get truncated record ID, continuing open reader without truncation check",
 			zap.String("logName", l.GetName()),
@@ -1155,12 +1207,11 @@ func (l *logHandleImpl) adjustPendingReadPointIfTruncated(ctx context.Context, r
 				zap.Int64("pendingReadSegmentId", newPoint.SegmentId),
 				zap.Int64("pendingReadEntryId", newPoint.EntryId))
 
-			return newPoint
+			return newPoint, nil
 		}
 	}
 
-	//
-	return from
+	return from, nil
 }
 
 // shouldMoveToTruncationPoint checks if reading position should move to truncated point
@@ -1182,10 +1233,13 @@ func (l *logHandleImpl) GetTruncatedRecordId(ctx context.Context) (*LogMessageId
 	l.RLock()
 	defer l.RUnlock()
 	// fetch the latest metadata
-	logMeta, err := l.Metadata.GetLogMeta(ctx, l.Name)
+	logMeta, err := l.activeLogMeta(ctx)
 	if err != nil {
 		metrics.WpLogHandleOperationsTotal.WithLabelValues(l.logNs, logIdStr, "get_truncated_record_id", "error").Inc()
 		metrics.WpLogHandleOperationLatency.WithLabelValues(l.logNs, logIdStr, "get_truncated_record_id", "error").Observe(float64(time.Since(start).Milliseconds()))
+		if werr.IsSegmentNotWritableErr(err) {
+			return nil, err
+		}
 		return nil, werr.ErrLogHandleGetTruncationPointFailed.WithCauseErr(err)
 	}
 

@@ -93,9 +93,38 @@ func TestMetaPatchTransactional(t *testing.T) {
 	require.ErrorContains(t, runMetaPatch(cmd, cli, kb, "log", "a", key, patch, opt), "writer lock")
 }
 
+func TestMetaPatchRejectsDeletingLog(t *testing.T) {
+	cli, kb, _ := metaValidationFixture(t)
+	logKey := kb.BuildLogKey("a")
+	segKey := kb.BuildSegmentInstanceKey("a", "0")
+	putMetaValidationRecord(t, cli, logKey, &proto.LogMeta{LogId: 1, State: proto.LogState_LOG_STATE_DELETING, TruncatedSegmentId: -1, TruncatedEntryId: -1})
+	putMetaValidationRecord(t, cli, segKey, &proto.SegmentMetadata{State: proto.SegmentState_Active, CreateTime: 100, LastEntryId: -1})
+	for _, tc := range []struct{ kind, key, patch string }{
+		{"log", logKey, `{"maxCompactionFileCount":2}`},
+		{"segment", segKey, `{"size":42}`},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			before, err := metaGet(cli, tc.key)
+			require.NoError(t, err)
+			cmd := &cobra.Command{}
+			cmd.SetOut(new(bytes.Buffer))
+			require.NoError(t, runMetaPatch(cmd, cli, kb, tc.kind, "a", tc.key, []byte(tc.patch), metaPatchOptions{}))
+			opt := metaPatchOptions{apply: true, offline: true, revision: before.ModRevision, reason: "repair", backup: filepath.Join(t.TempDir(), "before.json")}
+			require.ErrorContains(t, runMetaPatch(cmd, cli, kb, tc.kind, "a", tc.key, []byte(tc.patch), opt), "LOG_STATE_DELETING")
+			require.NoFileExists(t, opt.backup)
+			after, err := metaGet(cli, tc.key)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+		})
+	}
+	audit, err := cli.Get(t.Context(), kb.Prefix()+"/ops-audit/", clientv3.WithPrefix())
+	require.NoError(t, err)
+	require.Empty(t, audit.Kvs)
+}
+
 func TestMetaPatchFieldsAndConstraints(t *testing.T) {
 	log := &proto.LogMeta{TruncatedSegmentId: -1, TruncatedEntryId: -1}
-	for _, patch := range []string{`{"logId":2}`, `{"truncated_entry_id":1}`, `{"max_compaction_file_count":-1}`, `{"max_compaction_file_count":1,"maxCompactionFileCount":2}`, `{} `, `{} {}`} {
+	for _, patch := range []string{`{"logId":2}`, `{"state":0}`, `{"truncated_entry_id":1}`, `{"max_compaction_file_count":-1}`, `{"max_compaction_file_count":1,"maxCompactionFileCount":2}`, `{} `, `{} {}`} {
 		_, err := patchMetaMessage("log", log, []byte(patch))
 		require.Error(t, err, patch)
 	}

@@ -159,6 +159,7 @@ func TestLogTruncateRejectsInvalidMetadataAndTargets(t *testing.T) {
 		edit          func(*proto.LogMeta, *proto.SegmentMetadata)
 	}{
 		{"backward_entry", "backward", 4, func(l *proto.LogMeta, _ *proto.SegmentMetadata) { l.TruncatedEntryId = 12 }},
+		{"deleting", "LOG_STATE_DELETING", 4, func(l *proto.LogMeta, _ *proto.SegmentMetadata) { l.State = proto.LogState_LOG_STATE_DELETING }},
 		{"backward_segment", "backward", 4, func(l *proto.LogMeta, _ *proto.SegmentMetadata) { l.TruncatedSegmentId = 1 }},
 		{"active", "Completed or Sealed", 4, func(_ *proto.LogMeta, s *proto.SegmentMetadata) { s.State = proto.SegmentState_Active }},
 		{"truncated", "Completed or Sealed", 4, func(_ *proto.LogMeta, s *proto.SegmentMetadata) { s.State = proto.SegmentState_Truncated }},

@@ -58,6 +58,8 @@ var _ MetadataProvider = (*metadataProviderEtcd)(nil)
 // SessionLock encapsulates a mutex and its associated session for distributed locking
 // It provides a way to track the validity of the lock and session
 type SessionLock struct {
+	logID   int64
+	owner   clientv3.Cmp // Capture while acquiring. Unlock mutates the mutex.
 	mutex   *concurrency.Mutex
 	session *concurrency.Session
 	valid   atomic.Bool
@@ -97,16 +99,10 @@ func (sl *SessionLock) GetSession() *concurrency.Session {
 
 // metadataProviderEtcd is the etcd-backed MetadataProvider.
 //
-// Locking model. Per-log metadata writes take no lock at all. Each of them is a
-// single etcd transaction already guarded by the compare it needs:
-// StoreSegmentMetadata compares the parent log's existence and the segment's
-// absence, UpdateSegmentMetadata compares the segment's ModRevision,
-// DeleteSegmentMetadata compares its CreateRevision, DeleteLogMetadata compares
-// the log key's ModRevision. Those compares are not optional - a second client
-// process is not excluded by anything in this process, so etcd, not a mutex
-// here, is what makes concurrent metadata writes correct. A provider-wide lock
-// on top of them bought nothing and cost blast radius: one slow etcd write
-// stalled metadata writes for every log the client hosts.
+// Per-log writes use etcd compares across processes. Segment mutations check
+// both the segment and its active parent revision. Deletion holds the marked
+// revision through cleanup, so a slow request cannot delete a reused name.
+// No provider lock is held while waiting on a per-log operation.
 //
 // The two locks that remain each carry their reason at the field.
 type metadataProviderEtcd struct {
@@ -502,81 +498,100 @@ func (e *metadataProviderEtcd) GetLogMeta(ctx context.Context, logName string) (
 	defer sp.End()
 	startTime := time.Now()
 
-	// Get log meta for the path = logs/<logName>
-	ctx1, cancel := e.getContextWithTimeout(ctx)
+	requestCtx, cancel := e.getContextWithTimeout(ctx)
 	defer cancel()
-	logResp, err := e.client.Get(ctx1, e.keyBuilder.BuildLogKey(logName))
+	m, err := e.readLogMeta(requestCtx, logName)
+	if err == nil && m == nil {
+		err = logNotFound(logName)
+	}
+	status := "success"
 	if err != nil {
-		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "get_log_meta", "error").Inc()
-		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "get_log_meta", "error").Observe(float64(time.Since(startTime).Milliseconds()))
-		logger.Ctx(ctx).Warn("get log meta failed", zap.Error(err))
-		return nil, werr.ErrMetadataRead.WithCauseErr(err)
+		status = "error"
+		logger.Ctx(ctx).Warn("get log meta failed", zap.String("logName", logName), zap.Error(err))
 	}
-	if len(logResp.Kvs) == 0 {
-		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "get_log_meta", "error").Inc()
-		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "get_log_meta", "error").Observe(float64(time.Since(startTime).Milliseconds()))
-		logger.Ctx(ctx).Warn("log not found", zap.String("logName", logName))
-		return nil, werr.ErrMetadataRead.WithCauseErrMsg(fmt.Sprintf("log not found: %s", logName))
-	}
-	revision := logResp.Kvs[0].ModRevision
-	logMeta := &proto.LogMeta{}
-	if err = pb.Unmarshal(logResp.Kvs[0].Value, logMeta); err != nil {
-		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "get_log_meta", "error").Inc()
-		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "get_log_meta", "error").Observe(float64(time.Since(startTime).Milliseconds()))
-		logger.Ctx(ctx).Warn("unmarshal log meta failed", zap.Error(err))
-		return nil, werr.ErrMetadataDecode.WithCauseErr(err)
-	}
-	metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "get_log_meta", "success").Inc()
-	metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "get_log_meta", "success").Observe(float64(time.Since(startTime).Milliseconds()))
-	return &LogMeta{
-		Metadata: logMeta,
-		Revision: revision,
-	}, nil
+	metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "get_log_meta", status).Inc()
+	metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "get_log_meta", status).Observe(float64(time.Since(startTime).Milliseconds()))
+	return m, err
 }
 
-func (e *metadataProviderEtcd) UpdateLogMeta(ctx context.Context, logName string, logMeta *LogMeta) error {
+func logNotFound(logName string) error {
+	return werr.ErrMetadataRead.WithCauseErr(werr.ErrMetadataKeyNotExists.WithCauseErrMsg("log not found: " + logName))
+}
+
+// readLogMeta uses the caller's request deadline. Only a successful read of
+// an absent key returns (nil, nil), so cleanup cannot swallow an etcd error.
+func (e *metadataProviderEtcd) readLogMeta(ctx context.Context, logName string) (*LogMeta, error) {
+	resp, err := e.client.Get(ctx, e.keyBuilder.BuildLogKey(logName))
+	if err != nil {
+		return nil, werr.ErrMetadataRead.WithCauseErr(err)
+	}
+	if len(resp.Kvs) == 0 {
+		return nil, nil
+	}
+	return decodeLogMeta(resp.Kvs[0].Value, resp.Kvs[0].ModRevision)
+}
+
+func decodeLogMeta(value []byte, revision int64) (*LogMeta, error) {
+	var m proto.LogMeta
+	if err := pb.Unmarshal(value, &m); err != nil {
+		return nil, werr.ErrMetadataDecode.WithCauseErr(err)
+	}
+	return &LogMeta{Metadata: &m, Revision: revision}, nil
+}
+
+func (e *metadataProviderEtcd) UpdateLogMeta(ctx context.Context, logName string, logMeta *LogMeta) (err error) {
 	ctx, sp := otel.Tracer(CurrentScopeName).Start(ctx, "UpdateLogMeta")
 	defer sp.End()
 	startTime := time.Now()
-	logKey := e.keyBuilder.BuildLogKey(logName)
-	logMetaValue, err := pb.Marshal(logMeta.Metadata)
-	if err != nil {
-		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "update_log_meta", "error").Inc()
-		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "update_log_meta", "error").Observe(float64(time.Since(startTime).Milliseconds()))
-		logger.Ctx(ctx).Warn("marshal log meta failed", zap.Error(err))
-		return werr.ErrMetadataEncode.WithCauseErr(err)
-	}
-
-	ctx1, cancel := e.getContextWithTimeout(ctx)
+	defer func() {
+		status := "success"
+		if err != nil {
+			status = "error"
+		}
+		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "update_log_meta", status).Inc()
+		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "update_log_meta", status).Observe(float64(time.Since(startTime).Milliseconds()))
+	}()
+	ctx, cancel := e.getContextWithTimeout(ctx)
 	defer cancel()
-	// Start a transaction to update the log metadata
-	txn := e.client.Txn(ctx1)
-
-	// Update the log metadata if it exists
-	txnResp, err := txn.If(
-		// Ensure the log exists
-		clientv3.Compare(clientv3.ModRevision(logKey), "=", logMeta.Revision),
-	).Then(
-		// Update the log metadata
-		clientv3.OpPut(logKey, string(logMetaValue)),
-	).Commit()
+	current, err := e.readLogMeta(ctx, logName)
 	if err != nil {
-		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "update_log_meta", "error").Inc()
-		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "update_log_meta", "error").Observe(float64(time.Since(startTime).Milliseconds()))
-		logger.Ctx(ctx).Warn("update log meta transaction failed", zap.Error(err))
-		return werr.ErrMetadataRead.WithCauseErr(err)
+		return err
 	}
-
-	if !txnResp.Succeeded {
-		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "update_log_meta", "error").Inc()
-		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "update_log_meta", "error").Observe(float64(time.Since(startTime).Milliseconds()))
-		logger.Ctx(ctx).Warn("log metadata revision is invalid or outdated", zap.String("logName", logName))
-		return werr.ErrMetadataRevisionInvalid.WithCauseErrMsg(fmt.Sprintf("log metadata revision is invalid or outdated: %s", logName))
+	if current == nil || current.Revision != logMeta.Revision {
+		return logRevisionConflict(logName)
 	}
+	if err := current.CheckActive(logMeta.Metadata.GetLogId()); err != nil {
+		return err
+	}
+	if logMeta.Metadata.GetState() != proto.LogState_LOG_STATE_ACTIVE {
+		return werr.ErrLogHandleInvalidState
+	}
+	_, err = e.casLogMeta(ctx, logName, logMeta)
+	return err
+}
 
-	metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "update_log_meta", "success").Inc()
-	metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "update_log_meta", "success").Observe(float64(time.Since(startTime).Milliseconds()))
-	return nil
+func logRevisionConflict(logName string) error {
+	return werr.ErrMetadataRevisionInvalid.WithCauseErrMsg("log metadata revision is invalid or outdated: " + logName)
+}
+
+// casLogMeta returns the revision of this write, even if another client
+// changes the key before the caller can read it again.
+func (e *metadataProviderEtcd) casLogMeta(ctx context.Context, logName string, logMeta *LogMeta) (int64, error) {
+	key := e.keyBuilder.BuildLogKey(logName)
+	value, err := pb.Marshal(logMeta.Metadata)
+	if err != nil {
+		return 0, werr.ErrMetadataEncode.WithCauseErr(err)
+	}
+	resp, err := e.client.Txn(ctx).If(
+		clientv3.Compare(clientv3.ModRevision(key), "=", logMeta.Revision),
+	).Then(clientv3.OpPut(key, string(value))).Commit()
+	if err != nil {
+		return 0, werr.ErrMetadataWrite.WithCauseErr(err)
+	}
+	if !resp.Succeeded {
+		return 0, logRevisionConflict(logName)
+	}
+	return resp.Header.Revision, nil
 }
 
 // GetAllSkipRanges reads the record holding every log's declared skip ranges, with the revision it
@@ -762,35 +777,58 @@ func (e *metadataProviderEtcd) refreshSkipRangesInBackground(ctx context.Context
 	return true
 }
 
-func (e *metadataProviderEtcd) OpenLog(ctx context.Context, logName string) (*LogMeta, map[int64]*SegmentMeta, error) {
+// Read the log and segments at one revision. A delete and recreate between
+// separate reads would pair the old log ID with the replacement's segments.
+// A missing log or failed guard returns no snapshot.
+func (e *metadataProviderEtcd) readLogSnapshot(ctx context.Context, logName string, guard ...clientv3.Cmp) (*LogMeta, *etcdserverpb.RangeResponse, error) {
+	resp, err := e.client.Txn(ctx).If(guard...).Then(
+		clientv3.OpGet(e.keyBuilder.BuildLogKey(logName)),
+		clientv3.OpGet(e.keyBuilder.BuildSegmentInstanceKey(logName, ""), clientv3.WithPrefix()),
+	).Commit()
+	if err != nil {
+		return nil, nil, werr.ErrMetadataRead.WithCauseErr(err)
+	}
+	if !resp.Succeeded || len(resp.Responses[0].GetResponseRange().Kvs) == 0 {
+		return nil, nil, nil
+	}
+	kv := resp.Responses[0].GetResponseRange().Kvs[0]
+	m, err := decodeLogMeta(kv.Value, kv.ModRevision)
+	if err != nil {
+		return nil, nil, err
+	}
+	return m, resp.Responses[1].GetResponseRange(), nil
+}
+
+func (e *metadataProviderEtcd) OpenLog(ctx context.Context, logName string) (_ *LogMeta, _ map[int64]*SegmentMeta, err error) {
 	ctx, sp := otel.Tracer(CurrentScopeName).Start(ctx, "OpenLog")
 	defer sp.End()
-	startTime := time.Now()
-
-	ctx1, cancel := e.getContextWithTimeout(ctx)
+	start := time.Now()
+	defer func() {
+		status := "success"
+		if err != nil {
+			status = "error"
+		}
+		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "open_log", status).Inc()
+		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "open_log", status).Observe(float64(time.Since(start).Milliseconds()))
+	}()
+	ctx, cancel := e.getContextWithTimeout(ctx)
 	defer cancel()
-	// Get log meta for the path = logs/<logName>
-	logMeta, err := e.GetLogMeta(ctx1, logName)
-	sp.AddEvent("GetLogMeta", trace.WithAttributes(attribute.Int64("elapsedTime", time.Since(startTime).Milliseconds())))
+	parent, segments, err := e.readLogSnapshot(ctx, logName)
 	if err != nil {
-		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "open_log", "error").Inc()
-		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "open_log", "error").Observe(float64(time.Since(startTime).Milliseconds()))
 		return nil, nil, err
 	}
-
-	// Get segments meta with prefix = logs/<logName>/segments/<segmentId>
-	segmentMetaList, err := e.GetAllSegmentMetadata(ctx, logName)
-	sp.AddEvent("GetAllSegmentMetadata", trace.WithAttributes(attribute.Int64("elapsedTime", time.Since(startTime).Milliseconds())))
+	if parent == nil {
+		return nil, nil, logNotFound(logName)
+	}
+	if parent.Metadata.State != proto.LogState_LOG_STATE_ACTIVE {
+		return nil, nil, werr.ErrLogBeingDeleted
+	}
+	records, err := decodeSegments(segments)
 	if err != nil {
-		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "open_log", "error").Inc()
-		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "open_log", "error").Observe(float64(time.Since(startTime).Milliseconds()))
 		return nil, nil, err
 	}
-
-	logger.Ctx(ctx).Info("log opened successfully", zap.String("logName", logName), zap.Int64("logId", logMeta.Metadata.LogId))
-	metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "open_log", "success").Inc()
-	metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "open_log", "success").Observe(float64(time.Since(startTime).Milliseconds()))
-	return logMeta, segmentMetaList, nil
+	logger.Ctx(ctx).Info("log opened successfully", zap.String("logName", logName), zap.Int64("logId", parent.Metadata.LogId))
+	return parent, records, nil
 }
 
 func (e *metadataProviderEtcd) CheckExists(ctx context.Context, logName string) (bool, error) {
@@ -817,7 +855,7 @@ func (e *metadataProviderEtcd) CheckExists(ctx context.Context, logName string) 
 
 // ListParkedLogIds returns the log ids recorded in the parked (soft-deleted) log metadata.
 //
-// A soft delete copies LogMeta and every segment record under logs-deleted/<name>-<ts>/ before
+// A soft delete copies LogMeta and every segment record under logs-deleted/<name>-<revision>/ before
 // removing the active keys. Nothing else in the codebase reads that prefix, and ListLogs is
 // scoped to logs/, so parked logs are invisible to every enumeration — including the one that
 // drives object cleanup. Since ClearMeta deletes the prefix outright, the ids have to be
@@ -825,8 +863,8 @@ func (e *metadataProviderEtcd) CheckExists(ctx context.Context, logName string) 
 // (which did not clean object storage) become unreachable.
 //
 // Only the LogMeta keys are decoded. Their key has exactly one segment after the prefix
-// (logs-deleted/<name>-<ts>); the parked segment records sit one level deeper
-// (logs-deleted/<name>-<ts>/segments/<id>) and are skipped by that shape check rather than by
+// (logs-deleted/<name>-<revision>); the parked segment records sit one level deeper
+// (logs-deleted/<name>-<revision>/segments/<id>) and are skipped by that shape check rather than by
 // trusting protobuf to reject them.
 func (e *metadataProviderEtcd) ListParkedLogIds(ctx context.Context) ([]int64, error) {
 	ctx, sp := otel.Tracer(CurrentScopeName).Start(ctx, "ListParkedLogIds")
@@ -943,42 +981,51 @@ func extractLogNameWithKeyBuilder(keyBuilder *KeyBuilder, key string) (string, e
 	return parts[0], nil
 }
 
-func (e *metadataProviderEtcd) AcquireLogWriterLock(ctx context.Context, logName string) (*SessionLock, error) {
+func (e *metadataProviderEtcd) AcquireLogWriterLock(ctx context.Context, logName string, expectedLogID ...int64) (*SessionLock, error) {
 	ctx, sp := otel.Tracer(CurrentScopeName).Start(ctx, "AcquireLogWriterLock")
 	defer sp.End()
 	startTime := time.Now()
 
 	ctx1, cancel := e.getContextWithTimeout(ctx)
 	defer cancel()
+	if err := ctx1.Err(); err != nil {
+		return nil, err
+	}
 
-	// Check if lock already exists for this log using sync.Map
-	if existingLockValue, exists := e.logWriterLocks.Load(logName); exists {
-		existingLock := existingLockValue.(*SessionLock)
-		// Check if the lock is still valid
-		if existingLock.IsValid() {
-			// We can't directly check session status through mutex, so try lock
-			// If it fails with a lease-related error, we'll create a new one
-			err := existingLock.mutex.TryLock(ctx1)
-			if err == nil {
-				// Lock is still valid and can be acquired, return it
+	var logID int64
+	if len(expectedLogID) > 0 {
+		logID = expectedLogID[0]
+	}
+	if value, ok := e.logWriterLocks.Load(logName); ok {
+		existing := value.(*SessionLock)
+		if len(expectedLogID) > 0 && existing.logID != logID {
+			// A delayed opener must never retire the replacement's session.
+			current, err := e.readLogMeta(ctx1, logName)
+			if err != nil {
+				return nil, err
+			}
+			if current == nil {
+				return nil, werr.ErrLogBeingDeleted
+			}
+			if err := current.CheckActive(logID); err != nil {
+				return nil, err
+			}
+		} else if existing.IsValid() {
+			// Check ownership without recreating a lease key removed by deletion.
+			resp, err := e.client.Txn(ctx1).If(existing.owner).Commit()
+			if err != nil {
+				return nil, err
+			}
+			if resp.Succeeded {
 				metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "acquire_log_writer_lock", "success").Inc()
 				metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "acquire_log_writer_lock", "success").Observe(float64(time.Since(startTime).Milliseconds()))
-				return existingLock, nil
+				return existing, nil
 			}
-			// TryLock failed, mark as invalid and create new
-			existingLock.MarkInvalid()
 		}
-
-		// Lock is invalid, clean up and create new
-		logger.Ctx(ctx).Warn("Existing lock is invalid, creating new lock",
-			zap.String("logName", logName))
-
-		// Close the old session if it exists
-		if existingLock.session != nil {
-			_ = existingLock.session.Close()
+		if e.logWriterLocks.CompareAndDelete(logName, existing) {
+			existing.MarkInvalid()
+			_ = existing.session.Close()
 		}
-		// Remove from map
-		e.logWriterLocks.Delete(logName)
 	}
 
 	// Create a new session specifically for this lock with TTL
@@ -1005,18 +1052,23 @@ func (e *metadataProviderEtcd) AcquireLogWriterLock(ctx context.Context, logName
 
 	// Store the lock and session together in sync.Map
 	sessionLock := &SessionLock{
+		logID:   logID,
+		owner:   lock.IsOwner(),
 		mutex:   lock,
 		session: newSession,
 	}
 	sessionLock.valid.Store(true)
-	e.logWriterLocks.Store(logName, sessionLock)
+	if _, loaded := e.logWriterLocks.LoadOrStore(logName, sessionLock); loaded {
+		_ = newSession.Close()
+		return nil, werr.ErrLogWriterLockLost
+	}
 
 	metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "acquire_log_writer_lock", "success").Inc()
 	metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "acquire_log_writer_lock", "success").Observe(float64(time.Since(startTime).Milliseconds()))
 	return sessionLock, nil
 }
 
-func (e *metadataProviderEtcd) ReleaseLogWriterLock(ctx context.Context, logName string) error {
+func (e *metadataProviderEtcd) ReleaseLogWriterLock(ctx context.Context, logName string, owner ...*SessionLock) error {
 	ctx, sp := otel.Tracer(CurrentScopeName).Start(ctx, "ReleaseLogWriterLock")
 	defer sp.End()
 	startTime := time.Now()
@@ -1024,8 +1076,15 @@ func (e *metadataProviderEtcd) ReleaseLogWriterLock(ctx context.Context, logName
 	ctx1, cancel := e.getContextWithTimeout(ctx)
 	defer cancel()
 
-	// Load and delete atomically using sync.Map
-	lockValue, exists := e.logWriterLocks.LoadAndDelete(logName)
+	// A delayed Close or failed Open must not release a later writer's lease.
+	var lockValue any
+	var exists bool
+	if len(owner) != 0 {
+		lockValue = owner[0]
+		exists = e.logWriterLocks.CompareAndDelete(logName, lockValue)
+	} else {
+		lockValue, exists = e.logWriterLocks.LoadAndDelete(logName)
+	}
 	if !exists {
 		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "release_log_writer_lock", "success").Inc()
 		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "release_log_writer_lock", "success").Observe(float64(time.Since(startTime).Milliseconds()))
@@ -1033,6 +1092,7 @@ func (e *metadataProviderEtcd) ReleaseLogWriterLock(ctx context.Context, logName
 	}
 
 	sessionLock := lockValue.(*SessionLock)
+	sessionLock.MarkInvalid()
 
 	// First unlock the mutex
 	err := sessionLock.mutex.Unlock(ctx1)
@@ -1057,6 +1117,52 @@ func (e *metadataProviderEtcd) ReleaseLogWriterLock(ctx context.Context, logName
 	return nil
 }
 
+// Segment keys are scoped by name. Pin the active parent checked for this log ID
+// to the same transaction as the segment mutation. A concurrent truncation can
+// change the parent revision without changing ownership or the segment.
+func (e *metadataProviderEtcd) mutateSegment(ctx context.Context, logName string, logID int64,
+	guard clientv3.Cmp, mutation clientv3.Op, wrapTxnErr func(error) error,
+) (*clientv3.TxnResponse, error) {
+	ctx, cancel := e.getContextWithTimeout(ctx)
+	defer cancel()
+	logKey := e.keyBuilder.BuildLogKey(logName)
+	parent, err := e.readLogMeta(ctx, logName)
+	if err != nil {
+		return nil, err
+	}
+	for parent != nil {
+		if err := parent.CheckActive(logID); err != nil {
+			return nil, err
+		}
+		resp, err := e.client.Txn(ctx).If(
+			clientv3.Compare(clientv3.ModRevision(logKey), "=", parent.Revision), guard,
+		).Then(mutation).Else(clientv3.OpGet(logKey)).Commit()
+		if err != nil {
+			if wrapTxnErr != nil {
+				err = wrapTxnErr(err)
+			}
+			return nil, err
+		}
+		if resp.Succeeded {
+			return resp, nil
+		}
+		// With an unchanged parent only the segment guard could have failed.
+		// Let the caller classify that conflict. Otherwise revalidate the owner.
+		kvs := resp.Responses[0].GetResponseRange().Kvs
+		if len(kvs) == 0 {
+			break
+		}
+		if kvs[0].ModRevision == parent.Revision {
+			return resp, nil
+		}
+		parent, err = decodeLogMeta(kvs[0].Value, kvs[0].ModRevision)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return nil, werr.ErrMetadataKeyNotExists.WithCauseErrMsg("parent log no longer exists: " + logName)
+}
+
 func (e *metadataProviderEtcd) StoreSegmentMetadata(ctx context.Context, logName string, logId int64, segmentMeta *SegmentMeta) error {
 	ctx, sp := otel.Tracer(CurrentScopeName).Start(ctx, "StoreSegmentMetadata")
 	defer sp.End()
@@ -1069,42 +1175,22 @@ func (e *metadataProviderEtcd) StoreSegmentMetadata(ctx context.Context, logName
 		logger.Ctx(ctx).Warn("marshal segment metadata failed", zap.Error(err))
 		return werr.ErrMetadataEncode.WithCauseErr(err)
 	}
-	ctx1, cancel := e.getContextWithTimeout(ctx)
-	defer cancel()
-	// Start a transaction
-	txn := e.client.Txn(ctx1)
-
-	// Create segmentKey if it does not already exist AND the parent log still exists.
-	txnResp, err := txn.If(
-		// Ensure the parent log key exists (resurrection guard).
-		clientv3.Compare(clientv3.CreateRevision(e.keyBuilder.BuildLogKey(logName)), "!=", 0),
-		// Ensure segmentKey does not exist.
+	txnResp, err := e.mutateSegment(
+		ctx, logName, logId,
 		clientv3.Compare(clientv3.CreateRevision(segmentKey), "=", 0),
-	).Then(
-		// Create segmentKey with segmentMetadata
 		clientv3.OpPut(segmentKey, string(segmentMetadata)),
-	).Commit()
+		werr.ErrMetadataCreateSegment.WithCauseErr,
+	)
 	if err != nil {
 		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "store_segment_metadata", "error").Inc()
 		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "store_segment_metadata", "error").Observe(float64(time.Since(startTime).Milliseconds()))
 		logger.Ctx(ctx).Warn("store segment metadata transaction failed", zap.Error(err))
-		return werr.ErrMetadataCreateSegment.WithCauseErr(err)
+		return err
 	}
 
 	if !txnResp.Succeeded {
 		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "store_segment_metadata", "error").Inc()
 		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "store_segment_metadata", "error").Observe(float64(time.Since(startTime).Milliseconds()))
-		// The txn guards two conditions: the parent log exists AND the segment does not
-		// exist yet. Disambiguate (cheap read on this rare error path) so the returned
-		// error is accurate — the resurrection guard rejects writes whose parent log was
-		// deleted, which is NOT "segment already exists".
-		if logResp, getErr := e.client.Get(ctx1, e.keyBuilder.BuildLogKey(logName)); getErr == nil && len(logResp.Kvs) == 0 {
-			logger.Ctx(ctx).Warn("reject segment store: parent log no longer exists",
-				zap.String("logName", logName), zap.Int64("segmentId", segmentMeta.Metadata.GetSegNo()))
-			return werr.ErrMetadataKeyNotExists.WithCauseErrMsg(
-				fmt.Sprintf("parent log no longer exists for logName:%s segmentId:%d", logName, segmentMeta.Metadata.GetSegNo()),
-			)
-		}
 		logger.Ctx(ctx).Warn("segment metadata already exists", zap.String("logName", logName), zap.Int64("segmentId", segmentMeta.Metadata.GetSegNo()))
 		return werr.ErrMetadataSegmentAlreadyExists.WithCauseErrMsg(
 			fmt.Sprintf("segment metadata already exists for logName:%s segmentId:%d", logName, segmentMeta.Metadata.GetSegNo()),
@@ -1132,19 +1218,12 @@ func (e *metadataProviderEtcd) UpdateSegmentMetadata(ctx context.Context, logNam
 		logger.Ctx(ctx).Warn("marshal segment metadata failed", zap.Error(err))
 		return werr.ErrMetadataEncode.WithCauseErr(err)
 	}
-	ctx1, cancel := e.getContextWithTimeout(ctx)
-	defer cancel()
-	// Start a transaction
-	txn := e.client.Txn(ctx1)
-
-	// Update segmentKey if it exists
-	txnResp, err := txn.If(
-		// Ensure segmentKey exists
+	txnResp, err := e.mutateSegment(
+		ctx, logName, logId,
 		clientv3.Compare(clientv3.ModRevision(segmentKey), "=", segmentMeta.Revision),
-	).Then(
-		// Update segmentKey with segmentMetadata
 		clientv3.OpPut(segmentKey, string(segmentMetadata)),
-	).Commit()
+		nil,
+	)
 	if err != nil {
 		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "update_segment_metadata", "error").Inc()
 		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "update_segment_metadata", "error").Observe(float64(time.Since(startTime).Milliseconds()))
@@ -1225,33 +1304,27 @@ func (e *metadataProviderEtcd) GetAllSegmentMetadata(ctx context.Context, logNam
 		return nil, getErr
 	}
 
-	segmentMetaMap := make(map[int64]*SegmentMeta)
-	if len(getResp.Kvs) == 0 {
-		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "get_all_segment_metadata", "success").Inc()
-		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "get_all_segment_metadata", "success").Observe(float64(time.Since(startTime).Milliseconds()))
-		return segmentMetaMap, nil
+	records, err := decodeSegments((*etcdserverpb.RangeResponse)(getResp))
+	status := "success"
+	if err != nil {
+		status = "error"
+		logger.Ctx(ctx).Warn("unmarshal segment metadata failed", zap.Error(err))
 	}
+	metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "get_all_segment_metadata", status).Inc()
+	metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "get_all_segment_metadata", status).Observe(float64(time.Since(startTime).Milliseconds()))
+	return records, err
+}
 
-	segIds := make([]int64, 0)
-	for _, kv := range getResp.Kvs {
+func decodeSegments(segments *etcdserverpb.RangeResponse) (map[int64]*SegmentMeta, error) {
+	records := make(map[int64]*SegmentMeta, len(segments.Kvs))
+	for _, kv := range segments.Kvs {
 		metadata := &proto.SegmentMetadata{}
 		if err := pb.Unmarshal(kv.Value, metadata); err != nil {
-			metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "get_all_segment_metadata", "error").Inc()
-			metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "get_all_segment_metadata", "error").Observe(float64(time.Since(startTime).Milliseconds()))
-			logger.Ctx(ctx).Warn("unmarshal segment metadata failed", zap.Error(err))
 			return nil, werr.ErrMetadataDecode.WithCauseErr(err)
 		}
-		segmentMeta := &SegmentMeta{
-			Metadata: metadata,
-			Revision: kv.ModRevision,
-		}
-		segmentMetaMap[metadata.SegNo] = segmentMeta
-		segIds = append(segIds, metadata.SegNo)
+		records[metadata.SegNo] = &SegmentMeta{Metadata: metadata, Revision: kv.ModRevision}
 	}
-	logger.Ctx(ctx).Debug("GetAllSegmentMetadata", zap.String("logName", logName), zap.Int("segmentCount", len(segmentMetaMap)), zap.Int64s("segmentIds", segIds))
-	metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "get_all_segment_metadata", "success").Inc()
-	metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "get_all_segment_metadata", "success").Observe(float64(time.Since(startTime).Milliseconds()))
-	return segmentMetaMap, nil
+	return records, nil
 }
 
 func (e *metadataProviderEtcd) CheckSegmentExists(ctx context.Context, logName string, segmentId int64) (bool, error) {
@@ -1283,24 +1356,22 @@ func (e *metadataProviderEtcd) DeleteSegmentMetadata(ctx context.Context, logNam
 	startTime := time.Now()
 
 	segmentKey := e.keyBuilder.BuildSegmentInstanceKey(logName, fmt.Sprintf("%d", segmentId))
-	ctx1, cancel := e.getContextWithTimeout(ctx)
-	defer cancel()
-	// Start a transaction
-	txn := e.client.Txn(ctx1)
-
-	// Delete the segment metadata if it exists
-	txnResp, err := txn.If(
-		// Ensure the segment exists
+	txnResp, err := e.mutateSegment(
+		ctx, logName, logId,
 		clientv3.Compare(clientv3.CreateRevision(segmentKey), ">", 0),
-	).Then(
-		// Delete the segment metadata
 		clientv3.OpDelete(segmentKey),
-	).Commit()
+		werr.ErrMetadataWrite.WithCauseErr,
+	)
 	if err != nil {
 		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "delete_segment_metadata", "error").Inc()
 		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "delete_segment_metadata", "error").Observe(float64(time.Since(startTime).Milliseconds()))
 		logger.Ctx(ctx).Warn("delete segment metadata transaction failed", zap.Error(err))
-		return werr.ErrMetadataWrite.WithCauseErr(err)
+		// Cleanup treats an already-removed segment as success, including when
+		// its parent has been removed too.
+		if werr.ErrMetadataKeyNotExists.Is(err) {
+			return werr.ErrSegmentNotFound.WithCauseErr(err)
+		}
+		return err
 	}
 
 	if !txnResp.Succeeded {
@@ -2484,90 +2555,121 @@ func (e *metadataProviderEtcd) GetConditionWriteResult(ctx context.Context) (boo
 	return result, nil
 }
 
-func (e *metadataProviderEtcd) DeleteLogMetadata(ctx context.Context, logName string, force bool) error {
-	ctx, sp := otel.Tracer(CurrentScopeName).Start(ctx, "DeleteLogMetadata")
+// BeginDeleteLog binds this attempt to the first log ID it observes. Retries
+// after an ordinary metadata update share the initial request deadline.
+func (e *metadataProviderEtcd) BeginDeleteLog(ctx context.Context, logName string) (*LogMeta, error) {
+	ctx, sp := otel.Tracer(CurrentScopeName).Start(ctx, "BeginDeleteLog")
 	defer sp.End()
-	startTime := time.Now()
-
-	ctx1, cancel := e.getContextWithTimeout(ctx)
+	ctx, cancel := e.getContextWithTimeout(ctx)
 	defer cancel()
-
-	// Read the active log key RAW so we can distinguish "absent" (idempotent no-op)
-	// from a genuine read error, and capture ModRevision + logId for CAS/scoping.
-	// The ModRevision compare below is what makes this safe against a concurrent
-	// delete, or a delete and recreate of the same name, in this process or another.
-	logResp, err := e.client.Get(ctx1, e.keyBuilder.BuildLogKey(logName))
-	if err != nil {
-		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "delete_log_metadata", "error").Inc()
-		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "delete_log_metadata", "error").Observe(float64(time.Since(startTime).Milliseconds()))
-		return werr.ErrMetadataRead.WithCauseErr(err)
+	target, err := e.readLogMeta(ctx, logName)
+	if err != nil || target == nil {
+		return nil, err
 	}
-	if len(logResp.Kvs) == 0 {
-		// already deleted/freed — idempotent no-op, counts as success
-		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "delete_log_metadata", "success").Inc()
-		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "delete_log_metadata", "success").Observe(float64(time.Since(startTime).Milliseconds()))
-		return nil
-	}
-	rev := logResp.Kvs[0].ModRevision
-	logMetaValue := logResp.Kvs[0].Value
-	logMeta := &proto.LogMeta{}
-	if err := pb.Unmarshal(logMetaValue, logMeta); err != nil {
-		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "delete_log_metadata", "error").Inc()
-		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "delete_log_metadata", "error").Observe(float64(time.Since(startTime).Milliseconds()))
-		return werr.ErrMetadataDecode.WithCauseErr(err)
-	}
-	logId := logMeta.LogId
-
-	if !force {
-		// force=false: two-phase approach to stay under etcd's --max-txn-ops limit.
-		//
-		// Phase 1 — park (idempotent plain puts, no CAS, batched to ≤maxTxnOps per txn).
-		// We park everything BEFORE the delete so we never delete-without-parking even
-		// if the process crashes between the two phases.
-		//
-		// Phase 2 — atomic delete with CAS (constant 5 ops, unchanged).
-		// If the CAS misses (log was concurrently recreated), we return nil and leave
-		// harmless orphan parked copies under logs-deleted/<name>-<ts>/ — acceptable.
-		if err := e.parkLogInBatches(ctx1, logName, logMetaValue); err != nil {
-			metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "delete_log_metadata", "error").Inc()
-			metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "delete_log_metadata", "error").Observe(float64(time.Since(startTime).Milliseconds()))
-			return err
+	id := target.Metadata.LogId
+	for {
+		switch target.Metadata.State {
+		case proto.LogState_LOG_STATE_DELETING:
+			return target, nil
+		case proto.LogState_LOG_STATE_ACTIVE:
+			target.Metadata.State = proto.LogState_LOG_STATE_DELETING
+		default:
+			return nil, werr.ErrLogHandleInvalidState
 		}
-
-		// Phase 2: constant-size atomic delete guarded by ModRevision CAS.
-		if err := e.casDeleteActiveSubtree(ctx1, logName, rev, e.buildActiveSubtreeDeleteOps(logName, logId)); err != nil {
-			metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "delete_log_metadata", "error").Inc()
-			metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "delete_log_metadata", "error").Observe(float64(time.Since(startTime).Milliseconds()))
-			return err
+		rev, err := e.casLogMeta(ctx, logName, target)
+		if err == nil {
+			target.Revision = rev
+			return target, nil
 		}
-		logger.Ctx(ctx).Info("Deleted log metadata",
-			zap.String("logName", logName),
-			zap.Int64("logId", logId),
-			zap.Bool("force", false),
-			zap.Int64("truncatedSegmentId", logMeta.TruncatedSegmentId),
-			zap.Int64("truncatedEntryId", logMeta.TruncatedEntryId))
-		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "delete_log_metadata", "success").Inc()
-		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "delete_log_metadata", "success").Observe(float64(time.Since(startTime).Milliseconds()))
-		return nil
+		if !werr.ErrMetadataRevisionInvalid.Is(err) {
+			return nil, err
+		}
+		target, err = e.readLogMeta(ctx, logName)
+		if err != nil || target == nil || target.Metadata.LogId != id {
+			return nil, err
+		}
 	}
+}
 
-	// force=true: single transaction — only 5 constant delete ops, no park puts, safe regardless of segment count.
-	// CAS on the log key's ModRevision: if the name was deleted+recreated between
-	// our read and now, the revision differs and we must NOT clobber the new log.
-	if err := e.casDeleteActiveSubtree(ctx1, logName, rev, e.buildActiveSubtreeDeleteOps(logName, logId)); err != nil {
-		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "delete_log_metadata", "error").Inc()
-		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "delete_log_metadata", "error").Observe(float64(time.Since(startTime).Milliseconds()))
+// DeleteLogMetadata is the metadata-only entry point. Clients that also
+// remove data keep the BeginDeleteLog snapshot throughout physical cleanup.
+func (e *metadataProviderEtcd) DeleteLogMetadata(ctx context.Context, logName string, force bool) error {
+	target, err := e.BeginDeleteLog(ctx, logName)
+	if err != nil || target == nil {
 		return err
 	}
-	logger.Ctx(ctx).Info("Deleted log metadata",
-		zap.String("logName", logName),
-		zap.Int64("logId", logId),
-		zap.Bool("force", true),
-		zap.Int64("truncatedSegmentId", logMeta.TruncatedSegmentId),
-		zap.Int64("truncatedEntryId", logMeta.TruncatedEntryId))
-	metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "delete_log_metadata", "success").Inc()
-	metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "delete_log_metadata", "success").Observe(float64(time.Since(startTime).Milliseconds()))
-	return nil
+	_, err = e.finishDeleteLog(ctx, logName, target, force)
+	return err
+}
+
+func (e *metadataProviderEtcd) FinishDeleteLog(ctx context.Context, logName string, target *LogMeta) (bool, error) {
+	return e.finishDeleteLog(ctx, logName, target, false)
+}
+
+func (e *metadataProviderEtcd) finishDeleteLog(ctx context.Context, logName string, target *LogMeta, force bool) (deleted bool, err error) {
+	ctx, sp := otel.Tracer(CurrentScopeName).Start(ctx, "DeleteLogMetadata")
+	defer sp.End()
+	start := time.Now()
+	defer func() {
+		status := "success"
+		if err != nil {
+			status = "error"
+		}
+		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "delete_log_metadata", status).Inc()
+		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "delete_log_metadata", status).Observe(float64(time.Since(start).Milliseconds()))
+	}()
+	if target == nil || target.Revision <= 0 || target.Metadata.GetState() != proto.LogState_LOG_STATE_DELETING {
+		return false, werr.ErrLogHandleInvalidState
+	}
+	ctx, cancel := e.getContextWithTimeout(ctx)
+	defer cancel()
+	kb := e.keyBuilder
+	logID := target.Metadata.LogId
+	guard := clientv3.Compare(clientv3.ModRevision(kb.BuildLogKey(logName)), "=", target.Revision)
+	ops := e.buildActiveSubtreeDeleteOps(logName, logID)
+	if !force {
+		current, segments, err := e.readLogSnapshot(ctx, logName, guard)
+		if err != nil {
+			return false, err
+		}
+		if current == nil {
+			return false, e.deleteConflict(ctx, logName, logID)
+		}
+		if current.Metadata.LogId != logID || current.Metadata.State != proto.LogState_LOG_STATE_DELETING {
+			return false, werr.ErrMetadataRevisionInvalid
+		}
+		// The marking revision is unique and stable across retries. Reuse the
+		// same archive keys even after interruption between batches.
+		parked, err := e.parkSegments(ctx, logName, target, segments)
+		if err != nil || !parked {
+			return false, err
+		}
+		current.Metadata.State = proto.LogState_LOG_STATE_DELETED
+		value, err := pb.Marshal(current.Metadata)
+		if err != nil {
+			return false, werr.ErrMetadataEncode.WithCauseErr(err)
+		}
+		ops = append(ops, clientv3.OpPut(kb.BuildLogDeletedKey(logName, target.Revision), string(value)))
+	}
+	result, err := e.client.Txn(ctx).If(guard).Then(ops...).Commit()
+	if err != nil {
+		return false, werr.ErrMetadataDelete.WithCauseErr(err)
+	}
+	if !result.Succeeded {
+		return false, e.deleteConflict(ctx, logName, logID)
+	}
+	logger.Ctx(ctx).Info("Deleted log metadata", zap.String("logName", logName), zap.Int64("logId", logID), zap.Bool("force", force))
+	return true, nil
+}
+
+// A competing finisher may have freed the name. The same log at a different
+// revision still needs cleanup and must never be reported as deleted.
+func (e *metadataProviderEtcd) deleteConflict(ctx context.Context, logName string, logID int64) error {
+	current, err := e.readLogMeta(ctx, logName)
+	if err != nil || current == nil || current.Metadata.LogId != logID {
+		return err
+	}
+	return werr.ErrMetadataRevisionInvalid
 }
 
 // buildActiveSubtreeDeleteOps returns the scoped, sibling-safe delete ops for a log's active subtree.
@@ -2576,6 +2678,8 @@ func (e *metadataProviderEtcd) buildActiveSubtreeDeleteOps(logName string, logId
 	return []clientv3.Op{
 		clientv3.OpDelete(kb.BuildLogKey(logName)),
 		clientv3.OpDelete(kb.BuildLogLockKey(logName)),
+		// concurrency.Mutex stores the actual holder under lock/<lease>.
+		clientv3.OpDelete(kb.BuildLogLockKey(logName)+"/", clientv3.WithPrefix()),
 		clientv3.OpDelete(kb.BuildSegmentInstanceKey(logName, ""), clientv3.WithPrefix()),
 		clientv3.OpDelete(kb.BuildLogAllReaderTempInfosKey(logId), clientv3.WithPrefix()),
 		clientv3.OpDelete(kb.BuildLogCleanupStatusPrefix(logId), clientv3.WithPrefix()),
@@ -2583,67 +2687,31 @@ func (e *metadataProviderEtcd) buildActiveSubtreeDeleteOps(logName string, logId
 	}
 }
 
-// casDeleteActiveSubtree runs the ModRevision-guarded delete txn; a CAS miss is treated as already-deleted (nil).
-func (e *metadataProviderEtcd) casDeleteActiveSubtree(ctx context.Context, logName string, rev int64, ops []clientv3.Op) error {
-	txnResp, err := e.client.Txn(ctx).If(
-		clientv3.Compare(clientv3.ModRevision(e.keyBuilder.BuildLogKey(logName)), "=", rev),
-	).Then(ops...).Commit()
-	if err != nil {
-		logger.Ctx(ctx).Warn("delete log metadata txn failed", zap.String("logName", logName), zap.Error(err))
-		return werr.ErrMetadataDelete.WithCauseErr(err)
-	}
-	if !txnResp.Succeeded {
-		logger.Ctx(ctx).Info("delete log metadata CAS miss; treating as already-deleted", zap.String("logName", logName))
-	}
-	return nil
-}
-
-// parkLogInBatches copies LogMeta + all segment records to logs-deleted/<name>-<ts>/
-// using plain (no-CAS) transactions capped at maxTxnOps ops each. This keeps every
-// batch well under etcd's default --max-txn-ops=128 limit regardless of segment count.
-func (e *metadataProviderEtcd) parkLogInBatches(ctx context.Context, logName string, logMetaValue []byte) error {
+// Every batch checks the same marking revision as the final transaction.
+// A concurrent finisher may remove the log between any two batches.
+func (e *metadataProviderEtcd) parkSegments(ctx context.Context, logName string, target *LogMeta, segments *etcdserverpb.RangeResponse) (bool, error) {
 	kb := e.keyBuilder
-	// Use nanosecond granularity so that two soft-deletes of the same name within
-	// the same second produce distinct parked keys rather than overwriting each other.
-	ts := time.Now().UnixNano()
-
-	// Read all segment kvs raw.
-	//
-	// A segment stored between this read and the delete below is deleted without
-	// a parked copy. No lock here closes that window and none ever did: another
-	// client process parks and deletes without consulting this one. What is lost
-	// is one archived copy of a segment created while its own log was being
-	// deleted; the delete itself stays atomic and CAS-guarded.
-	segResp, err := e.client.Get(ctx, kb.BuildSegmentInstanceKey(logName, ""), clientv3.WithPrefix())
-	if err != nil {
-		return werr.ErrMetadataRead.WithCauseErr(err)
-	}
-
-	// Build the full list of park puts: 1 LogMeta put + N segment puts.
-	allPuts := make([]clientv3.Op, 0, 1+len(segResp.Kvs))
-	allPuts = append(allPuts, clientv3.OpPut(kb.BuildLogDeletedKey(logName, ts), string(logMetaValue)))
-	for _, kv := range segResp.Kvs {
-		segId, perr := segmentIdFromKey(string(kv.Key))
-		if perr != nil {
-			logger.Ctx(ctx).Warn("skipping unparseable segment key while parking deleted log",
-				zap.String("key", string(kv.Key)), zap.Error(perr))
-			continue
+	guard := clientv3.Compare(clientv3.ModRevision(kb.BuildLogKey(logName)), "=", target.Revision)
+	for i := 0; i < len(segments.Kvs); i += maxTxnOps {
+		batch := segments.Kvs[i:min(i+maxTxnOps, len(segments.Kvs))]
+		puts := make([]clientv3.Op, 0, len(batch))
+		for _, kv := range batch {
+			id, err := segmentIdFromKey(string(kv.Key))
+			if err != nil {
+				return false, werr.ErrMetadataDecode.WithCauseErr(err)
+			}
+			key := kb.BuildLogDeletedSegmentKey(logName, target.Revision, id)
+			puts = append(puts, clientv3.OpPut(key, string(kv.Value)))
 		}
-		allPuts = append(allPuts, clientv3.OpPut(kb.BuildLogDeletedSegmentKey(logName, ts, segId), string(kv.Value)))
-	}
-
-	// Commit in chunks of at most maxTxnOps (plain puts, no If — always succeeds).
-	for i := 0; i < len(allPuts); i += maxTxnOps {
-		end := i + maxTxnOps
-		if end > len(allPuts) {
-			end = len(allPuts)
+		resp, err := e.client.Txn(ctx).If(guard).Then(puts...).Commit()
+		if err != nil {
+			return false, werr.ErrMetadataWrite.WithCauseErr(err)
 		}
-		chunk := allPuts[i:end]
-		if _, txnErr := e.client.Txn(ctx).Then(chunk...).Commit(); txnErr != nil {
-			return werr.ErrMetadataWrite.WithCauseErr(txnErr)
+		if !resp.Succeeded {
+			return false, e.deleteConflict(ctx, logName, target.Metadata.LogId)
 		}
 	}
-	return nil
+	return true, nil
 }
 
 // segmentIdFromKey extracts the trailing numeric segment id from a .../segments/<id> key.

@@ -107,6 +107,53 @@ func TestNewLogHandle_SeedsSegmentFrontierMetrics(t *testing.T) {
 	assert.Equal(t, float64(30), testutil.ToFloat64(metrics.WpClientCompactionFrontierEntry.WithLabelValues(logNs, logIdStr)))
 }
 
+func TestLogHandleRejectsDeletedOrReplacedLog(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		parent  *meta.LogMeta
+		readErr error
+		want    error
+	}{
+		{"deleting", &meta.LogMeta{Metadata: &proto.LogMeta{LogId: 1, State: proto.LogState_LOG_STATE_DELETING}}, nil, werr.ErrLogBeingDeleted},
+		{"deleted", &meta.LogMeta{Metadata: &proto.LogMeta{LogId: 1, State: proto.LogState_LOG_STATE_DELETED}}, nil, werr.ErrLogBeingDeleted},
+		{"missing", nil, werr.ErrMetadataRead.WithCauseErr(werr.ErrMetadataKeyNotExists), werr.ErrLogBeingDeleted},
+		{"recreated", &meta.LogMeta{Metadata: &proto.LogMeta{LogId: 2}}, nil, werr.ErrSegmentFenced},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			h, md := createMockLogHandle(t)
+			md.EXPECT().GetLogMeta(mock.Anything, h.Name).Return(tc.parent, tc.readErr)
+			// No lock, fencing, reader registration or truncation may reach the new log.
+			writer, err := h.OpenLogWriter(ctx)
+			require.ErrorIs(t, err, tc.want)
+			require.Nil(t, writer)
+			reader, err := h.OpenLogReader(ctx, &LogMessageId{}, "")
+			require.ErrorIs(t, err, tc.want)
+			require.Nil(t, reader)
+			require.ErrorIs(t, h.Truncate(ctx, &LogMessageId{SegmentId: 3, EntryId: 17}), tc.want)
+			require.ErrorIs(t, h.CheckAndSetSegmentTruncatedIfNeed(ctx), tc.want)
+		})
+	}
+}
+
+func TestOpenLogWriterRechecksLogAfterFencing(t *testing.T) {
+	h, md := createMockLogHandle(t)
+	h.cfg.Woodpecker.Storage.Type = "minio"
+	h.cfg.Woodpecker.Logstore.FencePolicy.ConditionWrite = "disable"
+	md.EXPECT().GetLogMeta(mock.Anything, h.Name).Return(&meta.LogMeta{Metadata: &proto.LogMeta{LogId: h.Id}}, nil).Once()
+	session := meta.NewSessionLockForTest(nil)
+	md.EXPECT().AcquireLogWriterLock(mock.Anything, h.Name, h.Id).Return(session, nil).Once()
+	md.EXPECT().GetAllSegmentMetadata(mock.Anything, h.Name).Return(nil, nil).Once()
+	md.EXPECT().GetLogMeta(mock.Anything, h.Name).Return(&meta.LogMeta{
+		Metadata: &proto.LogMeta{LogId: h.Id, State: proto.LogState_LOG_STATE_DELETING},
+	}, nil).Once()
+	md.EXPECT().ReleaseLogWriterLock(mock.Anything, h.Name, session).Return(nil).Once()
+
+	writer, err := h.OpenLogWriter(context.Background())
+	require.Nil(t, writer)
+	require.ErrorIs(t, err, werr.ErrLogBeingDeleted)
+}
+
 func TestOpenLogReader_ReaderResourceLeak(t *testing.T) {
 	logHandle, mockMeta := createMockLogHandle(t)
 	ctx := context.Background()
@@ -117,6 +164,7 @@ func TestOpenLogReader_ReaderResourceLeak(t *testing.T) {
 	// Mock GetTruncatedRecordId
 	mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
 		Metadata: &proto.LogMeta{
+			LogId:              1,
 			TruncatedSegmentId: -1,
 			TruncatedEntryId:   -1,
 		},
@@ -1217,6 +1265,9 @@ func createMockLogHandleWithConfig(t *testing.T, storageType string, conditionWr
 
 	segments := map[int64]*meta.SegmentMeta{}
 	logHandle := NewLogHandle("test-log", 1, segments, mockMeta, nil, cfg, nil, nil).(*logHandleImpl)
+	mockMeta.EXPECT().GetLogMeta(mock.Anything, logHandle.Name).Return(&meta.LogMeta{
+		Metadata: &proto.LogMeta{LogId: logHandle.Id},
+	}, nil)
 
 	return logHandle, mockMeta
 }
@@ -1229,7 +1280,7 @@ func TestOpenLogWriter_MinioWithConditionWriteDisabled(t *testing.T) {
 
 	// Mock successful lock acquisition
 	mockSessionLock := meta.NewSessionLockForTest(&concurrency.Session{})
-	mockMeta.EXPECT().AcquireLogWriterLock(mock.Anything, "test-log").Return(mockSessionLock, nil)
+	mockMeta.EXPECT().AcquireLogWriterLock(mock.Anything, "test-log", int64(1)).Return(mockSessionLock, nil)
 
 	// Mock successful fencing (no active segments)
 	mockMeta.EXPECT().GetAllSegmentMetadata(mock.Anything, "test-log").Return(map[int64]*meta.SegmentMeta{}, nil)
@@ -1247,7 +1298,7 @@ func TestOpenLogWriter_MinioWithConditionWriteDisabled(t *testing.T) {
 	assert.True(t, ok, "Expected logWriterImpl (with distributed locks)")
 
 	// Mock lock release for cleanup
-	mockMeta.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log").Return(nil)
+	mockMeta.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log", mockSessionLock).Return(nil)
 
 	// Clean up: close writer to avoid resource leaks
 	if writer != nil {
@@ -1264,7 +1315,7 @@ func TestOpenLogWriter_MinioWithConditionWriteDisabled_LockFailure(t *testing.T)
 	ctx := context.Background()
 
 	// Mock failed lock acquisition
-	mockMeta.EXPECT().AcquireLogWriterLock(mock.Anything, "test-log").Return(nil, errors.New("lock acquisition failed"))
+	mockMeta.EXPECT().AcquireLogWriterLock(mock.Anything, "test-log", int64(1)).Return(nil, errors.New("lock acquisition failed"))
 
 	// Call OpenLogWriter
 	writer, err := logHandle.OpenLogWriter(ctx)
@@ -1285,13 +1336,13 @@ func TestOpenLogWriter_MinioWithConditionWriteDisabled_FenceFailure(t *testing.T
 
 	// Mock successful lock acquisition
 	mockSessionLock := meta.NewSessionLockForTest(&concurrency.Session{})
-	mockMeta.EXPECT().AcquireLogWriterLock(mock.Anything, "test-log").Return(mockSessionLock, nil)
+	mockMeta.EXPECT().AcquireLogWriterLock(mock.Anything, "test-log", int64(1)).Return(mockSessionLock, nil)
 
 	// Mock fencing failure
 	mockMeta.EXPECT().GetAllSegmentMetadata(mock.Anything, "test-log").Return(nil, errors.New("fence error"))
 
 	// Mock lock release after fence failure
-	mockMeta.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log").Return(nil)
+	mockMeta.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log", mockSessionLock).Return(nil)
 
 	// Call OpenLogWriter
 	writer, err := logHandle.OpenLogWriter(ctx)
@@ -1401,7 +1452,7 @@ func TestOpenLogWriter_DefaultStorageType(t *testing.T) {
 
 	// Mock successful lock acquisition
 	mockSessionLock := meta.NewSessionLockForTest(&concurrency.Session{})
-	mockMeta.EXPECT().AcquireLogWriterLock(mock.Anything, "test-log").Return(mockSessionLock, nil)
+	mockMeta.EXPECT().AcquireLogWriterLock(mock.Anything, "test-log", int64(1)).Return(mockSessionLock, nil)
 
 	// Mock successful fencing (no active segments)
 	mockMeta.EXPECT().GetAllSegmentMetadata(mock.Anything, "test-log").Return(map[int64]*meta.SegmentMeta{}, nil)
@@ -1418,7 +1469,7 @@ func TestOpenLogWriter_DefaultStorageType(t *testing.T) {
 	assert.True(t, ok, "Expected logWriterImpl (with distributed locks)")
 
 	// Mock lock release for cleanup
-	mockMeta.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log").Return(nil)
+	mockMeta.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log", mockSessionLock).Return(nil)
 
 	// Clean up: close writer to avoid resource leaks
 	if writer != nil {
@@ -1457,7 +1508,7 @@ func TestOpenLogWriter_MinioWithConditionWriteDisabled_ActiveSegments(t *testing
 
 	// Mock successful lock acquisition
 	mockSessionLock := meta.NewSessionLockForTest(&concurrency.Session{})
-	mockMeta.EXPECT().AcquireLogWriterLock(mock.Anything, "test-log").Return(mockSessionLock, nil)
+	mockMeta.EXPECT().AcquireLogWriterLock(mock.Anything, "test-log", int64(1)).Return(mockSessionLock, nil)
 
 	// Mock segments with active segment
 	segments := map[int64]*meta.SegmentMeta{
@@ -1488,7 +1539,7 @@ func TestOpenLogWriter_MinioWithConditionWriteDisabled_ActiveSegments(t *testing
 	mockSegment1.EXPECT().ForceCompleteAndClose(mock.Anything).Return(nil).Maybe()
 
 	// Mock lock release for cleanup
-	mockMeta.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log").Return(nil)
+	mockMeta.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log", mockSessionLock).Return(nil)
 
 	// Clean up: close writer to avoid resource leaks
 	if writer != nil {
@@ -1518,6 +1569,7 @@ func TestLogHandle_GetTruncatedRecordId(t *testing.T) {
 
 		mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
 			Metadata: &proto.LogMeta{
+				LogId:              1,
 				TruncatedSegmentId: 5,
 				TruncatedEntryId:   10,
 			},
@@ -1548,6 +1600,7 @@ func TestLogHandle_GetTruncatedRecordId(t *testing.T) {
 
 		mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
 			Metadata: &proto.LogMeta{
+				LogId:              1,
 				TruncatedSegmentId: -1,
 				TruncatedEntryId:   -1,
 			},
@@ -1570,6 +1623,7 @@ func TestLogHandle_Truncate(t *testing.T) {
 
 		mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
 			Metadata: &proto.LogMeta{
+				LogId:              1,
 				TruncatedSegmentId: 0,
 				TruncatedEntryId:   0,
 			},
@@ -1607,6 +1661,7 @@ func TestLogHandle_Truncate(t *testing.T) {
 
 		mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
 			Metadata: &proto.LogMeta{
+				LogId:              1,
 				TruncatedSegmentId: 10,
 				TruncatedEntryId:   50,
 			},
@@ -1624,6 +1679,7 @@ func TestLogHandle_Truncate(t *testing.T) {
 
 		mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
 			Metadata: &proto.LogMeta{
+				LogId:              1,
 				TruncatedSegmentId: 0,
 				TruncatedEntryId:   0,
 			},
@@ -1643,6 +1699,7 @@ func TestLogHandle_Truncate(t *testing.T) {
 
 		mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
 			Metadata: &proto.LogMeta{
+				LogId:              1,
 				TruncatedSegmentId: 0,
 				TruncatedEntryId:   0,
 			},
@@ -1669,6 +1726,7 @@ func TestLogHandle_Truncate(t *testing.T) {
 
 		mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
 			Metadata: &proto.LogMeta{
+				LogId:              1,
 				TruncatedSegmentId: 0,
 				TruncatedEntryId:   0,
 			},
@@ -1709,6 +1767,7 @@ func TestLogHandle_CheckAndSetSegmentTruncatedIfNeed(t *testing.T) {
 
 		mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
 			Metadata: &proto.LogMeta{
+				LogId:              1,
 				TruncatedSegmentId: 0,
 				TruncatedEntryId:   0,
 			},
@@ -1725,6 +1784,7 @@ func TestLogHandle_CheckAndSetSegmentTruncatedIfNeed(t *testing.T) {
 
 		mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
 			Metadata: &proto.LogMeta{
+				LogId:              1,
 				TruncatedSegmentId: 5,
 				TruncatedEntryId:   10,
 			},
@@ -1743,6 +1803,7 @@ func TestLogHandle_CheckAndSetSegmentTruncatedIfNeed(t *testing.T) {
 
 		mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
 			Metadata: &proto.LogMeta{
+				LogId:              1,
 				TruncatedSegmentId: 5,
 				TruncatedEntryId:   10,
 			},
@@ -1777,7 +1838,7 @@ func TestLogHandle_CheckAndSetSegmentTruncatedIfNeed_Retention(t *testing.T) {
 				segs[3].Metadata.CompletionTime = now - 4000
 				segs[3].Metadata.SealedTime = now
 				md.EXPECT().GetLogMeta(mock.Anything, h.Name).Return(&meta.LogMeta{
-					Metadata: &proto.LogMeta{TruncatedSegmentId: 4, TruncatedEntryId: 0},
+					Metadata: &proto.LogMeta{LogId: 1, TruncatedSegmentId: 4, TruncatedEntryId: 0},
 				}, nil)
 				md.EXPECT().GetAllSegmentMetadata(mock.Anything, h.Name).Return(segs, nil)
 				var truncated []int64
@@ -1926,7 +1987,8 @@ func TestLogHandle_AdjustPendingReadPointIfTruncated(t *testing.T) {
 		mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(nil, errors.New("meta error"))
 
 		from := &LogMessageId{SegmentId: 0, EntryId: 0}
-		result := logHandle.adjustPendingReadPointIfTruncated(ctx, "reader-1", from)
+		result, err := logHandle.adjustPendingReadPointIfTruncated(ctx, "reader-1", from)
+		require.NoError(t, err)
 		// On error, should return original from
 		assert.Equal(t, from, result)
 	})
@@ -1937,6 +1999,7 @@ func TestLogHandle_AdjustPendingReadPointIfTruncated(t *testing.T) {
 
 		mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
 			Metadata: &proto.LogMeta{
+				LogId:              1,
 				TruncatedSegmentId: -1,
 				TruncatedEntryId:   -1,
 			},
@@ -1944,7 +2007,8 @@ func TestLogHandle_AdjustPendingReadPointIfTruncated(t *testing.T) {
 		}, nil)
 
 		from := &LogMessageId{SegmentId: 5, EntryId: 10}
-		result := logHandle.adjustPendingReadPointIfTruncated(ctx, "reader-1", from)
+		result, err := logHandle.adjustPendingReadPointIfTruncated(ctx, "reader-1", from)
+		require.NoError(t, err)
 		assert.Equal(t, from, result)
 	})
 
@@ -1954,6 +2018,7 @@ func TestLogHandle_AdjustPendingReadPointIfTruncated(t *testing.T) {
 
 		mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
 			Metadata: &proto.LogMeta{
+				LogId:              1,
 				TruncatedSegmentId: 5,
 				TruncatedEntryId:   10,
 			},
@@ -1962,7 +2027,8 @@ func TestLogHandle_AdjustPendingReadPointIfTruncated(t *testing.T) {
 
 		earliest := EarliestLogMessageID()
 		from := &earliest
-		result := logHandle.adjustPendingReadPointIfTruncated(ctx, "reader-1", from)
+		result, err := logHandle.adjustPendingReadPointIfTruncated(ctx, "reader-1", from)
+		require.NoError(t, err)
 		// Should adjust to after truncation point
 		assert.Equal(t, int64(5), result.SegmentId)
 		assert.Equal(t, int64(11), result.EntryId)
@@ -1974,6 +2040,7 @@ func TestLogHandle_AdjustPendingReadPointIfTruncated(t *testing.T) {
 
 		mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
 			Metadata: &proto.LogMeta{
+				LogId:              1,
 				TruncatedSegmentId: 5,
 				TruncatedEntryId:   10,
 			},
@@ -1983,7 +2050,8 @@ func TestLogHandle_AdjustPendingReadPointIfTruncated(t *testing.T) {
 		// EarliestLogMessageID has segId=0, which is < truncatedSegId=5
 		earliest := EarliestLogMessageID()
 		from := &earliest
-		result := logHandle.adjustPendingReadPointIfTruncated(ctx, "reader-1", from)
+		result, err := logHandle.adjustPendingReadPointIfTruncated(ctx, "reader-1", from)
+		require.NoError(t, err)
 		assert.Equal(t, int64(5), result.SegmentId)
 		assert.Equal(t, int64(11), result.EntryId) // truncatedEntryId + 1
 	})
@@ -1994,6 +2062,7 @@ func TestLogHandle_AdjustPendingReadPointIfTruncated(t *testing.T) {
 
 		mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
 			Metadata: &proto.LogMeta{
+				LogId:              1,
 				TruncatedSegmentId: 5,
 				TruncatedEntryId:   10,
 			},
@@ -2002,7 +2071,8 @@ func TestLogHandle_AdjustPendingReadPointIfTruncated(t *testing.T) {
 
 		// Specific position (not earliest) should NOT be adjusted
 		from := &LogMessageId{SegmentId: 3, EntryId: 0}
-		result := logHandle.adjustPendingReadPointIfTruncated(ctx, "reader-1", from)
+		result, err := logHandle.adjustPendingReadPointIfTruncated(ctx, "reader-1", from)
+		require.NoError(t, err)
 		assert.Equal(t, from, result)
 	})
 }
@@ -2041,6 +2111,7 @@ func TestLogHandle_CheckAndSetSegmentTruncatedIfNeed_SkipsFrontierAndLaterSegmen
 
 	mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
 		Metadata: &proto.LogMeta{
+			LogId:              1,
 			TruncatedSegmentId: 5,
 			TruncatedEntryId:   10,
 		},
@@ -2074,6 +2145,7 @@ func TestLogHandle_CheckAndSetSegmentTruncatedIfNeed_UpdateError(t *testing.T) {
 
 	mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
 		Metadata: &proto.LogMeta{
+			LogId:              1,
 			TruncatedSegmentId: 5,
 			TruncatedEntryId:   10,
 		},
@@ -2100,6 +2172,7 @@ func TestLogHandle_OpenLogReader_Success(t *testing.T) {
 	// Mock GetTruncatedRecordId (via GetLogMeta)
 	mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
 		Metadata: &proto.LogMeta{
+			LogId:              1,
 			TruncatedSegmentId: -1,
 			TruncatedEntryId:   -1,
 		},
@@ -2125,6 +2198,7 @@ func TestLogHandle_OpenLogReader_WithReaderBaseName(t *testing.T) {
 
 	mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
 		Metadata: &proto.LogMeta{
+			LogId:              1,
 			TruncatedSegmentId: -1,
 			TruncatedEntryId:   -1,
 		},
@@ -2149,6 +2223,7 @@ func TestLogHandle_OpenLogReader_WithTruncation(t *testing.T) {
 
 	mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
 		Metadata: &proto.LogMeta{
+			LogId:              1,
 			TruncatedSegmentId: 3,
 			TruncatedEntryId:   10,
 		},
@@ -2174,6 +2249,7 @@ func TestLogHandle_Truncate_GetSegmentMetadataOtherError(t *testing.T) {
 
 	mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
 		Metadata: &proto.LogMeta{
+			LogId:              1,
 			TruncatedSegmentId: 0,
 			TruncatedEntryId:   0,
 		},
@@ -2193,6 +2269,7 @@ func TestLogHandle_Truncate_SameSegmentBehindEntry(t *testing.T) {
 
 	mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
 		Metadata: &proto.LogMeta{
+			LogId:              1,
 			TruncatedSegmentId: 5,
 			TruncatedEntryId:   50,
 		},
@@ -2589,7 +2666,7 @@ func TestLogHandle_CheckAndSetSegmentTruncatedIfNeed_OnlyTruncatesFinalizedSegme
 		ctx := context.Background()
 
 		mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
-			Metadata: &proto.LogMeta{TruncatedSegmentId: 4, TruncatedEntryId: 5},
+			Metadata: &proto.LogMeta{LogId: 1, TruncatedSegmentId: 4, TruncatedEntryId: 5},
 			Revision: 1,
 		}, nil)
 		mockMeta.EXPECT().GetAllSegmentMetadata(mock.Anything, "test-log").Return(truncationAuditSegments(), nil)
@@ -2619,7 +2696,7 @@ func TestLogHandle_CheckAndSetSegmentTruncatedIfNeed_OnlyTruncatesFinalizedSegme
 		ctx := context.Background()
 
 		mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
-			Metadata: &proto.LogMeta{TruncatedSegmentId: 4, TruncatedEntryId: 5},
+			Metadata: &proto.LogMeta{LogId: 1, TruncatedSegmentId: 4, TruncatedEntryId: 5},
 			Revision: 1,
 		}, nil)
 
@@ -2662,7 +2739,7 @@ func TestLogHandle_CheckAndSetSegmentTruncatedIfNeed_OnlyTruncatesFinalizedSegme
 		segments[3].Metadata.State = proto.SegmentState_Truncated
 
 		mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(&meta.LogMeta{
-			Metadata: &proto.LogMeta{TruncatedSegmentId: 4, TruncatedEntryId: 5},
+			Metadata: &proto.LogMeta{LogId: 1, TruncatedSegmentId: 4, TruncatedEntryId: 5},
 			Revision: 1,
 		}, nil)
 		mockMeta.EXPECT().GetAllSegmentMetadata(mock.Anything, "test-log").Return(segments, nil)

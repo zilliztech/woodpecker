@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -95,6 +96,50 @@ func createTestInternalWriter(t *testing.T, logHandle LogHandle, cleanupMgr segm
 		w.stopMaintenance()
 	}
 	return w
+}
+
+func TestLogDeletionInvalidatesWriter(t *testing.T) {
+	ctx := context.Background()
+	msg := &WriteMessage{Payload: []byte("entry")}
+	for _, tc := range []struct {
+		name        string
+		metadataErr error
+	}{
+		{"deleting", werr.ErrLogBeingDeleted},
+		{"missing", werr.ErrMetadataKeyNotExists},
+		{"recreated", werr.ErrSegmentFenced},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, md := createMockLogHandle(t)
+			md.EXPECT().StoreSegmentMetadata(mock.Anything, h.Name, h.Id, mock.Anything).Return(tc.metadataErr).Twice()
+			for _, writer := range []LogWriter{
+				createTestInternalWriter(t, h, nil),
+				createTestSessionWriter(t, h, nil, meta.NewSessionLockForTest(nil)),
+			} {
+				first := <-writer.WriteAsync(ctx, msg)
+				require.ErrorIs(t, first.Err, tc.metadataErr)
+				require.ErrorIs(t, writer.Write(ctx, msg).Err, werr.ErrLogWriterLockLost)
+			}
+		})
+	}
+}
+
+func TestLogDeletionStopsIdleWritersOnAudit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, md := createMockLogHandle(t)
+		md.EXPECT().GetLogMeta(mock.Anything, h.Name).Return(&meta.LogMeta{
+			Metadata: &proto.LogMeta{LogId: h.Id, State: proto.LogState_LOG_STATE_DELETING},
+		}, nil).Twice()
+		internal := createTestInternalWriter(t, h, nil)
+		session := createTestSessionWriter(t, h, nil, meta.NewSessionLockForTest(nil))
+		internal.auditorMaxInterval, session.auditorMaxInterval = 1, 1
+		go internal.runAuditor()
+		go session.runAuditor()
+		time.Sleep(3 * time.Second) // One interval of startup jitter, then an audit.
+		synctest.Wait()
+		require.False(t, internal.isWriterValid.Load())
+		require.False(t, session.sessionLock.IsValid())
+	})
 }
 
 func TestInternalLogWriter_Write_InvalidWriter(t *testing.T) {
@@ -999,7 +1044,7 @@ func TestLogWriter_Close_Success(t *testing.T) {
 
 	mockLogHandle.On("CompleteAllActiveSegmentIfExists", mock.Anything).Return(nil)
 	mockLogHandle.On("GetMetadataProvider").Return(mockMetadata).Maybe()
-	mockMetadata.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log").Return(nil)
+	mockMetadata.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log", sessionLock).Return(nil)
 	mockLogHandle.On("Close", mock.Anything).Return(nil)
 
 	err := w.Close(context.Background())
@@ -1018,7 +1063,7 @@ func TestLogWriter_Close_WithErrors(t *testing.T) {
 
 	mockLogHandle.On("CompleteAllActiveSegmentIfExists", mock.Anything).Return(werr.ErrInternalError)
 	mockLogHandle.On("GetMetadataProvider").Return(mockMetadata).Maybe()
-	mockMetadata.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log").Return(nil)
+	mockMetadata.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log", sessionLock).Return(nil)
 	mockLogHandle.On("Close", mock.Anything).Return(nil)
 
 	err := w.Close(context.Background())
@@ -1037,7 +1082,7 @@ func TestLogWriter_Close_SegmentNotFoundIgnored(t *testing.T) {
 
 	mockLogHandle.On("CompleteAllActiveSegmentIfExists", mock.Anything).Return(werr.ErrSegmentNotFound)
 	mockLogHandle.On("GetMetadataProvider").Return(mockMetadata).Maybe()
-	mockMetadata.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log").Return(nil)
+	mockMetadata.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log", sessionLock).Return(nil)
 	mockLogHandle.On("Close", mock.Anything).Return(nil)
 
 	err := w.Close(context.Background())
@@ -1056,7 +1101,7 @@ func TestLogWriter_Close_ProcessorNoWriterIgnored(t *testing.T) {
 
 	mockLogHandle.On("CompleteAllActiveSegmentIfExists", mock.Anything).Return(werr.ErrSegmentProcessorNoWriter)
 	mockLogHandle.On("GetMetadataProvider").Return(mockMetadata).Maybe()
-	mockMetadata.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log").Return(nil)
+	mockMetadata.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log", sessionLock).Return(nil)
 	mockLogHandle.On("Close", mock.Anything).Return(nil)
 
 	err := w.Close(context.Background())
@@ -1075,7 +1120,7 @@ func TestLogWriter_Close_MetadataRevisionInvalidIgnored(t *testing.T) {
 
 	mockLogHandle.On("CompleteAllActiveSegmentIfExists", mock.Anything).Return(werr.ErrMetadataRevisionInvalid)
 	mockLogHandle.On("GetMetadataProvider").Return(mockMetadata).Maybe()
-	mockMetadata.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log").Return(nil)
+	mockMetadata.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log", sessionLock).Return(nil)
 	mockLogHandle.On("Close", mock.Anything).Return(nil)
 
 	err := w.Close(context.Background())
@@ -1094,7 +1139,7 @@ func TestLogWriter_Close_ReleaseLockError(t *testing.T) {
 
 	mockLogHandle.On("CompleteAllActiveSegmentIfExists", mock.Anything).Return(nil)
 	mockLogHandle.On("GetMetadataProvider").Return(mockMetadata).Maybe()
-	mockMetadata.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log").Return(werr.ErrInternalError)
+	mockMetadata.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log", sessionLock).Return(werr.ErrInternalError)
 	mockLogHandle.On("Close", mock.Anything).Return(nil)
 
 	err := w.Close(context.Background())
@@ -1113,7 +1158,7 @@ func TestLogWriter_Close_LogHandleCloseError(t *testing.T) {
 
 	mockLogHandle.On("CompleteAllActiveSegmentIfExists", mock.Anything).Return(nil)
 	mockLogHandle.On("GetMetadataProvider").Return(mockMetadata).Maybe()
-	mockMetadata.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log").Return(nil)
+	mockMetadata.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log", sessionLock).Return(nil)
 	mockLogHandle.On("Close", mock.Anything).Return(werr.ErrInternalError)
 
 	err := w.Close(context.Background())
@@ -1132,7 +1177,7 @@ func TestLogWriter_Close_Idempotent(t *testing.T) {
 
 	mockLogHandle.On("CompleteAllActiveSegmentIfExists", mock.Anything).Return(nil)
 	mockLogHandle.On("GetMetadataProvider").Return(mockMetadata).Maybe()
-	mockMetadata.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log").Return(nil)
+	mockMetadata.EXPECT().ReleaseLogWriterLock(mock.Anything, "test-log", sessionLock).Return(nil)
 	mockLogHandle.On("Close", mock.Anything).Return(nil)
 
 	err1 := w.Close(context.Background())
