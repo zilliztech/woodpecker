@@ -19,6 +19,7 @@ package codec
 
 import (
 	"bytes"
+	"io"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -91,7 +92,7 @@ func TestParseIndexRecords(t *testing.T) {
 	})
 
 	t.Run("wrong record type", func(t *testing.T) {
-		data := EncodeRecord(&HeaderRecord{Version: FormatVersion, FirstEntryID: 0})
+		data := EncodeRecord(&DataRecord{Payload: make([]byte, IndexRecordSize)})
 		footer := &FooterRecord{IndexOffset: 1000, IndexLength: uint32(len(data)), TotalBlocks: 1}
 		_, err := ParseIndexRecords(data, footer)
 		assert.ErrorContains(t, err, "expected index record type")
@@ -145,4 +146,69 @@ func TestReadIndexSection(t *testing.T) {
 		_, err := ReadIndexSection(bytes.NewReader(header), footer)
 		assert.ErrorContains(t, err, "failed to read index section")
 	})
+}
+
+func TestDecodeFooterBlock(t *testing.T) {
+	index := indexRecords(2)
+	index[0].BlockNumber, index[1].BlockNumber = 5, 6
+	data := encodeIndex(index)
+	for _, version := range []uint16{5, 6} {
+		for _, blocks := range []int{0, 2} {
+			body := data[:blocks*indexRecordWidth]
+			footer := &FooterRecord{Version: version, TotalBlocks: int32(blocks), IndexLength: uint32(len(body)), LAC: -1}
+			got, indexes, err := DecodeFooterBlock(bytes.Join([][]byte{body, EncodeRecord(footer)}, nil))
+			require.NoError(t, err)
+			require.Equal(t, footer, got)
+			require.Equal(t, index[:blocks], indexes)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		blocks int32
+		length uint32
+		data   []byte
+	}{
+		{"negative count", -1, 0, nil},
+		{"huge count", 1<<31 - 1, 0, nil},
+		{"fragment", 1, indexRecordWidth + 1, data[:indexRecordWidth+1]},
+		{"missing index", 2, 2 * indexRecordWidth, data[:indexRecordWidth]},
+		{"extra index", 1, indexRecordWidth, data},
+		{"undeclared bytes", 0, 0, data[:1]},
+		{"empty with index", 0, indexRecordWidth, data[:indexRecordWidth]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			footer := &FooterRecord{Version: FormatVersion, TotalBlocks: tc.blocks, IndexLength: tc.length}
+			got, indexes, err := DecodeFooterBlock(bytes.Join([][]byte{tc.data, EncodeRecord(footer)}, nil))
+			require.Error(t, err)
+			require.Nil(t, got)
+			require.Nil(t, indexes)
+		})
+	}
+}
+
+func TestReadInlineIndexBounds(t *testing.T) {
+	data := encodeIndex(indexRecords(1))
+	header := EncodeRecord(&HeaderRecord{Version: FormatVersion})
+	// A previous torn write can leave bytes before the index, even on an empty replica.
+	raw := append(header, []byte("torn")...)
+	footer := &FooterRecord{Version: FormatVersion, IndexOffset: uint64(len(raw)), LAC: 9}
+	raw = append(raw, EncodeRecord(footer)...)
+	indexes, err := ReadInlineIndex(bytes.NewReader(raw), int64(len(raw)), footer)
+	require.NoError(t, err)
+	require.Empty(t, indexes)
+	for _, offset := range []uint64{0, 1, footer.IndexOffset + 1, ^uint64(0)} {
+		footer.IndexOffset = offset
+		_, err := ReadInlineIndex(bytes.NewReader(raw), int64(len(raw)), footer)
+		require.Error(t, err)
+	}
+	footer.IndexOffset = uint64(len(header))
+	footer.IndexLength = uint32(len(data))
+	footer.TotalBlocks = 1
+	size := int64(len(header) + len(data) + len(EncodeRecord(footer)))
+	for _, fileSize := range []int64{size - 1, size + 1} {
+		_, err = ReadInlineIndex(bytes.NewReader(append(header, data...)), fileSize, footer)
+		require.ErrorContains(t, err, "invalid index start offset")
+	}
+	_, err = ReadInlineIndex(bytes.NewReader(header), size, footer)
+	require.ErrorIs(t, err, io.EOF)
 }

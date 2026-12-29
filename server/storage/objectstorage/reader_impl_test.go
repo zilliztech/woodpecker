@@ -98,18 +98,17 @@ func (m *mockFileReader) Size() (int64, error) {
 
 // createMockCompactedFooterData creates valid encoded footer data with compaction flag set
 func createMockCompactedFooterData() []byte {
+	index := codec.EncodeRecord(&codec.IndexRecord{BlockNumber: 0, BlockSize: 1024, FirstEntryID: 0, LastEntryID: 10})
 	footer := &codec.FooterRecord{
 		TotalBlocks:  1,
-		TotalRecords: 1,
+		TotalRecords: 11,
 		TotalSize:    1024,
-		IndexOffset:  0,
-		IndexLength:  0,
+		IndexLength:  uint32(len(index)),
 		Version:      codec.FormatVersion,
 		Flags:        codec.SetCompacted(0),
 		LAC:          10,
 	}
-	record := codec.Record(footer)
-	return codec.EncodeRecord(record)
+	return append(index, codec.EncodeRecord(footer)...)
 }
 
 func TestMinioFileReaderAdv_readDataBlocks_NoError_EOF_CompletedFile(t *testing.T) {
@@ -1939,6 +1938,7 @@ func TestMinioFileReaderAdv_FetchAndProcessBlock_NotFoundCompacted(t *testing.T)
 		TotalBlocks:  1,
 		TotalRecords: 1,
 		TotalSize:    500,
+		IndexLength:  uint32(len(compactedFooterData)),
 		Version:      codec.FormatVersion,
 		Flags:        codec.SetCompacted(0),
 		LAC:          49,
@@ -2950,7 +2950,7 @@ func TestMinioFileReaderAdv_HandleBlockNotFound_CompactionDetectedViaFooterRead(
 		TotalRecords: 10,
 		TotalSize:    1024,
 		IndexOffset:  0,
-		IndexLength:  0,
+		IndexLength:  2 * (codec.RecordHeaderSize + codec.IndexRecordSize),
 		Version:      codec.FormatVersion,
 		Flags:        codec.SetCompacted(0),
 		LAC:          9,

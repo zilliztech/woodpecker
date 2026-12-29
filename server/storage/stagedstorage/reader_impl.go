@@ -209,7 +209,6 @@ func NewStagedFileReaderAdv(ctx context.Context, bucket string, rootPath string,
 		bucket:          bucket,
 		rootPath:        rootPath,
 		maxFetchThreads: maxFetchThreads,
-		pool:            conc.NewPool[*BlockReadResult](maxFetchThreads),
 		storageCli:      storageCli,
 	}
 	reader.flags.Store(0)
@@ -229,6 +228,7 @@ func NewStagedFileReaderAdv(ctx context.Context, bucket string, rootPath string,
 		return nil, fmt.Errorf("try parse footer and indexes: %w", parseFooterErr)
 	}
 
+	reader.pool = conc.NewPool[*BlockReadResult](maxFetchThreads)
 	metrics.WpFileReaders.WithLabelValues(metrics.NodeID, reader.logNs, reader.logIdStr).Inc()
 	logger.Ctx(ctx).Debug("staged file reader created successfully",
 		zap.String("filePath", filePath),
@@ -361,91 +361,20 @@ func (r *StagedFileReaderAdv) tryParseCompactedFooterUnsafe(ctx context.Context)
 
 // parseCompactedFooterDataUnsafe parses footer and indexes from minio data
 func (r *StagedFileReaderAdv) parseCompactedFooterDataUnsafe(ctx context.Context, footerData []byte) error {
-	ctx, sp := logger.NewIntentCtxWithParent(ctx, SegmentReaderScope, "parseCompactedFooterDataUnsafe")
+	_, sp := logger.NewIntentCtxWithParent(ctx, SegmentReaderScope, "parseCompactedFooterDataUnsafe")
 	defer sp.End()
 
-	// The footer data contains: [IndexRecord1][IndexRecord2]...[IndexRecordN][FooterRecord]
-	// We need to parse from the end backwards using compatibility parsing
-
-	maxFooterSize := codec.GetMaxFooterReadSize()
-	if len(footerData) < maxFooterSize {
-		return fmt.Errorf("footer data too small: %d bytes", len(footerData))
-	}
-
-	// Use the last maxFooterSize bytes for compatibility parsing
-	footerBytes := footerData[len(footerData)-maxFooterSize:]
-
-	footer, err := codec.ParseFooterFromBytes(footerBytes)
+	footer, indexes, err := codec.DecodeFooterBlock(footerData)
 	if err != nil {
-		return fmt.Errorf("failed to parse footer record: %w", err)
+		return werr.ErrFileReaderCorrupted.WithCauseErr(err)
 	}
+	sort.Slice(indexes, func(i, j int) bool {
+		return indexes[i].BlockNumber < indexes[j].BlockNumber
+	})
 	r.footer = footer
+	r.blockIndexes = indexes
 	r.version.Store(uint32(footer.Version))
 	r.flags.Store(uint32(footer.Flags))
-
-	// Parse index records
-	if footer.TotalBlocks > 0 {
-		// Calculate the actual footer size from the parsed footer
-		actualFooterSize := codec.RecordHeaderSize + codec.GetFooterRecordSize(footer.Version)
-		footerStart := len(footerData) - actualFooterSize
-
-		indexDataSize := int(footer.IndexLength)
-		if indexDataSize > footerStart {
-			return fmt.Errorf("index data size %d exceeds available data %d", indexDataSize, footerStart)
-		}
-
-		indexStart := footerStart - indexDataSize
-		indexData := footerData[indexStart:footerStart]
-
-		if err := r.parseIndexDataUnsafe(ctx, indexData, int(footer.TotalBlocks)); err != nil {
-			return fmt.Errorf("failed to parse index data: %w", err)
-		}
-	}
-
-	return nil
-}
-
-// parseIndexDataUnsafe parses index records from raw data
-func (r *StagedFileReaderAdv) parseIndexDataUnsafe(ctx context.Context, indexData []byte, expectedBlocks int) error {
-	ctx, sp := logger.NewIntentCtxWithParent(ctx, SegmentReaderScope, "parseIndexDataUnsafe")
-	defer sp.End()
-
-	r.blockIndexes = make([]*codec.IndexRecord, 0, expectedBlocks)
-
-	offset := 0
-	for offset < len(indexData) && len(r.blockIndexes) < expectedBlocks {
-		if offset+codec.RecordHeaderSize > len(indexData) {
-			break
-		}
-
-		record, err := codec.DecodeRecord(indexData[offset:])
-		if err != nil {
-			return fmt.Errorf("failed to decode index record at offset %d: %w", offset, err)
-		}
-
-		if record.Type() != codec.IndexRecordType {
-			return fmt.Errorf("unexpected record type %d at offset %d", record.Type(), offset)
-		}
-
-		indexRecord := record.(*codec.IndexRecord)
-		r.blockIndexes = append(r.blockIndexes, indexRecord)
-
-		// Move to next record
-		offset += codec.RecordHeaderSize + codec.IndexRecordSize
-	}
-
-	if len(r.blockIndexes) != expectedBlocks {
-		return fmt.Errorf("parsed %d blocks, expected %d", len(r.blockIndexes), expectedBlocks)
-	}
-
-	// Sort blocks by block number to ensure correct order
-	sort.Slice(r.blockIndexes, func(i, j int) bool {
-		return r.blockIndexes[i].BlockNumber < r.blockIndexes[j].BlockNumber
-	})
-
-	logger.Ctx(ctx).Debug("successfully parsed index records from minio data",
-		zap.Int("blockCount", len(r.blockIndexes)))
-
 	return nil
 }
 
@@ -504,34 +433,21 @@ func (r *StagedFileReaderAdv) tryParseLocalFooterUnsafe(ctx context.Context) err
 		return nil
 	}
 
-	// Successfully found footer, parse using footer method
-	r.footer = footerRecord
-	r.isIncompleteFile.Store(false)
-	r.isCompacted.Store(false) // Staged local file is not compacted
-	r.version.Store(uint32(r.footer.Version))
-	r.flags.Store(uint32(r.footer.Flags))
-
-	logger.Ctx(ctx).Debug("found footer in staged local file, parsing index records",
-		zap.String("filePath", r.filePath),
-		zap.Int32("totalBlocks", r.footer.TotalBlocks))
-
-	// Parse index records - they are located before the footer
-	if r.footer.TotalBlocks > 0 {
-		if err := r.parseIndexRecordsUnsafe(ctx, currentFileSize); err != nil {
-			logger.Ctx(ctx).Debug("failed to decode index records from staged local file, performing raw scan",
-				zap.String("filePath", r.filePath),
-				zap.Error(err))
-			r.isIncompleteFile.Store(true)
-			r.footer = nil // reset footer since we can't parse indexes
-			return nil
-		}
+	indexes, err := codec.ReadInlineIndex(r.file, currentFileSize, footerRecord)
+	if err != nil {
+		logger.Ctx(ctx).Debug("failed to decode index records, performing raw scan",
+			zap.String("filePath", r.filePath), zap.Error(err))
+		return nil
 	}
-
-	logger.Ctx(ctx).Info("successfully parsed footer from staged local file",
-		zap.String("filePath", r.filePath),
-		zap.Int32("totalBlocks", r.footer.TotalBlocks),
-		zap.Bool("isCompacted", false))
-
+	sort.Slice(indexes, func(i, j int) bool {
+		return indexes[i].BlockNumber < indexes[j].BlockNumber
+	})
+	r.footer = footerRecord
+	r.blockIndexes = indexes
+	r.version.Store(uint32(footerRecord.Version))
+	r.flags.Store(uint32(footerRecord.Flags))
+	r.isCompacted.Store(false)
+	r.isIncompleteFile.Store(false)
 	return nil
 }
 
@@ -543,61 +459,6 @@ func (r *StagedFileReaderAdv) getFooterBlockKey() string {
 // getCompactedBlockKey generates the object key for a compacted block
 func (r *StagedFileReaderAdv) getCompactedBlockKey(blockID int64) string {
 	return fmt.Sprintf("%s/%d/%d/m_%d.blk", r.rootPath, r.logId, r.segId, blockID)
-}
-
-// parseIndexRecords parses all index records from the file
-func (r *StagedFileReaderAdv) parseIndexRecordsUnsafe(ctx context.Context, currentFileSize int64) error {
-	ctx, sp := logger.NewIntentCtxWithParent(ctx, SegmentReaderScope, "parseIndexRecords")
-	defer sp.End()
-	// Calculate where index records start
-	// Index records are located before the footer record
-	footerRecordSize := int64(codec.RecordHeaderSize + codec.GetFooterRecordSize(r.footer.Version))
-	indexRecordSize := int64(codec.RecordHeaderSize + codec.IndexRecordSize) // IndexRecord payload size
-	totalIndexSize := int64(r.footer.TotalBlocks) * indexRecordSize
-
-	indexStartOffset := currentFileSize - footerRecordSize - totalIndexSize
-
-	if indexStartOffset < 0 {
-		return fmt.Errorf("invalid index start offset: %d", indexStartOffset)
-	}
-
-	// Read all index data
-	indexData, err := r.readAtUnsafe(ctx, indexStartOffset, int(totalIndexSize))
-	if err != nil {
-		return fmt.Errorf("read index data: %w", err)
-	}
-
-	// Parse index records sequentially
-	r.blockIndexes = make([]*codec.IndexRecord, 0, r.footer.TotalBlocks)
-	offset := 0
-
-	for i := int32(0); i < r.footer.TotalBlocks; i++ {
-		if offset+codec.RecordHeaderSize+codec.IndexRecordSize > len(indexData) {
-			return fmt.Errorf("incomplete index record at offset %d", offset)
-		}
-
-		recordData := indexData[offset : offset+codec.RecordHeaderSize+codec.IndexRecordSize]
-		record, err := codec.DecodeRecord(recordData)
-		if err != nil {
-			return fmt.Errorf("decode index record %d: %w", i, err)
-		}
-
-		if record.Type() != codec.IndexRecordType {
-			return fmt.Errorf("expected index record type %d, got %d at record %d", codec.IndexRecordType, record.Type(), i)
-		}
-
-		indexRecord := record.(*codec.IndexRecord)
-		r.blockIndexes = append(r.blockIndexes, indexRecord)
-
-		offset += codec.RecordHeaderSize + codec.IndexRecordSize
-	}
-
-	// Sort index records by block number to ensure correct order
-	sort.Slice(r.blockIndexes, func(i, j int) bool {
-		return r.blockIndexes[i].BlockNumber < r.blockIndexes[j].BlockNumber
-	})
-
-	return nil
 }
 
 // ReadNextBatchAdv reads the next batch of entries from the file according to read opt
