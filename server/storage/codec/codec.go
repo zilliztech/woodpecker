@@ -103,8 +103,8 @@ func DecodeRecord(buf []byte) (Record, error) {
 	payloadLength := binary.LittleEndian.Uint32(buf[5:9])
 
 	// Check total buffer length
-	totalLength := RecordHeaderSize + int(payloadLength)
-	if len(buf) < totalLength {
+	totalLength := RecordHeaderSize + int64(payloadLength)
+	if int64(len(buf)) < totalLength {
 		return nil, errors.Errorf("buffer too short for record: expected %d, got %d", totalLength, len(buf))
 	}
 
@@ -310,7 +310,7 @@ func ParseBlockHeader(payload []byte) (*BlockHeaderRecord, error) {
 // VerifyBlockDataIntegrity verifies the integrity of block data using BlockHeaderRecord
 func VerifyBlockDataIntegrity(blockHeaderRecord *BlockHeaderRecord, blockData []byte) error {
 	// Verify block length
-	if uint32(len(blockData)) != blockHeaderRecord.BlockLength {
+	if int64(len(blockData)) != int64(blockHeaderRecord.BlockLength) {
 		return errors.Errorf("block length mismatch: expected %d, got %d",
 			blockHeaderRecord.BlockLength, len(blockData))
 	}

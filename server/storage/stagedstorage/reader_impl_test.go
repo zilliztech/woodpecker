@@ -1844,6 +1844,20 @@ func TestStagedReader_LocalAbsent_NoMark_NoMinioCall(t *testing.T) {
 
 // === extractEntriesFromBlockData / extractEntriesFromBlockDataWithBytes ===
 
+func encodeCompactedTestBlock(blockNumber int32, first int64, records []codec.Record) []byte {
+	var data []byte
+	if blockNumber == 0 {
+		data = codec.EncodeRecord(&codec.HeaderRecord{Version: codec.FormatVersion, Flags: codec.SetCompacted(0), FirstEntryID: first})
+	}
+	body := encodeRecordList(records)
+	header := &codec.BlockHeaderRecord{
+		BlockNumber: blockNumber, FirstEntryID: first, LastEntryID: first + int64(len(records)) - 1,
+		BlockLength: uint32(len(body)), BlockCrc: crc32.ChecksumIEEE(body),
+	}
+	data = append(data, codec.EncodeRecord(header)...)
+	return append(data, body...)
+}
+
 func TestStagedFileReaderAdv_ExtractEntriesFromBlockData(t *testing.T) {
 	dir := t.TempDir()
 	reader := createTestReaderFromWriter(t, dir, 80, 80, 5, 4)
@@ -1854,7 +1868,7 @@ func TestStagedFileReaderAdv_ExtractEntriesFromBlockData(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		dataRecords = append(dataRecords, &codec.DataRecord{Payload: []byte("payload")})
 	}
-	blockData := encodeRecordList(dataRecords)
+	blockData := encodeCompactedTestBlock(0, 0, dataRecords)
 
 	blockIndex := &codec.IndexRecord{
 		BlockNumber: 0, FirstEntryID: 0, LastEntryID: 4,
@@ -1874,7 +1888,7 @@ func TestStagedFileReaderAdv_ExtractEntriesFromBlockDataWithBytes(t *testing.T) 
 	for i := 0; i < 5; i++ {
 		dataRecords = append(dataRecords, &codec.DataRecord{Payload: []byte("payload")})
 	}
-	blockData := encodeRecordList(dataRecords)
+	blockData := encodeCompactedTestBlock(0, 0, dataRecords)
 
 	blockIndex := &codec.IndexRecord{
 		BlockNumber: 0, FirstEntryID: 0, LastEntryID: 4,
@@ -1895,7 +1909,7 @@ func TestStagedFileReaderAdv_ExtractEntriesFromBlockDataWithBytes_FilterStart(t 
 	for i := 0; i < 5; i++ {
 		dataRecords = append(dataRecords, &codec.DataRecord{Payload: []byte("payload")})
 	}
-	blockData := encodeRecordList(dataRecords)
+	blockData := encodeCompactedTestBlock(0, 0, dataRecords)
 
 	blockIndex := &codec.IndexRecord{
 		BlockNumber: 0, FirstEntryID: 0, LastEntryID: 4,
@@ -2042,7 +2056,7 @@ func TestStagedFileReaderAdv_ReadAndExtractBlockConcurrently_Success(t *testing.
 	for i := 0; i < 5; i++ {
 		dataRecords = append(dataRecords, &codec.DataRecord{Payload: []byte("payload")})
 	}
-	blockData := encodeRecordList(dataRecords)
+	blockData := encodeCompactedTestBlock(0, 0, dataRecords)
 
 	blockToRead := &BlockToRead{
 		blockID: 0,
@@ -2244,7 +2258,7 @@ func TestStagedFileReaderAdv_ReadNextBatchAdv_CompactedWithLastReadState(t *test
 		for j := 0; j < 5; j++ {
 			dataRecords = append(dataRecords, &codec.DataRecord{Payload: []byte("data")})
 		}
-		blockData := encodeRecordList(dataRecords)
+		blockData := encodeCompactedTestBlock(int32(blockNum), int64(blockNum)*5, dataRecords)
 
 		blockKey := reader_getCompactedBlockKey("test-root", logId, segId, int64(blockNum))
 		mockStorage.EXPECT().GetObject(mock.Anything, "test-bucket", blockKey, int64(0), mock.Anything, mock.Anything, mock.Anything).
@@ -2802,6 +2816,64 @@ func TestNewStagedFileReaderAdv_MkdirAllError(t *testing.T) {
 	assert.Contains(t, err.Error(), "create directory")
 }
 
+func TestStagedFileReaderAdv_ResumeAfterFinalizeWithSparseBlockNumbers(t *testing.T) {
+	ctx := t.Context()
+	damaged := encodeCompactedTestBlock(6, 1, []codec.Record{&codec.DataRecord{Payload: []byte("second")}})
+	damaged[len(damaged)-1] ^= 1
+	short := codec.EncodeRecord(&codec.BlockHeaderRecord{BlockNumber: 6, FirstEntryID: 1, LastEntryID: 1, BlockLength: 1024})
+	for _, tc := range []struct {
+		name    string
+		version uint16
+		lac     int64
+		suffix  []byte
+		indexed bool
+		want    error
+	}{
+		{"indexed corruption", 6, 1, damaged, true, werr.ErrFileReaderCorrupted},
+		{"indexed short body", 6, 1, short, true, werr.ErrFileReaderCorrupted},
+		{"unindexed short body", 6, 1, short, false, werr.ErrEntryNotFound},
+		{"unindexed torn tail below LAC", 6, 1, damaged, false, werr.ErrEntryNotFound},
+		{"unindexed torn tail past LAC", 6, 0, damaged, false, werr.ErrFileReaderEndOfFile},
+		{"V5 inline index", 5, -1, nil, false, werr.ErrFileReaderEndOfFile},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header := codec.EncodeRecord(&codec.HeaderRecord{Version: tc.version})
+			first := encodeCompactedTestBlock(5, 0, []codec.Record{&codec.DataRecord{Payload: []byte("first")}})
+			active := append(header, first...)
+			reader := createMinimalIncompleteReader(t, t.TempDir(), 101, 101, active)
+			defer reader.Close(ctx)
+			require.NoError(t, reader.UpdateLastAddConfirmed(ctx, 1))
+			batch, err := reader.ReadNextBatchAdv(ctx, storage.ReaderOpt{MaxBatchEntries: 1}, nil)
+			require.NoError(t, err)
+			require.Equal(t, int32(5), batch.LastReadState.LastBlockId)
+
+			// Finalize without refreshing the reader's footer. Only an indexed
+			// bad block is corruption, even when its ID exceeds the block count.
+			indexes := codec.EncodeRecord(&codec.IndexRecord{
+				BlockNumber: 5, StartOffset: int64(len(header)), BlockSize: uint32(len(first)),
+			})
+			if tc.indexed {
+				indexes = append(indexes, codec.EncodeRecord(&codec.IndexRecord{
+					BlockNumber: 6, StartOffset: int64(len(active)), BlockSize: uint32(len(tc.suffix)), FirstEntryID: 1, LastEntryID: 1,
+				})...)
+			}
+			footer := codec.EncodeRecord(&codec.FooterRecord{
+				Version: tc.version, LAC: tc.lac, TotalBlocks: int32(len(indexes) / (codec.RecordHeaderSize + codec.IndexRecordSize)),
+				IndexOffset: uint64(len(active) + len(tc.suffix)), IndexLength: uint32(len(indexes)),
+			})
+			f, err := os.OpenFile(reader.filePath, os.O_APPEND|os.O_WRONLY, 0o600)
+			require.NoError(t, err)
+			_, err = f.Write(bytes.Join([][]byte{tc.suffix, indexes, footer}, nil))
+			require.NoError(t, f.Close())
+			require.NoError(t, err)
+
+			resumed, err := reader.ReadNextBatchAdv(ctx, storage.ReaderOpt{StartEntryID: 1}, batch.LastReadState)
+			require.Nil(t, resumed)
+			require.ErrorIs(t, err, tc.want)
+		})
+	}
+}
+
 func TestVerifyBlockDataIntegrity_CRCMismatch(t *testing.T) {
 	core, logs := observer.New(zap.DebugLevel)
 	ctx := context.WithValue(context.Background(), logger.CtxLogKey, zap.New(core))
@@ -2844,14 +2916,10 @@ func TestVerifyBlockDataIntegrity_CRCMismatch(t *testing.T) {
 	require.NoError(t, err)
 	defer reader.Close(ctx)
 
-	// Also test verifyBlockDataIntegrity directly
-	wrongBlockHeader := &codec.BlockHeaderRecord{
-		BlockNumber: 0, FirstEntryID: 0, LastEntryID: 0,
-		BlockLength: 10, BlockCrc: 0xDEADBEEF,
-	}
-	err = reader.verifyBlockDataIntegrity(ctx, wrongBlockHeader, 0, []byte("some data!"))
-	assert.Error(t, err)
-
+	blocks := storage.LocalBlockReader{Path: reader.filePath, ReadAt: reader.readAtUnsafe}
+	_, _, records, err := blocks.Read(ctx, 0, 0)
+	require.Nil(t, records)
+	require.ErrorIs(t, err, werr.ErrFileReaderCorrupted)
 	// Keep file/block coordinates and checksum details available on corruption.
 	failures := logs.FilterMessage("block data integrity verification failed").All()
 	require.NotEmpty(t, failures)
@@ -2861,13 +2929,7 @@ func TestVerifyBlockDataIntegrity_CRCMismatch(t *testing.T) {
 	assert.Equal(t, filePath, fields["filePath"])
 	assert.Equal(t, int64(0), fields["blockNumber"])
 	assert.Equal(t, int32(0), fields["recordBlockNumber"])
-	assert.Equal(t, err.Error(), fields["error"])
-
-	// The block CRC verification should have failed during scan
-	// so no block indexes should be found (CRC failed blocks are skipped)
-	// This exercises the verifyBlockDataIntegrity error path
-	// Note: The reader still creates successfully because the file is "incomplete" (no footer)
-	assert.True(t, reader.isIncompleteFile.Load())
+	assert.Contains(t, fields["error"], "block CRC mismatch")
 }
 
 func TestReadNextBatchAdv_CompletedFileEOF(t *testing.T) {
@@ -3504,7 +3566,6 @@ func TestStagedReader_Compacted_ResumePastFullyConsumedLargeBlock(t *testing.T) 
 	// Only block 1's object may be fetched: no expectation exists for m_0.blk, so re-reading the
 	// consumed block fails the test via the strict mock.
 	var block1Buf bytes.Buffer
-	block1Buf.Write(codec.EncodeRecord(&codec.HeaderRecord{Version: codec.FormatVersion, Flags: codec.SetCompacted(0), FirstEntryID: 5}))
 	dataRecords := make([]codec.Record, 0, 5)
 	for i := 0; i < 5; i++ {
 		dataRecords = append(dataRecords, &codec.DataRecord{Payload: []byte("test data")})

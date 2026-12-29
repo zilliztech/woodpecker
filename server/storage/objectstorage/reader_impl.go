@@ -19,6 +19,7 @@ package objectstorage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -522,16 +523,16 @@ func (f *MinioFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt stora
 	var lastBlockInfo *codec.IndexRecord
 	totalReadBytes := 0
 	totalCollectedSize := int64(0)
-	hasDataReadError := false
+	var readErr error
 
 	// Keep reading batches until we have data or reach end
 	for {
 		// 1. Read one batch of blocks (up to maxBytes)
 		batchFutures, nextBlockID, _, hasMoreBlocks, readBlockBatchErr := f.readBlockBatchUnsafe(ctx, currentBlockID, maxBytes, opt.StartEntryID)
 
-		if readBlockBatchErr != nil {
-			hasDataReadError = true
-		}
+		// A stat failure follows all jobs already submitted for this batch.
+		// An earlier worker failure takes precedence in block order.
+		readErr = readBlockBatchErr
 
 		if len(batchFutures) == 0 {
 			// No blocks to read
@@ -560,7 +561,7 @@ func (f *MinioFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt stora
 					zap.String("segmentFileKey", f.segmentFileKey),
 					zap.Int64("blockNumber", result.blockID),
 					zap.Error(result.err))
-				hasDataReadError = true
+				readErr = result.err
 				break
 			}
 
@@ -602,7 +603,7 @@ func (f *MinioFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt stora
 		}
 
 		// Stop if there was an error in this batch
-		if hasDataReadError {
+		if readErr != nil {
 			break
 		}
 
@@ -621,9 +622,12 @@ func (f *MinioFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt stora
 	if len(allEntries) == 0 {
 		metrics.WpFileReadBatchLatency.WithLabelValues(metrics.NodeID, f.logNs, f.logIdStr).Observe(float64(time.Since(startTime).Milliseconds()))
 
-		// If no data read error (or error is compaction-related), determine if it is EOF
-		if !hasDataReadError {
-			// only if no data read error, determine if it is EOF
+		// Never retry known corruption as a missing entry. Transient I/O
+		// failures and compaction races retain their existing retry behavior.
+		if errors.Is(readErr, werr.ErrFileReaderCorrupted) {
+			return nil, readErr
+		}
+		if readErr == nil {
 			if f.isCompleted.Load() || f.isFenced.Load() || f.isCompacted.Load() {
 				return nil, werr.ErrFileReaderEndOfFile
 			}
@@ -715,72 +719,28 @@ func (f *MinioFileReaderAdv) fetchAndProcessBlock(ctx context.Context, block Blo
 
 // processBlockData decodes block data and extracts entries
 func (f *MinioFileReaderAdv) processBlockData(ctx context.Context, blockID int64, blockData []byte, startEntryID int64) ([]*proto.LogEntry, int, *codec.IndexRecord, error) {
-	// Decode the block data
-	records, decodeErr := codec.DecodeRecordList(blockData)
-	if decodeErr != nil {
-		logger.Ctx(ctx).Warn("Failed to decode block",
-			zap.String("segmentFileKey", f.segmentFileKey),
-			zap.Int64("blockNumber", blockID),
-			zap.Error(decodeErr))
-		return nil, 0, nil, decodeErr
+	var index *codec.IndexRecord
+	if blockID >= 0 && blockID < int64(len(f.blocks)) {
+		index = f.blocks[blockID]
+	}
+	file, blockHeaderRecord, records, err := codec.DecodeObjectBlock(blockData, int32(blockID), index)
+	if err != nil {
+		return nil, 0, nil, werr.ErrFileReaderCorrupted.WithCauseErr(err)
+	}
+	if file != nil && f.footer == nil {
+		f.version.Store(uint32(file.Version))
+		f.flags.Store(uint32(file.Flags))
 	}
 
-	// Find BlockHeaderRecord and verify data integrity
-	var blockHeaderRecord *codec.BlockHeaderRecord
-	for _, record := range records {
-		if record.Type() == codec.HeaderRecordType {
-			// if no footer/no advOpt, it may start from 0, and header record will be read to init version&flags
-			fileHeaderRecord := record.(*codec.HeaderRecord)
-			f.version.Store(uint32(fileHeaderRecord.Version))
-			f.flags.Store(uint32(fileHeaderRecord.Flags))
-			continue
-		}
-		if record.Type() == codec.BlockHeaderRecordType {
-			blockHeaderRecord = record.(*codec.BlockHeaderRecord)
-			break
-		}
-	}
-	if blockHeaderRecord == nil {
-		err := fmt.Errorf("block header record not found")
-		logger.Ctx(ctx).Warn("block header record not found",
-			zap.String("segmentFileKey", f.segmentFileKey),
-			zap.Int64("blockNumber", blockID))
-		return nil, 0, nil, err
-	}
-
-	// Verify the block data integrity
-	verifyBlockErr := f.verifyBlockDataIntegrity(ctx, blockHeaderRecord, blockID, blockData)
-	if verifyBlockErr != nil {
-		logger.Ctx(ctx).Warn("verify block data integrity failed",
-			zap.String("segmentFileKey", f.segmentFileKey),
-			zap.Int64("blockNumber", blockID),
-			zap.Int32("readBlockNumber", blockHeaderRecord.BlockNumber),
-			zap.Error(verifyBlockErr))
-		return nil, 0, nil, verifyBlockErr
-	}
-
-	// Extract entries from this block
-	entries := make([]*proto.LogEntry, 0)
+	entries := make([]*proto.LogEntry, 0, len(records))
 	readBytes := 0
-	currentEntryID := blockHeaderRecord.FirstEntryID
-
-	// Parse all data records in the block
-	for j := 0; j < len(records); j++ {
-		if records[j].Type() != codec.DataRecordType {
+	for i, record := range records {
+		id := blockHeaderRecord.FirstEntryID + int64(i)
+		if id < startEntryID {
 			continue
 		}
-		// Only include entries from the start sequence number onwards
-		if startEntryID <= currentEntryID {
-			dr := records[j].(*codec.DataRecord)
-			entry := &proto.LogEntry{
-				SegId:   f.segmentId,
-				EntryId: currentEntryID,
-				Values:  dr.Payload,
-			}
-			entries = append(entries, entry)
-			readBytes += len(dr.Payload)
-		}
-		currentEntryID++
+		entries = append(entries, &proto.LogEntry{SegId: f.segmentId, EntryId: id, Values: record.Payload})
+		readBytes += len(record.Payload)
 	}
 
 	blockInfo := &codec.IndexRecord{
@@ -810,35 +770,6 @@ func (f *MinioFileReaderAdv) isFooterExists(ctx context.Context) bool {
 	}
 	logger.Ctx(ctx).Debug("found footer.blk", zap.String("segmentFileKey", f.segmentFileKey), zap.Int64("size", statSize))
 	return true
-}
-
-func (f *MinioFileReaderAdv) verifyBlockDataIntegrity(ctx context.Context, blockHeaderRecord *codec.BlockHeaderRecord, currentBlockID int64, blockData []byte) error {
-	// Extract the data records part from blockData
-	// For the first block (blockNumber == 0), there might be a HeaderRecord before BlockHeaderRecord
-	// For other blocks, only BlockHeaderRecord exists
-	var dataStartOffset int
-	// First block: HeaderRecord -> BlockHeaderRecord -> DataRecords
-	// Check if the first record is HeaderRecord
-	if currentBlockID == 0 {
-		// Skip HeaderRecord + BlockHeaderRecord
-		dataStartOffset = codec.RecordHeaderSize + codec.HeaderRecordSize + codec.RecordHeaderSize + codec.BlockHeaderRecordSize
-	} else {
-		// Only BlockHeaderRecord exists
-		dataStartOffset = codec.RecordHeaderSize + codec.BlockHeaderRecordSize
-	}
-
-	if len(blockData) > dataStartOffset {
-		dataRecordsBuffer := blockData[dataStartOffset:]
-		// Verify block data integrity
-		if err := codec.VerifyBlockDataIntegrity(blockHeaderRecord, dataRecordsBuffer); err != nil {
-			logger.Ctx(ctx).Warn("block data integrity verification failed",
-				zap.String("segmentFileKey", f.segmentFileKey),
-				zap.Int64("blockNumber", currentBlockID),
-				zap.Error(err))
-			return err // Stop reading on error, return what we have so far
-		}
-	}
-	return nil
 }
 
 func (f *MinioFileReaderAdv) getBlockObjectKey(blockNumber int64) string {
