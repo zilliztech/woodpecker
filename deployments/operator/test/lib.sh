@@ -176,8 +176,9 @@ EOF
     log "Step 4 done: etcd and MinIO ready"
 }
 
-wp_create_cr() {  # $1 (optional) = server segmentSyncPolicy.maxEntries
-    local max_entries="${1:-}"
+# Optional arguments set segmentSyncPolicy.maxEntries and the server liveness timeout in seconds.
+wp_create_cr() {
+    local max_entries="${1:-}" liveness_timeout="${2:-}"
     log "=== Step 5: Creating WoodpeckerCluster ($REPLICAS replicas) ==="
 
     # Generate seeds
@@ -237,7 +238,8 @@ metadata:
 spec:
   image: ${WP_IMG}
   imagePullPolicy: Never
-  replicas: ${REPLICAS}
+  replicas: ${REPLICAS}${liveness_timeout:+
+  livenessProbeTimeoutSeconds: $liveness_timeout}
   resources:
     requests:
       cpu: "250m"

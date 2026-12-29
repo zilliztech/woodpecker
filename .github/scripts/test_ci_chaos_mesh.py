@@ -20,6 +20,13 @@ class ChaosMeshTests(unittest.TestCase):
                     echo "$*" >> "$SCRIPT_DIR/calls"
                     case "$*" in
                         *"rollout status deployment/chaos-controller-manager"*) return 1 ;;
+                        "apply -f -") cat >> "$SCRIPT_DIR/calls" ;;
+                        "get pod "*livenessProbe.timeoutSeconds*)
+                            if [[ $mode == stale && $3 == "$CR_NAME-server-2" ]]; then
+                                echo 1
+                            else
+                                echo 5
+                            fi ;;
                         "get pod -l "*)
                             if [[ $mode == restart && -f "$SCRIPT_DIR/injected" ]]; then
                                 printf '0\n1\n0\n'
@@ -40,7 +47,21 @@ class ChaosMeshTests(unittest.TestCase):
                 }
                 source tests/chaos_mesh/run_network_chaos.sh
                 SCRIPT_DIR=$1
-                if [[ $3 == smoke ]]; then
+                if [[ $3 == default ]]; then
+                    wp_create_cr
+                elif [[ $3 == bringup ]]; then
+                    wp_minikube_start() { :; }
+                    preload_image() { :; }
+                    wp_deploy_operator() { :; }
+                    wp_build_wp_image() { :; }
+                    wp_deploy_deps() { :; }
+                    wp_wait_healthy() { :; }
+                    wp_launch_client_pod() { :; }
+                    wp_write_client_config() { :; }
+                    install_chaos_mesh() { :; }
+                    injection_smoke_check() { echo "smoke-check" >> "$SCRIPT_DIR/calls"; exit 0; }
+                    main
+                elif [[ $3 == smoke ]]; then
                     injection_smoke_check
                 elif [[ $3 == blip ]]; then
                     run_blip server-minio-blip || exit 1
@@ -51,6 +72,21 @@ class ChaosMeshTests(unittest.TestCase):
             self.assertIn(result.returncode, (0, 1), result.stderr)
             calls = (Path(folder) / "calls").read_text().splitlines()
             return result.returncode, calls
+
+    def test_liveness_timeout_is_scoped_to_chaos(self):
+        rc, calls = self.scenario("default", "healthy")
+        self.assertEqual(rc, 0)
+        self.assertIn("kind: WoodpeckerCluster", calls)
+        self.assertFalse(any("livenessProbeTimeoutSeconds" in c for c in calls))
+        rc, calls = self.scenario("bringup", "healthy")
+        self.assertEqual(rc, 0)
+        self.assertIn("  livenessProbeTimeoutSeconds: 5", calls)
+        self.assertIn("smoke-check", calls)
+
+    def test_stale_liveness_timeout_on_last_server_stops_injection(self):
+        rc, calls = self.scenario("bringup", "stale")
+        self.assertEqual(rc, 1)
+        self.assertNotIn("smoke-check", calls)
 
     def test_unavailable_controller_stops_smoke_check_before_injection(self):
         rc, calls = self.scenario("smoke", "unavailable")

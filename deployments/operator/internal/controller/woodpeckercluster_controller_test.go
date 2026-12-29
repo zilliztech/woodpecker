@@ -187,6 +187,38 @@ var _ = Describe("WoodpeckerCluster Controller", func() {
 			Expect(err).NotTo(HaveOccurred())
 		})
 
+		It("should reject a zero liveness probe timeout", func() {
+			cr := &woodpeckerv1alpha1.WoodpeckerCluster{}
+			Expect(k8sClient.Get(ctx, nn, cr)).To(Succeed())
+			patch := client.RawPatch(types.MergePatchType, []byte(`{"spec":{"livenessProbeTimeoutSeconds":0}}`))
+			Expect(errors.IsInvalid(k8sClient.Patch(ctx, cr, patch))).To(BeTrue())
+		})
+
+		It("should apply the configured timeout only to the server liveness probe", func() {
+			r := newReconciler()
+			reconcileFull(r, nn)
+
+			key := types.NamespacedName{Name: resourceName + "-server", Namespace: nn.Namespace}
+			sts := &appsv1.StatefulSet{}
+			Expect(k8sClient.Get(ctx, key, sts)).To(Succeed())
+			server := sts.Spec.Template.Spec.Containers[0].DeepCopy()
+			Expect(server.LivenessProbe.TimeoutSeconds).To(Equal(int32(1)))
+
+			cr := &woodpeckerv1alpha1.WoodpeckerCluster{}
+			Expect(k8sClient.Get(ctx, nn, cr)).To(Succeed())
+			cr.Spec.LivenessProbeTimeoutSeconds = 5
+			Expect(k8sClient.Update(ctx, cr)).To(Succeed())
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+
+			server.LivenessProbe.TimeoutSeconds = 5
+			Expect(k8sClient.Get(ctx, key, sts)).To(Succeed())
+			updated := sts.Spec.Template.Spec.Containers[0]
+			Expect(updated.LivenessProbe).To(Equal(server.LivenessProbe))
+			Expect(updated.ReadinessProbe).To(Equal(server.ReadinessProbe))
+			Expect(updated.StartupProbe).To(Equal(server.StartupProbe))
+		})
+
 		It("should update StatefulSet when image changes", func() {
 			r := newReconciler()
 			reconcileFull(r, nn)

@@ -154,6 +154,7 @@ func (r *WoodpeckerClusterReconciler) buildContainers(cluster *woodpeckerv1alpha
 					HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromString("metrics")},
 				},
 				InitialDelaySeconds: 30,
+				TimeoutSeconds:      cluster.Spec.LivenessProbeTimeoutSeconds,
 				PeriodSeconds:       10,
 				FailureThreshold:    3,
 			},

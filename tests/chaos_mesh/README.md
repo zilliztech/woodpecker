@@ -41,6 +41,11 @@ helm install chaos-mesh chaos-mesh/chaos-mesh \
 > makes minikube deploy a kindnet CNI whose image often can't be pulled on constrained
 > hosts (no pod networking); set `MK_RUNTIME=containerd` only where that image is reachable.
 
+On the shared Minikube node, the suite allows five seconds for each Woodpecker
+server liveness probe. It checks the effective timeout on every server pod before
+injecting faults. The readiness and startup probes keep their defaults, and any
+server restart during a scenario still fails I6.
+
 An injection smoke-check (a brief delay applied to the client→server link, latency
 measured from inside the pod, then removed) runs before the scenario loop to confirm
 `chaos-daemon` is actually shaping traffic — a silent no-op would otherwise make every
