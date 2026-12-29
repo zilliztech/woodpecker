@@ -109,6 +109,8 @@ func TestIsSegmentNotWritableErr(t *testing.T) {
 	assert.False(t, IsSegmentNotWritableErr(nil))
 
 	// segment closed error
+	assert.True(t, IsSegmentNotWritableErr(ErrLogBeingDeleted))
+	assert.True(t, IsSegmentNotWritableErr(Error(Status(ErrLogBeingDeleted))))
 	assert.True(t, IsSegmentNotWritableErr(ErrSegmentHandleSegmentClosed))
 	assert.True(t, IsSegmentNotWritableErr(ErrSegmentHandleSegmentClosed.WithCauseErrMsg("wrapped")))
 

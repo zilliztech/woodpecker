@@ -453,8 +453,7 @@ func TestWoodpeckerClient_DeleteLog(t *testing.T) {
 	ctx := context.Background()
 
 	// Simulate log not found (idempotent path): DeleteLog should succeed with nil.
-	notFoundErr := werr.ErrMetadataRead.WithCauseErrMsg("log not found: test-log")
-	mockMeta.EXPECT().GetLogMeta(mock.Anything, "test-log").Return(nil, notFoundErr).Once()
+	mockMeta.EXPECT().BeginDeleteLog(mock.Anything, "test-log").Return(nil, nil).Once()
 
 	err := c.DeleteLog(ctx, "test-log")
 	assert.NoError(t, err)

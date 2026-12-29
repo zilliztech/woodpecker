@@ -90,8 +90,8 @@ func NewLogWriter(ctx context.Context, logHandle LogHandle, cfg *config.Configur
 	}
 	w.onWriterInvalidated = onWriterInvalidated
 
-	// Monitor keepAlive channel
-	go w.monitorSession()
+	// Stop the monitor before Close passes this session back to the provider.
+	w.maintenanceWG.Go(w.monitorSession)
 	w.startAuditor()
 	// Compacted-mark distribution runs on its own goroutine so a slow node can't stall the auditor.
 	w.startNotifyDistributor(cfg.Woodpecker.Storage.IsStorageService())
@@ -395,6 +395,10 @@ func (l *logWriterImpl) runAuditor() {
 			if err := l.logHandle.CheckAndSetSegmentTruncatedIfNeed(ctx); err != nil {
 				logger.Ctx(ctx).Warn("check and set segment truncated failed when log auditor running", zap.String("logName", l.logHandle.GetName()), zap.Int64("logId", l.logHandle.GetId()), zap.Error(err))
 				sp.End()
+				if werr.IsSegmentNotWritableErr(err) {
+					l.onWriterInvalidated(ctx, err.Error())
+					return
+				}
 				continue
 			}
 
@@ -706,7 +710,7 @@ func (l *logWriterImpl) Close(ctx context.Context) error {
 				status = "success"
 			}
 		}
-		releaseLockErr := l.logHandle.GetMetadataProvider().ReleaseLogWriterLock(ctx, l.logHandle.GetName())
+		releaseLockErr := l.logHandle.GetMetadataProvider().ReleaseLogWriterLock(ctx, l.logHandle.GetName(), l.sessionLock)
 		if releaseLockErr != nil {
 			logger.Ctx(ctx).Warn("failed to release log writer lock", zap.String("logName", l.logHandle.GetName()), zap.Int64("logId", l.logHandle.GetId()))
 			status = "error"

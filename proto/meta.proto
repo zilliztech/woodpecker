@@ -19,6 +19,7 @@ message LogMeta{
   // The truncated position of the log (inclusive)
   int64 truncated_segment_id = 8;
   int64 truncated_entry_id = 9;
+  LogState state = 10;
 }
 
 /**
@@ -195,4 +196,12 @@ message LogSkipRanges{
  */
 message AllSkipRanges{
   map<int64, LogSkipRanges> by_log_id = 1;
+}
+
+// Existing log records have no state field and remain active. Deleted is
+// published only in the archive when the active keys are removed.
+enum LogState {
+  LOG_STATE_ACTIVE = 0;
+  LOG_STATE_DELETING = 1;
+  LOG_STATE_DELETED = 2;
 }

@@ -150,14 +150,15 @@ func (b *KeyBuilder) LogDeletedPrefix() string {
 	return fmt.Sprintf("%s/logs-deleted", b.prefix)
 }
 
-// BuildLogDeletedKey builds the parked LogMeta key for a soft-deleted log.
-func (b *KeyBuilder) BuildLogDeletedKey(logName string, deletedTs int64) string {
-	return fmt.Sprintf("%s/%s-%d", b.LogDeletedPrefix(), logName, deletedTs)
+// BuildLogDeletedKey uses the marking revision for repeatable archive writes.
+// Older keys have a timestamp suffix and remain readable.
+func (b *KeyBuilder) BuildLogDeletedKey(logName string, deletionRevision int64) string {
+	return fmt.Sprintf("%s/%s-%d", b.LogDeletedPrefix(), logName, deletionRevision)
 }
 
 // BuildLogDeletedSegmentKey builds a parked segment key under a soft-deleted log.
-func (b *KeyBuilder) BuildLogDeletedSegmentKey(logName string, deletedTs int64, segmentId int64) string {
-	return fmt.Sprintf("%s/%s-%d/segments/%d", b.LogDeletedPrefix(), logName, deletedTs, segmentId)
+func (b *KeyBuilder) BuildLogDeletedSegmentKey(logName string, deletionRevision int64, segmentId int64) string {
+	return fmt.Sprintf("%s/%s-%d/segments/%d", b.LogDeletedPrefix(), logName, deletionRevision, segmentId)
 }
 
 // BuildLogCleanupStatusPrefix returns the cleanup-status prefix for one log WITH a

@@ -164,28 +164,13 @@ func WithSkipUnreachableNodes() DeleteOption {
 	return func(o *deleteOptions) { o.skipUnreachableNodes = true }
 }
 
-// deleteLogUnsafe removes every trace of one log: the node-local staged data, the objects in
-// object storage, and finally the metadata.
+// deleteLogUnsafe marks one log deleting and keeps that snapshot through cleanup.
+// An interrupted delete remains discoverable so another call can resume it.
 //
-// Ordering matters and is not an implementation detail:
-//
-//  1. MarkLogDeleted fan-out — must come first and must succeed everywhere. EvictLog is what
-//     closes the segment processors and raises the deleting gate, i.e. what actually stops a
-//     node from writing. Deleting objects while a node is still compacting would let it write
-//     a fresh footer afterwards and recreate the orphan we just removed.
-//  2. Object storage — driven by the log's prefix, not by segment metadata (see
-//     deleteLogObjects for why metadata cannot describe everything that is out there).
-//  3. Metadata last, so a failure anywhere above leaves the log discoverable and the whole
-//     operation retry-safe.
-//
-// With sync=true step 1 also reclaims each node's local data before replying, so a caller
-// that must observe an empty WAL before restarting Milvus can rely on the return.
-//
-// Idempotency contract:
-//   - GetLogMeta not-found (ErrMetadataRead class) → nil no-op.
-//   - MarkLogDeleted is idempotent on the node side.
-//   - Object deletion re-enumerates, so an interrupted run resumes from whatever is left.
-//   - Metadata is deleted last, so a partial failure is retry-safe.
+// MarkLogDeleted closes the segment processors before object cleanup. Otherwise a
+// compaction could recreate objects after the sweep. With sync=true the mark also
+// waits for the node to reclaim its local data. Only after both steps succeed may
+// FinishDeleteLog remove the original metadata and free the name for reuse.
 func deleteLogUnsafe(
 	ctx context.Context,
 	md meta.MetadataProvider,
@@ -197,27 +182,23 @@ func deleteLogUnsafe(
 	opts deleteOptions,
 ) (DeleteStats, error) {
 	var stats DeleteStats
-	// Step 1: resolve logId; treat not-found as a successful no-op.
-	logMeta, err := md.GetLogMeta(ctx, logName)
+	target, err := md.BeginDeleteLog(ctx, logName)
 	if err != nil {
-		if werr.ErrMetadataRead.Is(err) {
-			logger.Ctx(ctx).Info("deleteLogUnsafe: log not found, treating as already deleted",
-				zap.String("logName", logName))
-			return stats, nil
-		}
 		return stats, err
 	}
-	logId := logMeta.Metadata.GetLogId()
+	if target == nil {
+		return stats, nil
+	}
+	logId := target.Metadata.GetLogId()
 
-	// Step 2: stop every node that could still be writing this log.
+	// Stop every node that could still be writing this log.
 	markStats, err := markLogDeletedOnNodes(ctx, md, pool, cfg, logName, logId, sync, opts)
 	stats.Add(markStats)
 	if err != nil {
 		return stats, err
 	}
 
-	// Step 3: object storage. Only the object-backed modes have anything here; a local-only
-	// deployment keeps its data in the node directories reclaimed by step 2.
+	// In local mode the node directories contain all the data.
 	if !cfg.Woodpecker.Storage.IsStorageLocal() {
 		// Refuse rather than proceed: without a storage client we cannot clean the objects,
 		// and deleting the metadata anyway would strand them with nothing left to enumerate
@@ -236,11 +217,15 @@ func deleteLogUnsafe(
 		}
 	}
 
-	// Step 4: everything else is gone — now the metadata can go.
-	if delErr := md.DeleteLogMetadata(ctx, logName, false); delErr != nil {
-		logger.Ctx(ctx).Warn("deleteLogUnsafe: DeleteLogMetadata failed",
-			zap.String("logName", logName), zap.Error(delErr))
-		return stats, delErr
+	removed, err := md.FinishDeleteLog(ctx, logName, target)
+	if err != nil {
+		logger.Ctx(ctx).Warn("deleteLogUnsafe: failed to finish log deletion",
+			zap.String("logName", logName), zap.Int64("logId", logId), zap.Error(err))
+		return stats, err
+	}
+	if !removed {
+		// Another delete already finished this log, possibly freeing its name for reuse.
+		return stats, nil
 	}
 	stats.Logs++
 

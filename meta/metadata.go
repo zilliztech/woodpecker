@@ -21,6 +21,7 @@ import (
 	"io"
 	"unicode/utf8"
 
+	"github.com/zilliztech/woodpecker/common/werr"
 	"github.com/zilliztech/woodpecker/proto"
 )
 
@@ -70,30 +71,37 @@ type MetadataProvider interface {
 	// the instance-level keys. clearLogIdGen decides whether the log id counter restarts;
 	// keeping it is what makes a reused instance safe against object-storage residue.
 	ClearMeta(ctx context.Context, clearLogIdGen bool) error
+	// BeginDeleteLog marks a log deleting or resumes that same deletion. A nil
+	// target means the original log is already gone.
+	BeginDeleteLog(ctx context.Context, logName string) (*LogMeta, error)
+	// FinishDeleteLog archives and removes only the instance marked by BeginDeleteLog.
+	// It reports whether this call removed the active keys.
+	FinishDeleteLog(ctx context.Context, logName string, target *LogMeta) (bool, error)
 	// DeleteLogMetadata removes a log's active metadata. When force is true the
 	// log meta, its segments, and its orphan reader/cleanup keys are hard-deleted.
 	// When force is false the log meta and its segments are first copied to the
-	// logs-deleted/<name>-<ts> namespace (for recovery) and then removed. Either
+	// logs-deleted/<name>-<revision> namespace (for recovery) and then removed. Either
 	// way the name is freed immediately and the call is idempotent.
 	DeleteLogMetadata(ctx context.Context, logName string, force bool) error
 	// AcquireLogWriterLock acquires a lock for writing to a specific log.
-	// Returns a SessionLock that encapsulates the mutex and session, with validity tracking.
-	AcquireLogWriterLock(ctx context.Context, logName string) (*SessionLock, error)
-	// ReleaseLogWriterLock releases a lock for writing to a specific log.
-	ReleaseLogWriterLock(ctx context.Context, logName string) error
+	// Writers supply their log ID so a recreated log never reuses a previous session.
+	AcquireLogWriterLock(ctx context.Context, logName string, expectedLogID ...int64) (*SessionLock, error)
+	// ReleaseLogWriterLock releases the supplied session only if it still owns the lock.
+	// Calling without a session explicitly releases the current lock by name.
+	ReleaseLogWriterLock(ctx context.Context, logName string, owner ...*SessionLock) error
 	// CheckSessionLockAlive checks if a session lock is still alive.
 	CheckSessionLockAlive(ctx context.Context, sessionLock *SessionLock) (bool, error)
 
 	// StoreSegmentMetadata stores the metadata for a specific segment.
-	// logId is used for metrics labeling. The new segment's state is read from segmentMeta.
+	// logId must identify the active parent. The new segment's state is read from segmentMeta.
 	StoreSegmentMetadata(ctx context.Context, logName string, logId int64, segmentMeta *SegmentMeta) error
 	// UpdateSegmentMetadata compares segmentMeta.Revision and sets it to the new
 	// revision on success. The caller must own the supplied snapshot.
-	// logId is used for metrics labeling. oldState is the segment's state before this update;
+	// logId must identify the active parent. oldState is the segment's state before this update;
 	// the new state is read from segmentMeta.
 	UpdateSegmentMetadata(ctx context.Context, logName string, logId int64, segmentMeta *SegmentMeta, oldState proto.SegmentState) error
 	// DeleteSegmentMetadata deletes the metadata for a specific segment.
-	// logId is used for metrics labeling. oldState is the segment's state before deletion.
+	// logId must identify the active parent. oldState is the segment's state before deletion.
 	DeleteSegmentMetadata(ctx context.Context, logName string, logId int64, segmentId int64, oldState proto.SegmentState) error
 	// GetSegmentMetadata returns the metadata for a specific segment.
 	GetSegmentMetadata(ctx context.Context, logName string, segmentId int64) (*SegmentMeta, error)
@@ -199,6 +207,18 @@ type ReaderTempInfoSession interface {
 type LogMeta struct {
 	Metadata *proto.LogMeta
 	Revision int64
+}
+
+// CheckActive rejects handles belonging to a different instance of this name
+// and operations on a log whose deletion has begun.
+func (m *LogMeta) CheckActive(expectedLogID int64) error {
+	if m.Metadata.GetLogId() != expectedLogID {
+		return werr.ErrSegmentFenced
+	}
+	if m.Metadata.GetState() != proto.LogState_LOG_STATE_ACTIVE {
+		return werr.ErrLogBeingDeleted
+	}
+	return nil
 }
 
 // AllSkipRanges is a wrapper of proto.AllSkipRanges with the revision it was read at,

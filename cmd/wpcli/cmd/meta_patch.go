@@ -238,16 +238,19 @@ func runMetaPatch(cmd *cobra.Command, cli *clientv3.Client, kb *meta.KeyBuilder,
 	if err != nil {
 		return err
 	}
+	var logMeta *proto.LogMeta
 	if kind == "segment" {
 		_, logMsg, err := decodeMeta("log", logKV)
 		if err != nil {
 			return err
 		}
-		logMeta := logMsg.(*proto.LogMeta)
+		logMeta = logMsg.(*proto.LogMeta)
 		segment := afterMsg.(*proto.SegmentMetadata)
 		if segment.State != proto.SegmentState_Active && logMeta.TruncatedSegmentId == segmentID && logMeta.TruncatedEntryId > segment.LastEntryId {
 			return wperrors.NewStateConflictError("lastEntryId is below the log truncation frontier")
 		}
+	} else {
+		logMeta = msg.(*proto.LogMeta)
 	}
 	encoded, err := pb.Marshal(afterMsg)
 	if err != nil {
@@ -287,6 +290,9 @@ func runMetaPatch(cmd *cobra.Command, cli *clientv3.Client, kb *meta.KeyBuilder,
 	}
 	if !opt.apply {
 		return renderMeta(cmd, preview)
+	}
+	if err := checkLogMetadataWrite(logMeta); err != nil {
+		return err
 	}
 	backups := []metaRawBackup{}
 	compares := []clientv3.Cmp{clientv3.Compare(clientv3.Version(kb.BuildLogLockKey(logName)), "=", 0).WithPrefix()}

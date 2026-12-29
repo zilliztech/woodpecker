@@ -110,6 +110,7 @@ func TestAll(t *testing.T) {
 	t.Run("test store segment meta", testStoreSegmentMeta)
 	t.Run("test update segment meta", testUpdateSegmentMeta)
 	t.Run("test delete segment meta", testDeleteSegmentMeta)
+	t.Run("test segment parent identity", testSegmentParentIdentity)
 	t.Run("test segment metadata writes take no provider lock", testSegmentMetadataWritesTakeNoProviderLock)
 	t.Run("test concurrent segment metadata writes across logs", testConcurrentSegmentMetadataWritesAcrossLogs)
 	t.Run("test log writer lock", testLogWriterLock)
@@ -180,6 +181,7 @@ func TestAll(t *testing.T) {
 	t.Run("test update reader temp info without in-process session", testUpdateReaderTempInfoWithoutSession)
 	t.Run("test close with nil lock entry", testCloseWithNilLockEntry)
 	t.Run("test open log with corrupted segment data", testOpenLogWithCorruptedSegmentData)
+	t.Run("test log deletion lifecycle", testLogDeletionLifecycle)
 	t.Run("test delete log metadata force true", testDeleteLogMetadata_ForceTrue)
 	t.Run("test delete log metadata force false parks subtree", testDeleteLogMetadata_ForceFalse_ParksSubtree)
 	t.Run("test delete log metadata idempotent", testDeleteLogMetadata_Idempotent)
@@ -2706,7 +2708,7 @@ func testDeleteLogMetadata_ForceFalse_ManySegments(t *testing.T) {
 
 // testDeleteLogMetadata_ForceFalse_DoubleDelete verifies that two successive soft-deletes
 // of the same log name produce two distinct parked LogMeta keys under logs-deleted/,
-// proving that the nanosecond-granularity timestamp keeps both generations.
+// one per deletion revision.
 func testDeleteLogMetadata_ForceFalse_DoubleDelete(t *testing.T) {
 	prefix := "del-double-" + time.Now().Format("150405")
 	etcdCli, err := etcd.GetEtcdClient(true, false, []string{}, "", "", "", "")

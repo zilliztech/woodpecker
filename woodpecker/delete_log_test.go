@@ -37,7 +37,6 @@ import (
 	"github.com/zilliztech/woodpecker/proto"
 )
 
-// testCfg returns a minimal config with bucket/root for delete tests.
 // testDeleteCfg builds a local-storage config: these tests exercise the fencing and metadata
 // steps, and local mode is the one that legitimately has no object storage to clean.
 func testDeleteCfg() *config.Configuration {
@@ -51,10 +50,10 @@ func testDeleteCfg() *config.Configuration {
 	return cfg
 }
 
-// buildLogMeta builds a meta.LogMeta with the given logId.
-func buildLogMeta(logId int64) *meta.LogMeta {
+func deletingLogMeta(logId int64) *meta.LogMeta {
 	return &meta.LogMeta{
-		Metadata: &proto.LogMeta{LogId: logId},
+		Metadata: &proto.LogMeta{LogId: logId, State: proto.LogState_LOG_STATE_DELETING},
+		Revision: 42,
 	}
 }
 
@@ -73,7 +72,7 @@ func buildSegmentMeta(nodes []string) *meta.SegmentMeta {
 
 // TestDeleteLog_MarksQuorumNodesThenDeletesMetadata verifies that deleteLogUnsafe
 // collects the union of quorum nodes from all segments, calls MarkLogDeleted on
-// each distinct node exactly once, and then calls DeleteLogMetadata (force=false).
+// each distinct node exactly once, and then finishes the same deletion.
 func TestDeleteLog_MarksQuorumNodesThenDeletesMetadata(t *testing.T) {
 	ctx := context.Background()
 	cfg := testDeleteCfg()
@@ -81,9 +80,8 @@ func TestDeleteLog_MarksQuorumNodesThenDeletesMetadata(t *testing.T) {
 	mockMeta := mocks_meta.NewMetadataProvider(t)
 	mockPool := mocks_logstore_client.NewLogStoreClientPool(t)
 
-	// GetLogMeta returns logId=5
-	mockMeta.EXPECT().GetLogMeta(mock.Anything, "foo").
-		Return(buildLogMeta(5), nil).Once()
+	target := deletingLogMeta(5)
+	mockMeta.EXPECT().BeginDeleteLog(mock.Anything, "foo").Return(target, nil).Once()
 
 	// GetAllSegmentMetadata returns 2 segments with quorum nodes {n1,n2} and {n2,n3}
 	segs := map[int64]*meta.SegmentMeta{
@@ -102,9 +100,7 @@ func TestDeleteLog_MarksQuorumNodesThenDeletesMetadata(t *testing.T) {
 	mockClient.EXPECT().MarkLogDeleted(mock.Anything, "test-bucket", "test-root", int64(5), false).
 		Return(false, nil).Times(3)
 
-	// DeleteLogMetadata called once with force=false
-	mockMeta.EXPECT().DeleteLogMetadata(mock.Anything, "foo", false).
-		Return(nil).Once()
+	mockMeta.EXPECT().FinishDeleteLog(mock.Anything, "foo", target).Return(true, nil).Once()
 
 	_, err := deleteLogUnsafe(ctx, mockMeta, mockPool, cfg, nil, "foo", false, newDeleteOptions(nil))
 	assert.NoError(t, err)
@@ -112,7 +108,7 @@ func TestDeleteLog_MarksQuorumNodesThenDeletesMetadata(t *testing.T) {
 
 // TestDeleteLog_NodeMarkFailure_DoesNotDeleteMetadata verifies that if any node's
 // MarkLogDeleted returns an error, deleteLogUnsafe returns that error and
-// DeleteLogMetadata is never called.
+// FinishDeleteLog is never called.
 func TestDeleteLog_NodeMarkFailure_DoesNotDeleteMetadata(t *testing.T) {
 	ctx := context.Background()
 	cfg := testDeleteCfg()
@@ -120,8 +116,8 @@ func TestDeleteLog_NodeMarkFailure_DoesNotDeleteMetadata(t *testing.T) {
 	mockMeta := mocks_meta.NewMetadataProvider(t)
 	mockPool := mocks_logstore_client.NewLogStoreClientPool(t)
 
-	mockMeta.EXPECT().GetLogMeta(mock.Anything, "foo").
-		Return(buildLogMeta(7), nil).Once()
+	mockMeta.EXPECT().BeginDeleteLog(mock.Anything, "foo").
+		Return(deletingLogMeta(7), nil).Once()
 
 	segs := map[int64]*meta.SegmentMeta{
 		0: buildSegmentMeta([]string{"n1"}),
@@ -137,16 +133,14 @@ func TestDeleteLog_NodeMarkFailure_DoesNotDeleteMetadata(t *testing.T) {
 	mockClient.EXPECT().MarkLogDeleted(mock.Anything, "test-bucket", "test-root", int64(7), false).
 		Return(false, markErr).Once()
 
-	// DeleteLogMetadata must NOT be called — enforced by testify (no EXPECT set).
+	// FinishDeleteLog must NOT be called — enforced by testify (no EXPECT set).
 
 	_, err := deleteLogUnsafe(ctx, mockMeta, mockPool, cfg, nil, "foo", false, newDeleteOptions(nil))
 	assert.Error(t, err)
 	assert.ErrorContains(t, err, "node unreachable")
 }
 
-// TestDeleteLog_AlreadyGone_Idempotent verifies that when GetLogMeta returns an
-// ErrMetadataRead-class error (log not found), deleteLogUnsafe returns nil without
-// calling MarkLogDeleted or DeleteLogMetadata.
+// An absent log needs no cleanup.
 func TestDeleteLog_AlreadyGone_Idempotent(t *testing.T) {
 	ctx := context.Background()
 	cfg := testDeleteCfg()
@@ -154,18 +148,41 @@ func TestDeleteLog_AlreadyGone_Idempotent(t *testing.T) {
 	mockMeta := mocks_meta.NewMetadataProvider(t)
 	mockPool := mocks_logstore_client.NewLogStoreClientPool(t)
 
-	notFoundErr := werr.ErrMetadataRead.WithCauseErrMsg("log not found: foo")
-	mockMeta.EXPECT().GetLogMeta(mock.Anything, "foo").
-		Return(nil, notFoundErr).Once()
+	mockMeta.EXPECT().BeginDeleteLog(mock.Anything, "foo").Return(nil, nil).Once()
 
-	// No pool or client calls expected — enforced by testify.
-
-	_, err := deleteLogUnsafe(ctx, mockMeta, mockPool, cfg, nil, "foo", false, newDeleteOptions(nil))
+	stats, err := deleteLogUnsafe(ctx, mockMeta, mockPool, cfg, nil, "foo", false, newDeleteOptions(nil))
 	assert.NoError(t, err)
+	assert.Zero(t, stats)
 }
 
-// TestDeleteLog_NoSegments_JustDeletesMetadata verifies that when a log has no
-// segments, no MarkLogDeleted is called, but DeleteLogMetadata is still called.
+func TestDeleteLog_MetadataReadError(t *testing.T) {
+	mockMeta := mocks_meta.NewMetadataProvider(t)
+	readErr := werr.ErrMetadataRead.WithCauseErr(context.DeadlineExceeded)
+	mockMeta.EXPECT().BeginDeleteLog(mock.Anything, "foo").Return(nil, readErr).Once()
+
+	stats, err := deleteLogUnsafe(t.Context(), mockMeta, nil, testDeleteCfg(), nil, "foo", true, newDeleteOptions(nil))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Zero(t, stats)
+}
+
+func TestDeleteLog_FinishErrorKeepsCleanupStats(t *testing.T) {
+	ctx := t.Context()
+	md := mocks_meta.NewMetadataProvider(t)
+	pool := mocks_logstore_client.NewLogStoreClientPool(t)
+	node := mocks_logstore_client.NewLogStoreClient(t)
+	target := deletingLogMeta(7)
+	md.EXPECT().BeginDeleteLog(mock.Anything, "foo").Return(target, nil).Once()
+	md.EXPECT().GetAllSegmentMetadata(mock.Anything, "foo").Return(nil, nil).Once()
+	pool.EXPECT().GetLogStoreClient(mock.Anything, "").Return(node, nil).Once()
+	node.EXPECT().MarkLogDeleted(mock.Anything, "test-bucket", "test-root", int64(7), true).Return(true, nil).Once()
+	md.EXPECT().FinishDeleteLog(mock.Anything, "foo", target).Return(false, werr.ErrMetadataWrite).Once()
+
+	stats, err := deleteLogUnsafe(ctx, md, pool, testDeleteCfg(), nil, "foo", true, newDeleteOptions(nil))
+	require.ErrorIs(t, err, werr.ErrMetadataWrite)
+	require.Equal(t, DeleteStats{NodesMarked: 1, NodesWithLocalData: 1}, stats)
+}
+
+// The embedded logstore must be marked even when there are no segments.
 func TestDeleteLog_NoSegments_JustDeletesMetadata(t *testing.T) {
 	ctx := context.Background()
 	cfg := testDeleteCfg()
@@ -173,8 +190,8 @@ func TestDeleteLog_NoSegments_JustDeletesMetadata(t *testing.T) {
 	mockMeta := mocks_meta.NewMetadataProvider(t)
 	mockPool := mocks_logstore_client.NewLogStoreClientPool(t)
 
-	mockMeta.EXPECT().GetLogMeta(mock.Anything, "empty-log").
-		Return(buildLogMeta(99), nil).Once()
+	mockMeta.EXPECT().BeginDeleteLog(mock.Anything, "empty-log").
+		Return(deletingLogMeta(99), nil).Once()
 
 	mockMeta.EXPECT().GetAllSegmentMetadata(mock.Anything, "empty-log").
 		Return(map[int64]*meta.SegmentMeta{}, nil).Once()
@@ -187,8 +204,7 @@ func TestDeleteLog_NoSegments_JustDeletesMetadata(t *testing.T) {
 	mockClient.EXPECT().MarkLogDeleted(mock.Anything, "test-bucket", "test-root", int64(99), false).
 		Return(false, nil).Once()
 
-	mockMeta.EXPECT().DeleteLogMetadata(mock.Anything, "empty-log", false).
-		Return(nil).Once()
+	mockMeta.EXPECT().FinishDeleteLog(mock.Anything, "empty-log", deletingLogMeta(99)).Return(true, nil).Once()
 
 	_, err := deleteLogUnsafe(ctx, mockMeta, mockPool, cfg, nil, "empty-log", false, newDeleteOptions(nil))
 	assert.NoError(t, err)
@@ -205,12 +221,11 @@ func TestDeleteLog_NoSegments_ServiceMode_NothingToMark(t *testing.T) {
 	mockMeta := mocks_meta.NewMetadataProvider(t)
 	mockPool := mocks_logstore_client.NewLogStoreClientPool(t)
 
-	mockMeta.EXPECT().GetLogMeta(mock.Anything, "empty-log").
-		Return(buildLogMeta(99), nil).Once()
+	mockMeta.EXPECT().BeginDeleteLog(mock.Anything, "empty-log").
+		Return(deletingLogMeta(99), nil).Once()
 	mockMeta.EXPECT().GetAllSegmentMetadata(mock.Anything, "empty-log").
 		Return(map[int64]*meta.SegmentMeta{}, nil).Once()
-	mockMeta.EXPECT().DeleteLogMetadata(mock.Anything, "empty-log", false).
-		Return(nil).Once()
+	mockMeta.EXPECT().FinishDeleteLog(mock.Anything, "empty-log", deletingLogMeta(99)).Return(true, nil).Once()
 
 	// Service mode still has object storage to sweep, even with no segment metadata left —
 	// that is exactly the case where orphans hide. An empty prefix is a clean no-op.
@@ -235,10 +250,10 @@ func TestDeleteLog_ObjectStorageUnavailable_KeepsMetadata(t *testing.T) {
 	mockMeta := mocks_meta.NewMetadataProvider(t)
 	mockPool := mocks_logstore_client.NewLogStoreClientPool(t)
 
-	mockMeta.EXPECT().GetLogMeta(mock.Anything, "foo").Return(buildLogMeta(11), nil).Once()
+	mockMeta.EXPECT().BeginDeleteLog(mock.Anything, "foo").Return(deletingLogMeta(11), nil).Once()
 	mockMeta.EXPECT().GetAllSegmentMetadata(mock.Anything, "foo").
 		Return(map[int64]*meta.SegmentMeta{}, nil).Once()
-	// DeleteLogMetadata must NOT be called.
+	// FinishDeleteLog must NOT be called.
 
 	_, err := deleteLogUnsafe(ctx, mockMeta, mockPool, cfg, nil, "foo", false, newDeleteOptions(nil))
 	assert.Error(t, err)
@@ -249,7 +264,7 @@ func TestDeleteLog_ObjectStorageUnavailable_KeepsMetadata(t *testing.T) {
 // ============================================================
 
 // TestDeleteAllLogs_DeletesEachLog verifies that deleteAllLogsUnsafe lists all
-// logs and calls the per-log delete path (including DeleteLogMetadata) for each.
+// logs and calls the per-log delete path (including FinishDeleteLog) for each.
 func TestDeleteAllLogs_DeletesEachLog(t *testing.T) {
 	ctx := context.Background()
 	cfg := testDeleteCfg()
@@ -269,20 +284,18 @@ func TestDeleteAllLogs_DeletesEachLog(t *testing.T) {
 		Return(false, nil).Once()
 
 	// Log "a": logId=1, no segments
-	mockMeta.EXPECT().GetLogMeta(mock.Anything, "a").
-		Return(buildLogMeta(1), nil).Once()
+	mockMeta.EXPECT().BeginDeleteLog(mock.Anything, "a").
+		Return(deletingLogMeta(1), nil).Once()
 	mockMeta.EXPECT().GetAllSegmentMetadata(mock.Anything, "a").
 		Return(map[int64]*meta.SegmentMeta{}, nil).Once()
-	mockMeta.EXPECT().DeleteLogMetadata(mock.Anything, "a", false).
-		Return(nil).Once()
+	mockMeta.EXPECT().FinishDeleteLog(mock.Anything, "a", deletingLogMeta(1)).Return(true, nil).Once()
 
 	// Log "b": logId=2, no segments
-	mockMeta.EXPECT().GetLogMeta(mock.Anything, "b").
-		Return(buildLogMeta(2), nil).Once()
+	mockMeta.EXPECT().BeginDeleteLog(mock.Anything, "b").
+		Return(deletingLogMeta(2), nil).Once()
 	mockMeta.EXPECT().GetAllSegmentMetadata(mock.Anything, "b").
 		Return(map[int64]*meta.SegmentMeta{}, nil).Once()
-	mockMeta.EXPECT().DeleteLogMetadata(mock.Anything, "b", false).
-		Return(nil).Once()
+	mockMeta.EXPECT().FinishDeleteLog(mock.Anything, "b", deletingLogMeta(2)).Return(true, nil).Once()
 
 	_, err := deleteAllLogsUnsafe(ctx, mockMeta, mockPool, cfg, nil, false, newDeleteOptions(nil))
 	assert.NoError(t, err)
@@ -315,7 +328,7 @@ func TestDeleteMarkRetriesTransientUnavailability(t *testing.T) {
 
 	mockMeta := mocks_meta.NewMetadataProvider(t)
 	mockPool := mocks_logstore_client.NewLogStoreClientPool(t)
-	mockMeta.EXPECT().GetLogMeta(mock.Anything, "foo").Return(buildLogMeta(7), nil).Once()
+	mockMeta.EXPECT().BeginDeleteLog(mock.Anything, "foo").Return(deletingLogMeta(7), nil).Once()
 	mockMeta.EXPECT().GetAllSegmentMetadata(mock.Anything, "foo").
 		Return(map[int64]*meta.SegmentMeta{0: buildSegmentMeta([]string{"n1"})}, nil).Once()
 
@@ -326,7 +339,7 @@ func TestDeleteMarkRetriesTransientUnavailability(t *testing.T) {
 		Return(false, unavailableErr()).Twice()
 	mockClient.EXPECT().MarkLogDeleted(mock.Anything, "test-bucket", "test-root", int64(7), true).
 		Return(true, nil).Once()
-	mockMeta.EXPECT().DeleteLogMetadata(mock.Anything, "foo", false).Return(nil).Once()
+	mockMeta.EXPECT().FinishDeleteLog(mock.Anything, "foo", deletingLogMeta(7)).Return(true, nil).Once()
 
 	stats, err := deleteLogUnsafe(ctx, mockMeta, mockPool, cfg, nil, "foo", true, newDeleteOptions(nil))
 	require.NoError(t, err)
@@ -345,7 +358,7 @@ func TestDeleteMarkExhaustedFailsClosedByDefault(t *testing.T) {
 
 	mockMeta := mocks_meta.NewMetadataProvider(t)
 	mockPool := mocks_logstore_client.NewLogStoreClientPool(t)
-	mockMeta.EXPECT().GetLogMeta(mock.Anything, "foo").Return(buildLogMeta(7), nil).Once()
+	mockMeta.EXPECT().BeginDeleteLog(mock.Anything, "foo").Return(deletingLogMeta(7), nil).Once()
 	mockMeta.EXPECT().GetAllSegmentMetadata(mock.Anything, "foo").
 		Return(map[int64]*meta.SegmentMeta{0: buildSegmentMeta([]string{"n1"})}, nil).Once()
 
@@ -353,7 +366,7 @@ func TestDeleteMarkExhaustedFailsClosedByDefault(t *testing.T) {
 	mockPool.EXPECT().GetLogStoreClient(mock.Anything, "n1").Return(mockClient, nil).Times(int(markAttempts))
 	mockClient.EXPECT().MarkLogDeleted(mock.Anything, "test-bucket", "test-root", int64(7), true).
 		Return(false, unavailableErr()).Times(int(markAttempts))
-	// DeleteLogMetadata is deliberately NOT expected: reaching it would be the bug.
+	// FinishDeleteLog is deliberately NOT expected: reaching it would be the bug.
 
 	stats, err := deleteLogUnsafe(ctx, mockMeta, mockPool, cfg, nil, "foo", true, newDeleteOptions(nil))
 	require.Error(t, err)
@@ -372,7 +385,7 @@ func TestDeleteMarkExhaustedSkipsOnlyWhenAsked(t *testing.T) {
 
 	mockMeta := mocks_meta.NewMetadataProvider(t)
 	mockPool := mocks_logstore_client.NewLogStoreClientPool(t)
-	mockMeta.EXPECT().GetLogMeta(mock.Anything, "foo").Return(buildLogMeta(7), nil).Once()
+	mockMeta.EXPECT().BeginDeleteLog(mock.Anything, "foo").Return(deletingLogMeta(7), nil).Once()
 	mockMeta.EXPECT().GetAllSegmentMetadata(mock.Anything, "foo").
 		Return(map[int64]*meta.SegmentMeta{0: buildSegmentMeta([]string{"n1", "n2"})}, nil).Once()
 
@@ -386,7 +399,7 @@ func TestDeleteMarkExhaustedSkipsOnlyWhenAsked(t *testing.T) {
 	alive.EXPECT().MarkLogDeleted(mock.Anything, "test-bucket", "test-root", int64(7), true).
 		Return(true, nil).Once()
 
-	mockMeta.EXPECT().DeleteLogMetadata(mock.Anything, "foo", false).Return(nil).Once()
+	mockMeta.EXPECT().FinishDeleteLog(mock.Anything, "foo", deletingLogMeta(7)).Return(true, nil).Once()
 
 	stats, err := deleteLogUnsafe(ctx, mockMeta, mockPool, cfg, nil, "foo", true,
 		newDeleteOptions([]DeleteOption{WithSkipUnreachableNodes()}))
@@ -407,7 +420,7 @@ func TestSkipDoesNotCoverALogicalRejection(t *testing.T) {
 
 	mockMeta := mocks_meta.NewMetadataProvider(t)
 	mockPool := mocks_logstore_client.NewLogStoreClientPool(t)
-	mockMeta.EXPECT().GetLogMeta(mock.Anything, "foo").Return(buildLogMeta(7), nil).Once()
+	mockMeta.EXPECT().BeginDeleteLog(mock.Anything, "foo").Return(deletingLogMeta(7), nil).Once()
 	mockMeta.EXPECT().GetAllSegmentMetadata(mock.Anything, "foo").
 		Return(map[int64]*meta.SegmentMeta{0: buildSegmentMeta([]string{"n1"})}, nil).Once()
 
@@ -465,7 +478,7 @@ func TestWithMarkAttemptsIsHonoured(t *testing.T) {
 
 	mockMeta := mocks_meta.NewMetadataProvider(t)
 	mockPool := mocks_logstore_client.NewLogStoreClientPool(t)
-	mockMeta.EXPECT().GetLogMeta(mock.Anything, "foo").Return(buildLogMeta(7), nil).Once()
+	mockMeta.EXPECT().BeginDeleteLog(mock.Anything, "foo").Return(deletingLogMeta(7), nil).Once()
 	mockMeta.EXPECT().GetAllSegmentMetadata(mock.Anything, "foo").
 		Return(map[int64]*meta.SegmentMeta{0: buildSegmentMeta([]string{"n1"})}, nil).Once()
 

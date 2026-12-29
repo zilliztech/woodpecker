@@ -318,6 +318,10 @@ func (l *internalLogWriterImpl) runAuditor() {
 			if err := l.logHandle.CheckAndSetSegmentTruncatedIfNeed(ctx); err != nil {
 				logger.Ctx(ctx).Warn("check and set segment truncated failed when log auditor running", zap.String("logName", l.logHandle.GetName()), zap.Int64("logId", l.logHandle.GetId()), zap.Error(err))
 				sp.End()
+				if werr.IsSegmentNotWritableErr(err) {
+					l.onWriterInvalidated(ctx, err.Error())
+					return
+				}
 				continue
 			}
 

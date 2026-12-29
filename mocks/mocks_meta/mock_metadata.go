@@ -24,9 +24,16 @@ func (_m *MetadataProvider) EXPECT() *MetadataProvider_Expecter {
 	return &MetadataProvider_Expecter{mock: &_m.Mock}
 }
 
-// AcquireLogWriterLock provides a mock function with given fields: ctx, logName
-func (_m *MetadataProvider) AcquireLogWriterLock(ctx context.Context, logName string) (*meta.SessionLock, error) {
-	ret := _m.Called(ctx, logName)
+// AcquireLogWriterLock provides a mock function with given fields: ctx, logName, expectedLogID
+func (_m *MetadataProvider) AcquireLogWriterLock(ctx context.Context, logName string, expectedLogID ...int64) (*meta.SessionLock, error) {
+	_va := make([]interface{}, len(expectedLogID))
+	for _i := range expectedLogID {
+		_va[_i] = expectedLogID[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, ctx, logName)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
 
 	if len(ret) == 0 {
 		panic("no return value specified for AcquireLogWriterLock")
@@ -34,19 +41,19 @@ func (_m *MetadataProvider) AcquireLogWriterLock(ctx context.Context, logName st
 
 	var r0 *meta.SessionLock
 	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context, string) (*meta.SessionLock, error)); ok {
-		return rf(ctx, logName)
+	if rf, ok := ret.Get(0).(func(context.Context, string, ...int64) (*meta.SessionLock, error)); ok {
+		return rf(ctx, logName, expectedLogID...)
 	}
-	if rf, ok := ret.Get(0).(func(context.Context, string) *meta.SessionLock); ok {
-		r0 = rf(ctx, logName)
+	if rf, ok := ret.Get(0).(func(context.Context, string, ...int64) *meta.SessionLock); ok {
+		r0 = rf(ctx, logName, expectedLogID...)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(*meta.SessionLock)
 		}
 	}
 
-	if rf, ok := ret.Get(1).(func(context.Context, string) error); ok {
-		r1 = rf(ctx, logName)
+	if rf, ok := ret.Get(1).(func(context.Context, string, ...int64) error); ok {
+		r1 = rf(ctx, logName, expectedLogID...)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -62,13 +69,21 @@ type MetadataProvider_AcquireLogWriterLock_Call struct {
 // AcquireLogWriterLock is a helper method to define mock.On call
 //   - ctx context.Context
 //   - logName string
-func (_e *MetadataProvider_Expecter) AcquireLogWriterLock(ctx interface{}, logName interface{}) *MetadataProvider_AcquireLogWriterLock_Call {
-	return &MetadataProvider_AcquireLogWriterLock_Call{Call: _e.mock.On("AcquireLogWriterLock", ctx, logName)}
+//   - expectedLogID ...int64
+func (_e *MetadataProvider_Expecter) AcquireLogWriterLock(ctx interface{}, logName interface{}, expectedLogID ...interface{}) *MetadataProvider_AcquireLogWriterLock_Call {
+	return &MetadataProvider_AcquireLogWriterLock_Call{Call: _e.mock.On("AcquireLogWriterLock",
+		append([]interface{}{ctx, logName}, expectedLogID...)...)}
 }
 
-func (_c *MetadataProvider_AcquireLogWriterLock_Call) Run(run func(ctx context.Context, logName string)) *MetadataProvider_AcquireLogWriterLock_Call {
+func (_c *MetadataProvider_AcquireLogWriterLock_Call) Run(run func(ctx context.Context, logName string, expectedLogID ...int64)) *MetadataProvider_AcquireLogWriterLock_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(string))
+		variadicArgs := make([]int64, len(args)-2)
+		for i, a := range args[2:] {
+			if a != nil {
+				variadicArgs[i] = a.(int64)
+			}
+		}
+		run(args[0].(context.Context), args[1].(string), variadicArgs...)
 	})
 	return _c
 }
@@ -78,7 +93,66 @@ func (_c *MetadataProvider_AcquireLogWriterLock_Call) Return(_a0 *meta.SessionLo
 	return _c
 }
 
-func (_c *MetadataProvider_AcquireLogWriterLock_Call) RunAndReturn(run func(context.Context, string) (*meta.SessionLock, error)) *MetadataProvider_AcquireLogWriterLock_Call {
+func (_c *MetadataProvider_AcquireLogWriterLock_Call) RunAndReturn(run func(context.Context, string, ...int64) (*meta.SessionLock, error)) *MetadataProvider_AcquireLogWriterLock_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// BeginDeleteLog provides a mock function with given fields: ctx, logName
+func (_m *MetadataProvider) BeginDeleteLog(ctx context.Context, logName string) (*meta.LogMeta, error) {
+	ret := _m.Called(ctx, logName)
+
+	if len(ret) == 0 {
+		panic("no return value specified for BeginDeleteLog")
+	}
+
+	var r0 *meta.LogMeta
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, string) (*meta.LogMeta, error)); ok {
+		return rf(ctx, logName)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, string) *meta.LogMeta); ok {
+		r0 = rf(ctx, logName)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*meta.LogMeta)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, string) error); ok {
+		r1 = rf(ctx, logName)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MetadataProvider_BeginDeleteLog_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'BeginDeleteLog'
+type MetadataProvider_BeginDeleteLog_Call struct {
+	*mock.Call
+}
+
+// BeginDeleteLog is a helper method to define mock.On call
+//   - ctx context.Context
+//   - logName string
+func (_e *MetadataProvider_Expecter) BeginDeleteLog(ctx interface{}, logName interface{}) *MetadataProvider_BeginDeleteLog_Call {
+	return &MetadataProvider_BeginDeleteLog_Call{Call: _e.mock.On("BeginDeleteLog", ctx, logName)}
+}
+
+func (_c *MetadataProvider_BeginDeleteLog_Call) Run(run func(ctx context.Context, logName string)) *MetadataProvider_BeginDeleteLog_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(string))
+	})
+	return _c
+}
+
+func (_c *MetadataProvider_BeginDeleteLog_Call) Return(_a0 *meta.LogMeta, _a1 error) *MetadataProvider_BeginDeleteLog_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MetadataProvider_BeginDeleteLog_Call) RunAndReturn(run func(context.Context, string) (*meta.LogMeta, error)) *MetadataProvider_BeginDeleteLog_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -797,6 +871,64 @@ func (_c *MetadataProvider_DeleteSegmentMetadata_Call) Return(_a0 error) *Metada
 }
 
 func (_c *MetadataProvider_DeleteSegmentMetadata_Call) RunAndReturn(run func(context.Context, string, int64, int64, proto.SegmentState) error) *MetadataProvider_DeleteSegmentMetadata_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// FinishDeleteLog provides a mock function with given fields: ctx, logName, target
+func (_m *MetadataProvider) FinishDeleteLog(ctx context.Context, logName string, target *meta.LogMeta) (bool, error) {
+	ret := _m.Called(ctx, logName, target)
+
+	if len(ret) == 0 {
+		panic("no return value specified for FinishDeleteLog")
+	}
+
+	var r0 bool
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, string, *meta.LogMeta) (bool, error)); ok {
+		return rf(ctx, logName, target)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, string, *meta.LogMeta) bool); ok {
+		r0 = rf(ctx, logName, target)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, string, *meta.LogMeta) error); ok {
+		r1 = rf(ctx, logName, target)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MetadataProvider_FinishDeleteLog_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'FinishDeleteLog'
+type MetadataProvider_FinishDeleteLog_Call struct {
+	*mock.Call
+}
+
+// FinishDeleteLog is a helper method to define mock.On call
+//   - ctx context.Context
+//   - logName string
+//   - target *meta.LogMeta
+func (_e *MetadataProvider_Expecter) FinishDeleteLog(ctx interface{}, logName interface{}, target interface{}) *MetadataProvider_FinishDeleteLog_Call {
+	return &MetadataProvider_FinishDeleteLog_Call{Call: _e.mock.On("FinishDeleteLog", ctx, logName, target)}
+}
+
+func (_c *MetadataProvider_FinishDeleteLog_Call) Run(run func(ctx context.Context, logName string, target *meta.LogMeta)) *MetadataProvider_FinishDeleteLog_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(string), args[2].(*meta.LogMeta))
+	})
+	return _c
+}
+
+func (_c *MetadataProvider_FinishDeleteLog_Call) Return(_a0 bool, _a1 error) *MetadataProvider_FinishDeleteLog_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MetadataProvider_FinishDeleteLog_Call) RunAndReturn(run func(context.Context, string, *meta.LogMeta) (bool, error)) *MetadataProvider_FinishDeleteLog_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1912,17 +2044,24 @@ func (_c *MetadataProvider_OpenLog_Call) RunAndReturn(run func(context.Context, 
 	return _c
 }
 
-// ReleaseLogWriterLock provides a mock function with given fields: ctx, logName
-func (_m *MetadataProvider) ReleaseLogWriterLock(ctx context.Context, logName string) error {
-	ret := _m.Called(ctx, logName)
+// ReleaseLogWriterLock provides a mock function with given fields: ctx, logName, owner
+func (_m *MetadataProvider) ReleaseLogWriterLock(ctx context.Context, logName string, owner ...*meta.SessionLock) error {
+	_va := make([]interface{}, len(owner))
+	for _i := range owner {
+		_va[_i] = owner[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, ctx, logName)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
 
 	if len(ret) == 0 {
 		panic("no return value specified for ReleaseLogWriterLock")
 	}
 
 	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, string) error); ok {
-		r0 = rf(ctx, logName)
+	if rf, ok := ret.Get(0).(func(context.Context, string, ...*meta.SessionLock) error); ok {
+		r0 = rf(ctx, logName, owner...)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -1938,13 +2077,21 @@ type MetadataProvider_ReleaseLogWriterLock_Call struct {
 // ReleaseLogWriterLock is a helper method to define mock.On call
 //   - ctx context.Context
 //   - logName string
-func (_e *MetadataProvider_Expecter) ReleaseLogWriterLock(ctx interface{}, logName interface{}) *MetadataProvider_ReleaseLogWriterLock_Call {
-	return &MetadataProvider_ReleaseLogWriterLock_Call{Call: _e.mock.On("ReleaseLogWriterLock", ctx, logName)}
+//   - owner ...*meta.SessionLock
+func (_e *MetadataProvider_Expecter) ReleaseLogWriterLock(ctx interface{}, logName interface{}, owner ...interface{}) *MetadataProvider_ReleaseLogWriterLock_Call {
+	return &MetadataProvider_ReleaseLogWriterLock_Call{Call: _e.mock.On("ReleaseLogWriterLock",
+		append([]interface{}{ctx, logName}, owner...)...)}
 }
 
-func (_c *MetadataProvider_ReleaseLogWriterLock_Call) Run(run func(ctx context.Context, logName string)) *MetadataProvider_ReleaseLogWriterLock_Call {
+func (_c *MetadataProvider_ReleaseLogWriterLock_Call) Run(run func(ctx context.Context, logName string, owner ...*meta.SessionLock)) *MetadataProvider_ReleaseLogWriterLock_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(string))
+		variadicArgs := make([]*meta.SessionLock, len(args)-2)
+		for i, a := range args[2:] {
+			if a != nil {
+				variadicArgs[i] = a.(*meta.SessionLock)
+			}
+		}
+		run(args[0].(context.Context), args[1].(string), variadicArgs...)
 	})
 	return _c
 }
@@ -1954,7 +2101,7 @@ func (_c *MetadataProvider_ReleaseLogWriterLock_Call) Return(_a0 error) *Metadat
 	return _c
 }
 
-func (_c *MetadataProvider_ReleaseLogWriterLock_Call) RunAndReturn(run func(context.Context, string) error) *MetadataProvider_ReleaseLogWriterLock_Call {
+func (_c *MetadataProvider_ReleaseLogWriterLock_Call) RunAndReturn(run func(context.Context, string, ...*meta.SessionLock) error) *MetadataProvider_ReleaseLogWriterLock_Call {
 	_c.Call.Return(run)
 	return _c
 }

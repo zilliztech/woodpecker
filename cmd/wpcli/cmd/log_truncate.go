@@ -135,6 +135,9 @@ func runLogTruncate(cmd *cobra.Command, cli *clientv3.Client, kb *meta.KeyBuilde
 	if !opt.apply || unchanged {
 		return renderMeta(cmd, result)
 	}
+	if err := checkLogMetadataWrite(lm); err != nil {
+		return err
+	}
 	if err := writeMetaBackup(opt.backup, map[string]any{"prefix": kb.Prefix(), "snapshot_revision": r.Header.Revision, "reason": opt.reason, "created_at": time.Now().UTC(), "records": []metaRawBackup{rawBackup(kv, kb.Prefix()), rawBackup(skv, kb.Prefix())}}); err != nil {
 		return wperrors.NewConfigError("persist truncation backup: " + err.Error())
 	}
