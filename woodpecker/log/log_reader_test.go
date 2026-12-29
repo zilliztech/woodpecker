@@ -18,8 +18,10 @@ package log
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -483,6 +485,142 @@ func TestLogReader_UnmarshalAndCreateLogMessage(t *testing.T) {
 		assert.Error(t, err)
 		assert.True(t, werr.ErrLogReaderReadFailed.Is(err))
 	})
+}
+
+func newNotifyReader(t *testing.T, h *testLogHandleMock) (LogReader, ReaderNotifier, *mocks_segment_handle.SegmentHandle) {
+	t.Helper()
+	h.Test(t)
+	h.On("GetName").Return("test-log")
+	h.On("GetId").Return(int64(1))
+	h.On("GetNextSegmentId", mock.Anything).Return(int64(1), nil)
+	seg := mocks_segment_handle.NewSegmentHandle(t)
+	h.On("GetExistsReadonlySegmentHandle", mock.Anything, int64(0)).Return(seg, nil)
+	seg.EXPECT().GetId(mock.Anything).Return(int64(0))
+	seg.EXPECT().GetMetadata(mock.Anything).Return(&meta.SegmentMeta{
+		Metadata: &proto.SegmentMetadata{State: proto.SegmentState_Active},
+	})
+
+	session := &fakeReaderTempSession{logId: 1, readerName: "test-reader"}
+	reader, err := NewLogBatchReader(t.Context(), h, nil, &LogMessageId{}, session.readerName, session, newTestConfig())
+	require.NoError(t, err)
+	notifier, ok := reader.(ReaderNotifier)
+	require.True(t, ok)
+	return reader, notifier, seg
+}
+
+func TestLogReader_NotifyWakesReadNext(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		missingSegment bool
+		batch          *proto.BatchReadResult
+		err            error
+	}{
+		{name: "waiting for segment", missingSegment: true},
+		{name: "waiting for entry", err: werr.ErrEntryNotFound},
+		{name: "empty batch", batch: &proto.BatchReadResult{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := &testLogHandleMock{}
+				if tc.missingSegment {
+					h.On("GetNextSegmentId", mock.Anything).Return(int64(0), nil).Once()
+				}
+				reader, notifier, seg := newNotifyReader(t, h)
+				if !tc.missingSegment {
+					seg.EXPECT().ReadBatchAdv(mock.Anything, int64(0), mock.Anything, mock.Anything).Return(tc.batch, tc.err).Once()
+				}
+				data, err := MarshalMessage(&WriteMessage{Payload: []byte("next")})
+				require.NoError(t, err)
+				seg.EXPECT().ReadBatchAdv(mock.Anything, int64(0), mock.Anything, mock.Anything).Return(&proto.BatchReadResult{
+					Entries: []*proto.LogEntry{{Values: data}},
+				}, nil).Once()
+
+				// Deliver the hint 10 ms into the 200 ms wait, in virtual time.
+				const delay = 10 * time.Millisecond
+				go func() {
+					synctest.Wait()
+					time.Sleep(delay)
+					notifier.Notify()
+				}()
+				start := time.Now()
+				msg, err := reader.ReadNext(t.Context())
+				require.NoError(t, err)
+				require.Equal(t, []byte("next"), msg.Payload)
+				require.Equal(t, delay, time.Since(start))
+			})
+		})
+	}
+}
+
+func TestLogReader_NotifyDuringRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader, notifier, seg := newNotifyReader(t, &testLogHandleMock{})
+		start := time.Now()
+		// A burst during I/O should skip exactly one wait.
+		seg.EXPECT().ReadBatchAdv(mock.Anything, int64(0), mock.Anything, mock.Anything).Run(func(context.Context, int64, int64, *proto.LastReadState) {
+			var callers sync.WaitGroup
+			for range 10 {
+				callers.Go(notifier.Notify)
+			}
+			callers.Wait()
+		}).Return(nil, werr.ErrEntryNotFound).Once()
+		seg.EXPECT().ReadBatchAdv(mock.Anything, int64(0), mock.Anything, mock.Anything).Run(func(context.Context, int64, int64, *proto.LastReadState) {
+			require.Zero(t, time.Since(start))
+		}).Return(nil, werr.ErrEntryNotFound).Once()
+		seg.EXPECT().ReadBatchAdv(mock.Anything, int64(0), mock.Anything, mock.Anything).Return(nil, werr.ErrInternalError).Once()
+
+		msg, err := reader.ReadNext(t.Context())
+		require.Nil(t, msg)
+		require.ErrorIs(t, err, werr.ErrInternalError)
+		require.Equal(t, NoDataReadWaitIntervalMs*time.Millisecond, time.Since(start))
+	})
+}
+
+func TestLogReader_NotifyDuringSuccessfulRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader, notifier, seg := newNotifyReader(t, &testLogHandleMock{})
+		data, err := MarshalMessage(&WriteMessage{Payload: []byte("first")})
+		require.NoError(t, err)
+		seg.EXPECT().ReadBatchAdv(mock.Anything, int64(0), mock.Anything, mock.Anything).Run(func(context.Context, int64, int64, *proto.LastReadState) {
+			notifier.Notify()
+		}).Return(&proto.BatchReadResult{Entries: []*proto.LogEntry{{Values: data}}}, nil).Once()
+		msg, err := reader.ReadNext(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, int64(0), msg.Id.EntryId)
+
+		// The old hint must not skip the wait for the next entry.
+		seg.EXPECT().ReadBatchAdv(mock.Anything, int64(1), mock.Anything, mock.Anything).Return(nil, werr.ErrEntryNotFound).Once()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		defer cancel()
+		_, err = reader.ReadNext(ctx)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+}
+
+func TestLogReader_NotifyDoesNotMaskErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		readErr error
+		wantErr error
+	}{
+		{"read error", werr.ErrInternalError, werr.ErrInternalError},
+		{"cancellation", werr.ErrEntryNotFound, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader, notifier, seg := newNotifyReader(t, &testLogHandleMock{})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			seg.EXPECT().ReadBatchAdv(mock.Anything, int64(0), mock.Anything, mock.Anything).Run(func(context.Context, int64, int64, *proto.LastReadState) {
+				notifier.Notify()
+				if tc.wantErr == context.Canceled {
+					cancel()
+				}
+			}).Return(nil, tc.readErr).Once()
+			msg, err := reader.ReadNext(ctx)
+			require.Nil(t, msg)
+			require.ErrorIs(t, err, tc.wantErr)
+		})
+	}
 }
 
 func TestLogReader_WaitWithContext(t *testing.T) {
