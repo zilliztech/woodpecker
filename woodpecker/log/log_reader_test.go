@@ -24,11 +24,16 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/zilliztech/woodpecker/common/config"
+	"github.com/zilliztech/woodpecker/common/logger"
+	"github.com/zilliztech/woodpecker/common/metrics"
 	"github.com/zilliztech/woodpecker/common/werr"
 	"github.com/zilliztech/woodpecker/meta"
 	"github.com/zilliztech/woodpecker/mocks/mocks_meta"
@@ -1638,6 +1643,50 @@ func TestUpdateReaderInfoIntervalOutlastsEtcdRequestTimeout(t *testing.T) {
 	require.Positive(t, requestTimeoutMs, "etcd request timeout must be configured")
 	assert.Greater(t, int(UpdateReaderInfoIntervalMs), requestTimeoutMs,
 		"reader reporting interval must outlast one etcd request timeout, else a degraded etcd stalls every poll")
+}
+
+func TestLogReader_ReadNext_RetryCorruptBlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		core, logs := observer.New(zap.WarnLevel)
+		t.Cleanup(logger.ReplaceGlobals(zap.New(core)))
+		reader, _, seg := newNotifyReader(t, &testLogHandleMock{})
+		r := reader.(*logBatchReaderImpl)
+		retries := metrics.WpLogReaderCorruptionRetriesTotal.WithLabelValues(r.logNs, r.logIdStr)
+		before := testutil.ToFloat64(retries)
+		data, err := MarshalMessage(&WriteMessage{Payload: []byte("entry")})
+		require.NoError(t, err)
+		seg.EXPECT().ReadBatchAdv(mock.Anything, int64(0), mock.Anything, mock.Anything).Return(&proto.BatchReadResult{
+			Entries: []*proto.LogEntry{{Values: data}},
+		}, nil).Once()
+		_, err = reader.ReadNext(t.Context())
+		require.NoError(t, err)
+
+		// A timeout while waiting on a damaged block must leave entry 1 pending.
+		corrupt := werr.ErrFileReaderCorrupted.WithCauseErrMsg("block CRC mismatch")
+		seg.EXPECT().ReadBatchAdv(mock.Anything, int64(1), mock.Anything, mock.Anything).Return(nil, corrupt).Twice()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		defer cancel()
+		msg, err := reader.ReadNext(ctx)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Nil(t, msg)
+		const warning = "read entries error"
+		require.Equal(t, 1, logs.FilterMessage(warning).Len())
+
+		// The next call hits the same error once, then retries the same entry.
+		seg.EXPECT().ReadBatchAdv(mock.Anything, int64(1), mock.Anything, mock.Anything).Return(&proto.BatchReadResult{
+			Entries: []*proto.LogEntry{{EntryId: 1, Values: data}},
+		}, nil).Once()
+		msg, err = reader.ReadNext(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, LogMessageId{SegmentId: 0, EntryId: 1}, *msg.Id)
+		require.Equal(t, []byte("entry"), msg.Payload)
+		require.Equal(t, before+2, testutil.ToFloat64(retries))
+		warnings := logs.FilterMessage(warning).All()
+		require.Len(t, warnings, 1)
+		require.Equal(t, zap.WarnLevel, warnings[0].Level)
+		require.Equal(t, true, warnings[0].ContextMap()["retryingCorruptBlock"])
+		require.Equal(t, int64(1), warnings[0].ContextMap()["entryId"])
+	})
 }
 
 func TestLogReader_ReadNext_OtherReadError(t *testing.T) {

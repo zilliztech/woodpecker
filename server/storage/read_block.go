@@ -19,9 +19,11 @@ package storage
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"sort"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -33,11 +35,12 @@ import (
 // LocalBlockReader reads one complete block at a time from an inline WAL.
 // The caller holds the reader lock and applies entry visibility and LAC limits.
 type LocalBlockReader struct {
-	Path       string
-	ReadAt     func(context.Context, int64, int) ([]byte, error)
-	ReadFooter func(context.Context) *codec.FooterRecord
-	Footer     *codec.FooterRecord
-	Indexes    []*codec.IndexRecord
+	Path           string
+	CorruptionWarn *logger.Cooldown
+	ReadAt         func(context.Context, int64, int) ([]byte, error)
+	ReadFooter     func(context.Context) *codec.FooterRecord
+	Footer         *codec.FooterRecord
+	Indexes        []*codec.IndexRecord
 }
 
 // Read returns a nil index at the end of a finalized WAL.
@@ -71,6 +74,15 @@ func (r LocalBlockReader) Read(ctx context.Context, blockID, offset int64) (*cod
 		}
 		return nil, nil, nil, r.readError(err)
 	}
+	// Finalization writes the inline index before the footer. A resume can
+	// reach it while the footer is still missing. The block header window is
+	// four bytes short of an index record, so verify the full record first.
+	if r.Footer == nil && !first && headers[4] == codec.IndexRecordType && binary.LittleEndian.Uint32(headers[5:]) == codec.IndexRecordSize {
+		if _, err := r.readIndex(ctx, offset); err != nil {
+			return nil, nil, nil, err
+		}
+		return nil, nil, nil, io.EOF
+	}
 	file, header, err := codec.DecodeBlockHeader(headers, first)
 	if err == nil && index != nil {
 		err = codec.ValidateBlockHeader(header, index.BlockNumber, index)
@@ -90,11 +102,13 @@ func (r LocalBlockReader) Read(ctx context.Context, blockID, offset int64) (*cod
 	}
 	records, err := codec.DecodeBlockData(header, body)
 	if err != nil {
-		logger.Ctx(ctx).Warn("block data integrity verification failed",
-			zap.String("filePath", r.Path),
-			zap.Int64("blockNumber", blockID),
-			zap.Int32("recordBlockNumber", header.BlockNumber),
-			zap.Error(err))
+		if r.CorruptionWarn == nil || r.CorruptionWarn.Allow(time.Minute) {
+			logger.Ctx(ctx).Warn("block data integrity verification failed",
+				zap.String("filePath", r.Path),
+				zap.Int64("blockNumber", blockID),
+				zap.Int32("recordBlockNumber", header.BlockNumber),
+				zap.Error(err))
+		}
 		return nil, nil, nil, werr.ErrFileReaderCorrupted.WithCauseErr(err)
 	}
 
@@ -119,14 +133,20 @@ func (r LocalBlockReader) readError(err error) error {
 // entries to return. A resume can bypass footer discovery and hit the inline
 // index or an unindexed torn tail left behind when the segment was finalized.
 func (r LocalBlockReader) EmptyBatchError(ctx context.Context, err error, offset, startEntryID int64) error {
-	if r.Footer != nil || (err != io.EOF && !werr.ErrFileReaderCorrupted.Is(err)) {
+	if err != io.EOF && !werr.ErrFileReaderCorrupted.Is(err) {
 		return err
 	}
-	if footer := r.ReadFooter(ctx); footer != nil {
+	footer := r.Footer
+	if footer == nil {
+		footer = r.ReadFooter(ctx)
+	}
+	if footer != nil {
+		// Older recovery writers can index a torn block beyond the final LAC.
+		// The same boundary applies whether the footer was cached or just read.
 		if footer.Version >= 6 && startEntryID > footer.LAC {
 			return werr.ErrFileReaderEndOfFile
 		}
-		if r.pastLastBlock(ctx, footer, offset) {
+		if r.Footer == nil && r.pastLastBlock(ctx, footer, offset) {
 			// V5 has no LAC. A V6 replica can be short of the final LAC
 			// and another replica may still serve the requested entry.
 			if footer.Version == 5 {
@@ -154,11 +174,22 @@ func (r LocalBlockReader) pastLastBlock(ctx context.Context, footer *codec.Foote
 	if int64(footer.IndexLength) != int64(footer.TotalBlocks)*size {
 		return false
 	}
-	data, err := r.ReadAt(ctx, int64(footer.IndexOffset)+int64(footer.IndexLength)-size, size)
+	last, err := r.readIndex(ctx, int64(footer.IndexOffset)+int64(footer.IndexLength)-size)
+	return err == nil && last.StartOffset >= 0 && offset-last.StartOffset >= int64(last.BlockSize)
+}
+
+func (r LocalBlockReader) readIndex(ctx context.Context, offset int64) (*codec.IndexRecord, error) {
+	data, err := r.ReadAt(ctx, offset, codec.RecordHeaderSize+codec.IndexRecordSize)
 	if err != nil {
-		return false
+		return nil, r.readError(err)
 	}
 	rec, err := codec.DecodeRecord(data)
-	last, ok := rec.(*codec.IndexRecord)
-	return err == nil && ok && last.StartOffset >= 0 && offset-last.StartOffset >= int64(last.BlockSize)
+	if err != nil {
+		return nil, werr.ErrFileReaderCorrupted.WithCauseErr(err)
+	}
+	index, ok := rec.(*codec.IndexRecord)
+	if !ok {
+		return nil, werr.ErrFileReaderCorrupted.WithCauseErrMsg("expected an inline index record")
+	}
+	return index, nil
 }

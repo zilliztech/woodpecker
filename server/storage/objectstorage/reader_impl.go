@@ -73,7 +73,8 @@ type MinioFileReaderAdv struct {
 	maxBatchSize int64
 
 	// close state
-	closed atomic.Bool
+	closed         atomic.Bool
+	corruptionWarn logger.Cooldown
 }
 
 // NewMinioFileReaderAdv creates a new object storage reader
@@ -557,10 +558,12 @@ func (f *MinioFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt stora
 
 		for _, result := range batchResults {
 			if result.err != nil {
-				logger.Ctx(ctx).Warn("Failed to process block",
-					zap.String("segmentFileKey", f.segmentFileKey),
-					zap.Int64("blockNumber", result.blockID),
-					zap.Error(result.err))
+				if !werr.ErrFileReaderCorrupted.Is(result.err) || f.corruptionWarn.Allow(time.Minute) {
+					logger.Ctx(ctx).Warn("Failed to process block",
+						zap.String("segmentFileKey", f.segmentFileKey),
+						zap.Int64("blockNumber", result.blockID),
+						zap.Error(result.err))
+				}
 				readErr = result.err
 				break
 			}

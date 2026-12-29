@@ -64,6 +64,7 @@ type LocalFileReaderAdv struct {
 	blockIndexes     []*codec.IndexRecord
 	isIncompleteFile atomic.Bool // Whether this file is incomplete (no footer)
 	closed           atomic.Bool
+	corruptionWarn   logger.Cooldown
 }
 
 // NewLocalFileReaderAdv creates a new local filesystem reader
@@ -638,7 +639,7 @@ func (r *LocalFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt stora
 	readBytes := int64(0)
 	blocks := storage.LocalBlockReader{
 		Path: r.filePath, ReadAt: r.readAtUnsafe, ReadFooter: r.readFooterFromDiskUnsafe,
-		Footer: r.footer, Indexes: r.blockIndexes,
+		Footer: r.footer, Indexes: r.blockIndexes, CorruptionWarn: &r.corruptionWarn,
 	}
 	var blockErr error
 

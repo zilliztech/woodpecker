@@ -34,6 +34,18 @@ import (
 
 type contextKey string
 
+// Cooldown permits a log message immediately and then at most once per
+// interval. Keep one per source so a noisy reader cannot silence another.
+type Cooldown struct {
+	next atomic.Int64
+}
+
+func (c *Cooldown) Allow(interval time.Duration) bool {
+	now := time.Now().UnixNano()
+	next := c.next.Load()
+	return now >= next && c.next.CompareAndSwap(next, now+interval.Nanoseconds())
+}
+
 var (
 	stdoutOutput = newAsyncOutput(os.Stdout, resolveOutputPolicy(config.AsyncWriteConfig{}))
 

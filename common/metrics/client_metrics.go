@@ -201,6 +201,12 @@ var (
 		Name:      "reader_temp_info_errors_total",
 		Help:      "Total reader temp info maintenance failures, by operation",
 	}, []string{"log_ns", "log_id", "operation"})
+	WpLogReaderCorruptionRetriesTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: woodpeckerNamespace,
+		Subsystem: clientRole,
+		Name:      "reader_corruption_retries_total",
+		Help:      "Total reader retries after a batch read failed due to block corruption",
+	}, []string{"log_ns", "log_id"})
 	// Forced read-position moves over physically cleaned (GC'd) segments. This is
 	// an expected outcome of truncation, but it is silent to the application, so
 	// it is counted here: entries in the skipped range are never delivered.
@@ -398,6 +404,7 @@ func RegisterClientMetricsWithRegisterer(registerer prometheus.Registerer) {
 		registerer.MustRegister(WpLogReaderBytesRead)
 		registerer.MustRegister(WpLogReaderOperationLatency)
 		registerer.MustRegister(WpLogReaderTempInfoErrorsTotal)
+		registerer.MustRegister(WpLogReaderCorruptionRetriesTotal)
 		registerer.MustRegister(WpLogReaderGCSkipsTotal)
 		registerer.MustRegister(WpLogReaderSkipRangeSkipsTotal)
 		// LogWriter metrics

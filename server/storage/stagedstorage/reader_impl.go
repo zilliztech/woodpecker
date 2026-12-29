@@ -77,6 +77,7 @@ type StagedFileReaderAdv struct {
 	isIncompleteFile atomic.Bool // Whether this file is incomplete (no footer)
 	isCompacted      atomic.Bool // Whether this segment is compacted (data in minio)
 	closed           atomic.Bool
+	corruptionWarn   logger.Cooldown
 
 	lacMu            sync.RWMutex
 	lastAddConfirmed atomic.Int64 // only for runtime segment reads; reduces multi-node requests compared to quorum read
@@ -1040,7 +1041,7 @@ func (r *StagedFileReaderAdv) readDataBlocksWithFinalizedFooterLACUnsafe(ctx con
 	readBytes := int64(0)
 	blocks := storage.LocalBlockReader{
 		Path: r.filePath, ReadAt: r.readAtUnsafe, ReadFooter: r.readFooterFromDiskUnsafe,
-		Footer: r.footer, Indexes: r.blockIndexes,
+		Footer: r.footer, Indexes: r.blockIndexes, CorruptionWarn: &r.corruptionWarn,
 	}
 	var blockErr error
 
@@ -1428,9 +1429,11 @@ func (r *StagedFileReaderAdv) readCompactedDataFromObjectStorage(ctx context.Con
 	for i, future := range futures {
 		result, err := future.Await()
 		if err != nil {
-			logger.Ctx(ctx).Warn("failed to await block reading task",
-				zap.Int("blockIndex", i),
-				zap.Error(err))
+			if !werr.ErrFileReaderCorrupted.Is(err) || r.corruptionWarn.Allow(time.Minute) {
+				logger.Ctx(ctx).Warn("failed to await block reading task",
+					zap.Int("blockIndex", i),
+					zap.Error(err))
+			}
 			// The data to be read must be sequential. If one block cannot be read here, it will be aborted.
 			// Let subsequent retries continue at this breakpoint. Record the error: if NOTHING was
 			// collected it must surface as a read error, not EOF (see below).

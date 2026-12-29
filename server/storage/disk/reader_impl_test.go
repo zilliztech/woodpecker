@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/zilliztech/woodpecker/common/channel"
 	"github.com/zilliztech/woodpecker/common/config"
 	"github.com/zilliztech/woodpecker/common/werr"
 	"github.com/zilliztech/woodpecker/proto"
@@ -189,9 +190,16 @@ func TestLocalFileReaderAdv_ResumeAtInlineIndex(t *testing.T) {
 	writer, err := NewLocalFileWriter(ctx, dir, 1, 0, localWriterTestConfig(t, dir))
 	require.NoError(t, err)
 	defer writer.Close(ctx)
-	_, err = writer.WriteDataAsync(ctx, 0, []byte("data"), nil)
+	ack := channel.NewLocalResultChannel(t.Name())
+	_, err = writer.WriteDataAsync(ctx, 0, []byte("data"), ack)
 	require.NoError(t, err)
 	require.NoError(t, writer.Sync(ctx))
+	// Sync queues the flush. Wait for the entry to reach disk before reading.
+	ackCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	result, err := ack.ReadResult(ackCtx)
+	require.NoError(t, err)
+	require.NoError(t, result.Err)
 
 	reader, err := NewLocalFileReaderAdv(ctx, dir, 1, 0, readerTestConfig(dir, 4096))
 	require.NoError(t, err)

@@ -18,6 +18,7 @@ package log
 
 import (
 	"context"
+	"errors"
 	"math"
 	"strconv"
 	"time"
@@ -118,6 +119,8 @@ type logBatchReaderImpl struct {
 	// one map lookup, so it is checked on every segment resolved; re-reading it costs a metadata
 	// read, so that happens only while stuck.
 	skips *proto.LogSkipRanges
+	// A corrupt block can stall many consecutive ReadNext calls on this reader.
+	corruptionWarn logger.Cooldown
 }
 
 // publishReadFrontierMetric records where this reader has got to. Observability
@@ -195,8 +198,8 @@ func (l *logBatchReaderImpl) Notify() {
 // ReadNext reads the next log message from the log, blocking until a message is returned.
 // The main logic is: for each segment, it retrieves batches and caches them locally, then returns them one by one.
 // Whether a segment is fully read is determined only when the segment EOF is encountered, at which point the next segment is read.
-// If there is an error reading the current segment or an entry is not found, it indicates that the segment may not have ended,
-// and it will wait and try to read again.
+// Missing entries and corrupt blocks keep the reader at the same position.
+// Retrying here allows a replica to recover or a declared skip range to take effect.
 func (l *logBatchReaderImpl) ReadNext(ctx context.Context) (*LogMessage, error) {
 	ctx, sp := logger.NewIntentCtxWithParent(ctx, ReaderScopeName, "ReadNext")
 	defer sp.End()
@@ -306,9 +309,19 @@ func (l *logBatchReaderImpl) ReadNext(ctx context.Context) (*LogMessage, error) 
 				continue
 			}
 
-			// If entry not found, wait and retry until EOF
-			if werr.ErrEntryNotFound.Is(readBatchErr) {
-				// just wait and retry
+			// Replica selection is complete. Keep this reader alive so report
+			// ticks can pick up a skip range without advancing past a bad block.
+			corrupt := errors.Is(readBatchErr, werr.ErrFileReaderCorrupted)
+			if corrupt {
+				metrics.WpLogReaderCorruptionRetriesTotal.WithLabelValues(l.logNs, l.logIdStr).Inc()
+				if l.corruptionWarn.Allow(time.Minute) {
+					logger.Ctx(ctx).Warn("read entries error",
+						zap.String("logName", l.logName), zap.Int64("logId", l.logId),
+						zap.String("readerName", l.readerName), zap.Int64("segmentId", segId),
+						zap.Int64("entryId", entryId), zap.Bool("retryingCorruptBlock", true), zap.Error(readBatchErr))
+				}
+			}
+			if werr.ErrEntryNotFound.Is(readBatchErr) || corrupt {
 				if waitErr := l.waitWithContext(ctx); waitErr != nil {
 					metrics.WpLogReaderOperationLatency.WithLabelValues(l.logNs, l.logIdStr, "read_next", "cancel").Observe(float64(time.Since(start).Milliseconds()))
 					return nil, waitErr
