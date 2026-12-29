@@ -93,7 +93,7 @@ type LocalFileWriter struct {
 	finalizing      atomic.Bool
 	fenced          atomic.Bool
 	recovered       atomic.Bool
-	lockFile        *flock.Flock // Lock file handle
+	lockFile        *flock.Flock // Set once at open. Fence can check Locked concurrently with Close.
 	lockFilePath    string       // Path to the lock file
 
 	// Async flush management
@@ -1110,9 +1110,12 @@ func (w *LocalFileWriter) Fence(ctx context.Context) (_ int64, retErr error) {
 		return w.GetLastEntryId(ctx), err
 	}
 
-	// wait if necessary
-	if err := waitForFenceCheckIntervalIfLockExists(ctx, w.baseDir, w.logId, w.segmentId, fenceFlagPath); err != nil {
-		return w.GetLastEntryId(ctx), err
+	// The lock owner has already drained its writes. A recovery writer may
+	// still need to give another process time to observe the marker.
+	if w.lockFile == nil || !w.lockFile.Locked() {
+		if err := waitForFenceCheckIntervalIfLockExists(ctx, w.baseDir, w.logId, w.segmentId, fenceFlagPath); err != nil {
+			return w.GetLastEntryId(ctx), err
+		}
 	}
 
 	lastEntryId := w.GetLastEntryId(ctx)
@@ -1468,7 +1471,6 @@ func (s *LocalFileWriter) releaseSegmentLock(ctx context.Context) error {
 		}
 	}
 
-	s.lockFile = nil
 	s.lockFilePath = ""
 	return nil
 }
