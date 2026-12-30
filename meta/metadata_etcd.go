@@ -237,14 +237,9 @@ func hasLegacyMetadata(ctx context.Context, client *clientv3.Client) (bool, erro
 
 // onlyLogIdGenSurvives reports whether the sole surviving instance-level key is logidgen.
 //
-// ClearMeta deliberately preserves the log id counter while clearing everything else, because
-// logId appears in object-storage and node-local data paths and restarting it would let a new
-// log reuse a directory an old one may still have objects in. That leaves exactly one of the
-// four keys present, which the all-or-nothing check above would otherwise reject — the node
-// would refuse to start after a legitimate clear.
-//
-// Any other partial combination is still an error: it means something wrote or deleted these
-// keys outside of ClearMeta, and guessing at the intent is worse than refusing.
+// ClearMeta(false) normally re-seeds the other three keys. Also accept a prefix
+// containing just the preserved counter so a restart cannot reuse old log paths.
+// Reject every other partially initialized state.
 //
 // The response order matches `keys` in InitIfNecessary: instance, version, logidgen,
 // quorumidgen.
@@ -262,9 +257,7 @@ func onlyLogIdGenSurvives(responses []*etcdserverpb.ResponseOp) bool {
 	return true
 }
 
-// InitIfNecessary initializes the metadata provider if necessary.
-// It checks if there is logIdGen,instance,quorumIdGen keys in etcd.
-// If not, it creates them.
+// InitIfNecessary creates the instance keys without overwriting a concurrent initializer.
 func (e *metadataProviderEtcd) InitIfNecessary(ctx context.Context) error {
 	ctx, sp := otel.Tracer(CurrentScopeName).Start(ctx, "InitIfNecessary")
 	defer sp.End()
@@ -275,16 +268,15 @@ func (e *metadataProviderEtcd) InitIfNecessary(ctx context.Context) error {
 		e.keyBuilder.LogIdGeneratorKey(),
 		e.keyBuilder.QuorumIdGeneratorKey(),
 	}
-	ops := make([]clientv3.Op, 0, 4)
-	ops = append(ops, clientv3.OpGet(keys[0]))
-	ops = append(ops, clientv3.OpGet(keys[1]))
-	ops = append(ops, clientv3.OpGet(keys[2]))
-	ops = append(ops, clientv3.OpGet(keys[3]))
+	reads := make([]clientv3.Op, len(keys))
+	for i, key := range keys {
+		reads[i] = clientv3.OpGet(key)
+	}
 	ctx1, cancel1 := e.getContextWithTimeout(ctx)
 	defer cancel1()
 
 	log := logger.Ctx(ctx)
-	resp, err := e.client.Txn(ctx1).If().Then(ops...).Commit()
+	resp, err := e.client.Txn(ctx1).Then(reads...).Commit()
 	if err != nil || !resp.Succeeded {
 		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "init_if_necessary", "error").Inc()
 		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "init_if_necessary", "error").Observe(float64(time.Since(startTime).Milliseconds()))
@@ -292,12 +284,25 @@ func (e *metadataProviderEtcd) InitIfNecessary(ctx context.Context) error {
 		return werr.ErrMetadataRead.WithCauseErr(err)
 	}
 	sp.AddEvent("GetServiceMetaCompleted", trace.WithAttributes(attribute.Int64("elapsedTime", time.Since(startTime).Milliseconds())))
-	initOps := make([]clientv3.Op, 0, 4)
-	for index, rp := range resp.Responses {
-		if len(rp.GetResponseRange().Kvs) == 0 {
+
+	// All attempts share the write timeout. On a comparison miss Else returns
+	// a fresh snapshot for the same validation as the initial read.
+	ctx2, cancel2 := e.getContextWithTimeout(ctx)
+	defer cancel2()
+	for {
+		initOps := make([]clientv3.Op, 0, len(keys))
+		cmps := make([]clientv3.Cmp, 0, len(keys))
+		for index, rp := range resp.Responses {
+			key := keys[index]
+			if kvs := rp.GetResponseRange().Kvs; len(kvs) > 0 {
+				// The retained logidgen may advance, but must still be the same key.
+				cmps = append(cmps, clientv3.Compare(clientv3.CreateRevision(key), "=", kvs[0].CreateRevision))
+				continue
+			}
+			cmps = append(cmps, clientv3.Compare(clientv3.CreateRevision(key), "=", 0))
 			if index == 0 {
 				// instance initial value is a uuid
-				initOps = append(initOps, clientv3.OpPut(keys[index], uuid.New().String()))
+				initOps = append(initOps, clientv3.OpPut(key, uuid.New().String()))
 			} else if index == 1 {
 				// meta version initial value
 				v := &proto.Version{
@@ -312,36 +317,35 @@ func (e *metadataProviderEtcd) InitIfNecessary(ctx context.Context) error {
 					log.Warn("encode version failed", zap.Error(encodeErr))
 					return werr.ErrMetadataEncode.WithCauseErr(encodeErr)
 				}
-				initOps = append(initOps, clientv3.OpPut(keys[index], string(data)))
+				initOps = append(initOps, clientv3.OpPut(key, string(data)))
 			} else {
 				// idgen initial value is 0
-				initOps = append(initOps, clientv3.OpPut(keys[index], "0"))
+				initOps = append(initOps, clientv3.OpPut(key, "0"))
 			}
-			log.Debug("service metadata key not found, will initialize", zap.String("key", keys[index]))
+			log.Debug("service metadata key not found, will initialize", zap.String("key", key))
 		}
-	}
-	if len(initOps) == 0 {
-		// cluster already initialized successfully
-		log.Debug("cluster already initialized, skipping initialization")
-		return nil
-	} else if len(initOps) != len(keys) && !onlyLogIdGenSurvives(resp.Responses) {
-		// cluster already initialized partially, but not all
-		err = werr.ErrMetadataInit.WithCauseErrMsg("some keys already exists")
-		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "init_if_necessary", "error").Inc()
-		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "init_if_necessary", "error").Observe(float64(time.Since(startTime).Milliseconds()))
-		log.Warn("init operation failed, some keys already exists", zap.Error(err))
-		return err
-	}
-	// cluster not initialized, initialize it
-	ctx2, cancel2 := e.getContextWithTimeout(ctx)
-	defer cancel2()
-	initResp, initErr := e.client.Txn(ctx2).If().Then(initOps...).Commit()
-	if initErr != nil || !initResp.Succeeded {
-		err = werr.ErrMetadataInit.WithCauseErr(initErr)
-		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "init_if_necessary", "error").Inc()
-		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "init_if_necessary", "error").Observe(float64(time.Since(startTime).Milliseconds()))
-		log.Warn("init operation failed", zap.Error(err))
-		return err
+		if len(initOps) == 0 {
+			log.Debug("cluster already initialized, skipping initialization")
+			return nil
+		}
+		if len(initOps) != len(keys) && !onlyLogIdGenSurvives(resp.Responses) {
+			err = werr.ErrMetadataInit.WithCauseErrMsg("some keys already exists")
+			metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "init_if_necessary", "error").Inc()
+			metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "init_if_necessary", "error").Observe(float64(time.Since(startTime).Milliseconds()))
+			log.Warn("init operation failed, some keys already exists", zap.Error(err))
+			return err
+		}
+
+		resp, err = e.client.Txn(ctx2).If(cmps...).Then(initOps...).Else(reads...).Commit()
+		if err != nil {
+			metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "init_if_necessary", "error").Inc()
+			metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "init_if_necessary", "error").Observe(float64(time.Since(startTime).Milliseconds()))
+			log.Warn("init operation failed", zap.Error(err))
+			return werr.ErrMetadataInit.WithCauseErr(err)
+		}
+		if resp.Succeeded {
+			break
+		}
 	}
 	sp.AddEvent("InitServiceMetaCompleted", trace.WithAttributes(attribute.Int64("elapsedTime", time.Since(startTime).Milliseconds())))
 	// cluster initialized successfully

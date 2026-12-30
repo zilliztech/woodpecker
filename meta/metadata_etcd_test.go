@@ -85,6 +85,7 @@ func TestAll(t *testing.T) {
 	require.NoError(t, err)
 	defer etcd.StopEtcdServer()
 	t.Run("test init if necessary", testInitIfNecessary)
+	t.Run("test init concurrent", testInitConcurrent)
 	t.Run("test configured metadata prefix", testConfiguredMetadataPrefix)
 	t.Run("test configured prefix under legacy root", testConfiguredPrefixUnderLegacyRoot)
 	t.Run("test legacy metadata prefix fallback", testLegacyMetadataPrefixFallback)
@@ -248,6 +249,96 @@ func testInitIfNecessary(t *testing.T) {
 	}
 
 	t.Logf("clear finished")
+}
+
+// initRaceKV runs a competing operation after the initial read and before
+// the second transaction. Both clients use the same embedded etcd server.
+type initRaceKV struct {
+	clientv3.KV
+	txns        int
+	beforeWrite func()
+}
+
+func (k *initRaceKV) Txn(ctx context.Context) clientv3.Txn {
+	k.txns++
+	if k.txns == 2 {
+		k.beforeWrite()
+	}
+	return k.KV.Txn(ctx)
+}
+
+func testInitConcurrent(t *testing.T) {
+	ctx := context.Background()
+	cli, err := etcd.GetEmbedEtcdClient()
+	require.NoError(t, err)
+	kb := legacyKeyBuilder()
+	lateInitializer := func(t *testing.T, beforeWrite func()) MetadataProvider {
+		t.Helper()
+		other, err := etcd.GetEmbedEtcdClient()
+		require.NoError(t, err)
+		provider := NewMetadataProvider(ctx, other, testMetaCfg(t))
+		other.KV = &initRaceKV{KV: other.KV, beforeWrite: beforeWrite}
+		return provider
+	}
+
+	for _, tc := range []struct {
+		name    string
+		counter int64
+	}{
+		{"fresh", 0},
+		{"retained logidgen", 41},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deleteMetadataRoot(t, cli, LegacyServicePrefix)
+			if tc.counter > 0 {
+				_, err := cli.Put(ctx, kb.LogIdGeneratorKey(), fmt.Sprint(tc.counter))
+				require.NoError(t, err)
+			}
+			a := NewMetadataProvider(ctx, cli, testMetaCfg(t))
+			var instance string
+			b := lateInitializer(t, func() {
+				require.NoError(t, a.InitIfNecessary(ctx))
+				require.NoError(t, a.CreateLog(ctx, "a"))
+				instance, _ = readKey(t, cli, kb.ServiceInstanceKey())
+				require.NotEmpty(t, instance)
+			})
+
+			require.NoError(t, b.InitIfNecessary(ctx))
+			require.NoError(t, b.CreateLog(ctx, "b"))
+			first, err := a.GetLogMeta(ctx, "a")
+			require.NoError(t, err)
+			second, err := b.GetLogMeta(ctx, "b")
+			require.NoError(t, err)
+			assert.Equal(t, tc.counter+1, first.Metadata.LogId)
+			assert.Equal(t, tc.counter+2, second.Metadata.LogId)
+			current, _ := readKey(t, cli, kb.ServiceInstanceKey())
+			assert.Equal(t, instance, current, "the late initializer must preserve the winning instance")
+		})
+	}
+
+	t.Run("counter appears after read", func(t *testing.T) {
+		deleteMetadataRoot(t, cli, LegacyServicePrefix)
+		b := lateInitializer(t, func() {
+			_, err := cli.Put(ctx, kb.LogIdGeneratorKey(), "41")
+			require.NoError(t, err)
+		})
+		require.NoError(t, b.InitIfNecessary(ctx))
+		counter, _ := readKey(t, cli, kb.LogIdGeneratorKey())
+		assert.Equal(t, "41", counter)
+		_, present := readKey(t, cli, kb.ServiceInstanceKey())
+		assert.True(t, present)
+	})
+
+	t.Run("invalid partial state after read", func(t *testing.T) {
+		deleteMetadataRoot(t, cli, LegacyServicePrefix)
+		b := lateInitializer(t, func() {
+			_, err := cli.Put(ctx, kb.ServiceInstanceKey(), "partial")
+			require.NoError(t, err)
+		})
+		require.ErrorIs(t, b.InitIfNecessary(ctx), werr.ErrMetadataInit)
+		_, present := readKey(t, cli, kb.LogIdGeneratorKey())
+		assert.False(t, present)
+	})
 }
 
 func testConfiguredMetadataPrefix(t *testing.T) {
