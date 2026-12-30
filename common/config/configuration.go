@@ -84,6 +84,9 @@ type SegmentReadConfig struct {
 
 // ClientConfig stores the client configuration.
 type ClientConfig struct {
+	// Log writers resolve these settings on open. Readers use the per-entry metadata.
+	CompressionType      string                     `yaml:"compressionType"`
+	CompressionLevel     string                     `yaml:"compressionLevel"`
 	SegmentAppend        SegmentAppendConfig        `yaml:"segmentAppend"`
 	SegmentRollingPolicy SegmentRollingPolicyConfig `yaml:"segmentRollingPolicy"`
 	Auditor              AuditorConfig              `yaml:"auditor"`
@@ -1193,6 +1196,8 @@ func getDefaultWoodpeckerConfig() WoodpeckerConfig {
 			Prefix: "woodpecker",
 		},
 		Client: ClientConfig{
+			CompressionType:  "zstd",
+			CompressionLevel: "default",
 			SegmentAppend: SegmentAppendConfig{
 				QueueSize:  10000,
 				MaxRetries: 3,

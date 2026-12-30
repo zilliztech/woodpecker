@@ -23,6 +23,11 @@ woodpecker:
     prefix: woodpecker # Root prefix of the key to where Woodpecker stores data in etcd.
   # Configuration of Woodpecker Client.
   client:
+    # Payload compression for new writers: zstd (default), lz4 or none.
+    # When upgrading, set none until all readers support compressed entries.
+    compressionType: zstd
+    # ZSTD preset: faster, default or better. Ignored for lz4 and none.
+    compressionLevel: default
     segmentAppend:
       queueSize: 10000 # Per-segment entry limit until all replica outcomes and callbacks finish, in both modes.
       maxRetries: 3 # Total attempts per entry and replica, including the first send; 0 or 1 disables retries.

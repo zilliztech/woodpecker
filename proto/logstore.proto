@@ -22,9 +22,19 @@ message LogMessageIdData{
   int64 entryId = 2;
 }
 
+// Entry compression applies only to the payload. Zero preserves the original
+// wire representation for uncompressed entries.
+enum CompressionType {
+  NONE = 0;
+  LZ4 = 1;
+  ZSTD = 2;
+}
+
 message LogMessageLayout{
   bytes payload = 1;
   map<string, string> properties = 2;
+  CompressionType compression = 3;
+  uint32 uncompressed_size = 4;
 }
 
 message LastReadState {

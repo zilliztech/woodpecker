@@ -81,6 +81,10 @@ type WriteMessage struct {
 }
 
 func MarshalMessage(m *WriteMessage) ([]byte, error) {
+	return entryCodec{}.marshal(m)
+}
+
+func (c entryCodec) marshal(m *WriteMessage) ([]byte, error) {
 	if invalidErr := ValidateMsg(m); invalidErr != nil {
 		return nil, invalidErr
 	}
@@ -89,11 +93,24 @@ func MarshalMessage(m *WriteMessage) ([]byte, error) {
 		Payload:    m.Payload,
 		Properties: m.Properties,
 	}
-	data, err := proto.Marshal(msgLayout)
+	if c.kind == pb.CompressionType_NONE || len(m.Payload) < minCompressiblePayloadSize || len(m.Payload) > maxCompressedEntryRawSize {
+		return proto.Marshal(msgLayout)
+	}
+	compressed, err := c.compress(m.Payload)
 	if err != nil {
 		return nil, err
 	}
-	return data, nil
+	// Compare entire entries, including compression metadata and length prefixes.
+	candidate := &pb.LogMessageLayout{
+		Payload:          compressed,
+		Properties:       m.Properties,
+		Compression:      c.kind,
+		UncompressedSize: uint32(len(m.Payload)),
+	}
+	if len(compressed) < len(m.Payload) && proto.Size(candidate) < proto.Size(msgLayout) {
+		return proto.Marshal(candidate)
+	}
+	return proto.Marshal(msgLayout)
 }
 
 func UnmarshalMessage(data []byte) (*LogMessage, error) {
@@ -102,8 +119,12 @@ func UnmarshalMessage(data []byte) (*LogMessage, error) {
 	if err != nil {
 		return nil, err
 	}
+	payload, err := decompressPayload(msgLayout)
+	if err != nil {
+		return nil, err
+	}
 	m := &LogMessage{
-		Payload:    msgLayout.Payload,
+		Payload:    payload,
 		Properties: msgLayout.Properties,
 	}
 	return m, nil
