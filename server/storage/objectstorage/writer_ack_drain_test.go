@@ -235,6 +235,9 @@ func TestMinioFileWriter_FinalizeRetryAfterCancelledSync(t *testing.T) {
 	resultCh := channel.NewLocalResultChannel("sync-retry")
 	_, err := w.WriteDataAsync(context.Background(), 0, []byte("pending"), resultCh)
 	require.NoError(t, err)
+	tail := channel.NewLocalResultChannel("out-of-order")
+	_, err = w.WriteDataAsync(context.Background(), 2, []byte("tail"), tail)
+	require.NoError(t, err)
 	w.flushingBufferSize.Store(w.maxBufferSize)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -264,6 +267,12 @@ func TestMinioFileWriter_FinalizeRetryAfterCancelledSync(t *testing.T) {
 	result, err := resultCh.ReadResult(retryCtx)
 	require.NoError(t, err)
 	require.NoError(t, result.Err)
+	require.Nil(t, w.buffer.Load())
+	require.EqualValues(t, 1, w.Snapshot().EntryCount)
+	result, ok := tail.TryReadResult()
+	require.True(t, ok)
+	require.ErrorIs(t, result.Err, werr.ErrFileWriterFinalized)
+	require.EqualValues(t, -1, result.SyncedId)
 }
 
 func TestMinioFileWriter_FinalizeRetryAfterCancelledDrain(t *testing.T) {

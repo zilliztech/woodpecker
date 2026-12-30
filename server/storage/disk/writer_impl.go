@@ -241,9 +241,6 @@ func NewLocalFileWriterWithMode(ctx context.Context, baseDir string, logId int64
 		file, err = os.OpenFile(filePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	}
 
-	initialBuffer := cache.NewSequentialBuffer(logId, segmentId, startEntryId, writer.maxBufferEntries, "default")
-	writer.buffer.Store(initialBuffer)
-
 	if err != nil {
 		logger.Ctx(ctx).Warn("failed to open file",
 			zap.String("filePath", filePath),
@@ -267,10 +264,14 @@ func NewLocalFileWriterWithMode(ctx context.Context, baseDir string, logId int64
 
 	writer.file = file
 
-	logger.Ctx(ctx).Debug("buffer initialized",
-		zap.Int64("startEntryId", startEntryId),
-		zap.Int64("maxBufferEntries", writer.maxBufferEntries),
-		zap.String("bufferInstance", fmt.Sprintf("%p", initialBuffer)))
+	if !writer.finalized.Load() {
+		initialBuffer := cache.NewSequentialBuffer(logId, segmentId, startEntryId, writer.maxBufferEntries, "default")
+		writer.buffer.Store(initialBuffer)
+		logger.Ctx(ctx).Debug("buffer initialized",
+			zap.Int64("startEntryId", startEntryId),
+			zap.Int64("maxBufferEntries", writer.maxBufferEntries),
+			zap.String("bufferInstance", fmt.Sprintf("%p", initialBuffer)))
+	}
 
 	// Start async flush goroutine
 	go writer.run()
@@ -985,6 +986,7 @@ func (w *LocalFileWriter) Finalize(ctx context.Context, lac int64 /*not used, ca
 	logger.Ctx(ctx).Debug("finalized log file", zap.Int64("lastEntryId", w.lastEntryID.Load()), zap.String("file", w.segmentFilePath), zap.Int64("writtenBytes", w.writtenBytes))
 	w.finalized.Store(true)
 	w.finalizing.Store(false)
+	cache.ReleaseFinalizedBuffer(ctx, &w.buffer)
 	return w.lastEntryID.Load(), nil
 }
 
