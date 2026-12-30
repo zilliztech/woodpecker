@@ -22,6 +22,7 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -343,6 +344,148 @@ func TestLocalFileWriter_WriteAndFinalize(t *testing.T) {
 	assert.Equal(t, lastId, lastId2)
 
 	writer.Close(context.Background())
+}
+
+func TestLocalFileWriter_CancelledFinalizeRetainsBufferUntilRetry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	writer, err := NewLocalFileWriter(ctx, dir, 1, 0, localWriterTestConfig(t, dir))
+	require.NoError(t, err)
+	defer writer.Close(context.Background())
+
+	// Hold the first flush in flight. The worker cannot acknowledge the drain marker.
+	writer.flushMu.Lock()
+	unblock := sync.OnceFunc(writer.flushMu.Unlock)
+	defer unblock()
+	head := channel.NewLocalResultChannel("in flight")
+	tail := channel.NewLocalResultChannel("behind gap")
+	_, err = writer.WriteDataAsync(ctx, 0, []byte("head"), head)
+	require.NoError(t, err)
+	_, err = writer.WriteDataAsync(ctx, 2, []byte("tail"), tail)
+	require.NoError(t, err)
+	require.NoError(t, writer.Sync(ctx))
+	require.Eventually(t, func() bool { return len(writer.flushTaskChan) == 0 }, time.Second, time.Millisecond)
+
+	attempt, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan error, 1)
+	go func() {
+		_, err := writer.Finalize(attempt, 0)
+		done <- err
+	}()
+	require.Eventually(t, func() bool { return len(writer.flushTaskChan) == 1 }, time.Second, time.Millisecond)
+	stop()
+	require.ErrorIs(t, <-done, context.Canceled)
+	require.NotNil(t, writer.buffer.Load())
+	_, err = writer.WriteDataAsync(ctx, 1, []byte("late"), nil)
+	require.ErrorIs(t, err, werr.ErrFileWriterFinalizing)
+	_, ready := tail.TryReadResult()
+	require.False(t, ready)
+
+	unblock()
+	last, err := writer.Finalize(ctx, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 0, last)
+	ack, ok := head.TryReadResult()
+	require.True(t, ok)
+	require.NoError(t, ack.Err)
+}
+
+func TestLocalFileWriter_RetainedAppendsAfterStorageFailure(t *testing.T) {
+	for _, finish := range []string{"Finalize", "Close"} {
+		t.Run(finish, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			dir := t.TempDir()
+			cfg := localWriterTestConfig(t, dir)
+			cfg.Woodpecker.Logstore.SegmentSyncPolicy.MaxEntries = 8
+			cfg.Woodpecker.Logstore.SegmentSyncPolicy.MaxIntervalForLocalStorage = config.NewDurationMillisecondsFromInt(60000)
+			w, err := NewLocalFileWriter(ctx, dir, 1, 0, cfg)
+			require.NoError(t, err)
+			defer w.Close(ctx)
+
+			w.flushMu.Lock()
+			unblock := sync.OnceFunc(w.flushMu.Unlock)
+			defer unblock()
+			appendEntry := func(id int64, ch channel.ResultChannel) {
+				t.Helper()
+				_, err := w.WriteDataAsync(ctx, id, []byte("data"), ch)
+				require.NoError(t, err)
+			}
+			inFlight := channel.NewLocalResultChannel("in flight")
+			appendEntry(0, inFlight)
+			require.NoError(t, w.Sync(ctx))
+			require.Eventually(t, func() bool { return len(w.flushTaskChan) == 0 }, time.Second, time.Millisecond)
+			for id := 1; id <= cap(w.flushTaskChan); id++ {
+				appendEntry(int64(id), nil)
+				require.NoError(t, w.Sync(ctx))
+			}
+
+			// The full queue forces cancellation during submission of the next block.
+			retained := channel.NewLocalResultChannel("retained")
+			appendEntry(int64(cap(w.flushTaskChan))+1, retained)
+			attempt, stop := context.WithCancel(ctx)
+			stop()
+			_, err = w.Finalize(attempt, -1)
+			require.ErrorIs(t, err, context.Canceled)
+			_, ready := retained.TryReadResult()
+			require.False(t, ready)
+
+			// Make the first block's directory sync fail, then restore the path for the footer.
+			segmentDir := filepath.Dir(w.segmentFilePath)
+			require.NoError(t, os.Rename(segmentDir, segmentDir+".moved"))
+			unblock()
+			ack, err := inFlight.ReadResult(ctx)
+			require.NoError(t, err)
+			require.ErrorIs(t, ack.Err, werr.ErrStorageNotWritable)
+			require.NoError(t, os.Rename(segmentDir+".moved", segmentDir))
+
+			if finish == "Finalize" {
+				last, err := w.Finalize(ctx, -1)
+				require.NoError(t, err)
+				require.EqualValues(t, -1, last)
+			} else {
+				require.NoError(t, w.Close(ctx))
+			}
+			ack, ready = retained.TryReadResult()
+			require.True(t, ready, "the retained append must have a terminal result")
+			require.ErrorIs(t, ack.Err, werr.ErrStorageNotWritable)
+			require.EqualValues(t, -1, ack.SyncedId)
+		})
+	}
+}
+
+func TestLocalFileWriter_StorageFailureDuringCloseDrain(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	cfg := localWriterTestConfig(t, dir)
+	cfg.Woodpecker.Logstore.SegmentSyncPolicy.MaxIntervalForLocalStorage = config.NewDurationMillisecondsFromInt(60000)
+	w, err := NewLocalFileWriter(ctx, dir, 1, 0, cfg)
+	require.NoError(t, err)
+	defer w.Close(ctx)
+
+	w.flushMu.Lock()
+	unblock := sync.OnceFunc(w.flushMu.Unlock)
+	defer unblock()
+	_, err = w.WriteDataAsync(ctx, 0, []byte("in flight"), nil)
+	require.NoError(t, err)
+	tail := channel.NewLocalResultChannel("behind gap")
+	_, err = w.WriteDataAsync(ctx, 2, []byte("tail"), tail)
+	require.NoError(t, err)
+	require.NoError(t, w.Sync(ctx))
+	require.Eventually(t, func() bool { return len(w.flushTaskChan) == 0 }, time.Second, time.Millisecond)
+	done := make(chan error, 1)
+	go func() { done <- w.Close(ctx) }()
+	// Close has synced while storage was writable and queued the stop marker.
+	require.Eventually(t, func() bool { return len(w.flushTaskChan) == 1 }, time.Second, time.Millisecond)
+	require.NoError(t, w.file.Close())
+	unblock()
+	require.NoError(t, <-done)
+	ack, ready := tail.TryReadResult()
+	require.True(t, ready)
+	require.ErrorIs(t, ack.Err, werr.ErrStorageNotWritable)
 }
 
 func TestLocalFileWriter_Compact(t *testing.T) {

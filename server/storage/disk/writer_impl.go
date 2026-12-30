@@ -317,6 +317,12 @@ func (w *LocalFileWriter) run() {
 			if flushTask.entries == nil {
 				logger.Ctx(context.TODO()).Debug("received termination signal, marking all upload tasks as done",
 					zap.String("segmentFilePath", w.segmentFilePath))
+				// The last in-flight flush can fail after the caller's final Sync.
+				if !w.storageWritable.Load() {
+					w.mu.Lock()
+					w.failBufferedAppends(w.runCtx)
+					w.mu.Unlock()
+				}
 				w.allUploadingTaskDone.Store(true)
 				metrics.WpFileWriters.WithLabelValues(metrics.NodeID, w.logNs, w.logIdStr).Dec()
 				return
@@ -361,6 +367,7 @@ func (w *LocalFileWriter) Sync(ctx context.Context) error {
 	defer w.mu.Unlock()
 
 	if !w.storageWritable.Load() {
+		w.failBufferedAppends(ctx)
 		return nil
 	}
 
@@ -386,6 +393,14 @@ func (w *LocalFileWriter) Sync(ctx context.Context) error {
 	metrics.WpFileOperationLatency.WithLabelValues(metrics.NodeID, w.logNs, w.logIdStr, "sync", "success").Observe(float64(time.Since(startTime).Milliseconds()))
 
 	return nil
+}
+
+// failBufferedAppends settles entries that can no longer be submitted. The caller holds w.mu.
+// Queued blocks are owned and acknowledged by the flush worker.
+func (w *LocalFileWriter) failBufferedAppends(ctx context.Context) {
+	if pending := w.buffer.Swap(nil); pending != nil {
+		pending.NotifyAllPendingEntries(context.WithoutCancel(ctx), -1, werr.ErrStorageNotWritable)
+	}
 }
 
 // rollBufferAndSubmitFlushTaskUnsafe rolls the current buffer and flushes it to disk (must be called with mu held)
@@ -460,8 +475,10 @@ func (w *LocalFileWriter) rollBufferAndSubmitFlushTaskUnsafe(ctx context.Context
 		w.buffer.Store(newBuffer)
 	case <-ctx.Done():
 		logger.Ctx(ctx).Warn("Context cancelled while submitting flush task", zap.Int32("blockNumber", flushTask.blockNumber))
-		// Notify entries of cancellation
-		w.notifyFlushError(ctx, flushTask.entries, ctx.Err())
+		// A canceled Finalize keeps this block and its ACKs for the retry.
+		if !w.finalizing.Load() || w.closed.Load() {
+			w.notifyFlushError(ctx, flushTask.entries, ctx.Err())
+		}
 	case <-w.runCtx.Done():
 		logger.Ctx(ctx).Warn("Writer context cancelled while submitting flush task", zap.Int32("blockNumber", flushTask.blockNumber))
 		// Notify entries of cancellation
@@ -902,20 +919,13 @@ func (w *LocalFileWriter) Finalize(ctx context.Context, lac int64 /*not used, ca
 		return w.lastEntryID.Load(), nil
 	}
 
+	// A drain marker may already be queued when an attempt times out.
+	// Keep admission closed until a retry finishes the same segment.
 	w.finalizing.Store(true)
-	flushDrained := false
-	defer func() {
-		if retErr != nil {
-			if flushDrained {
-				w.storageWritable.Store(false)
-			} else {
-				w.finalizing.Store(false)
-			}
-		}
-	}()
-
-	// Sync all pending data first
 	if err := w.Sync(ctx); err != nil {
+		return w.lastEntryID.Load(), err
+	}
+	if err := ctx.Err(); err != nil {
 		return w.lastEntryID.Load(), err
 	}
 
@@ -927,7 +937,11 @@ func (w *LocalFileWriter) Finalize(ctx context.Context, lac int64 /*not used, ca
 			zap.Error(waitErr))
 		return -1, waitErr
 	}
-	flushDrained = true
+	defer func() {
+		if retErr != nil {
+			w.storageWritable.Store(false)
+		}
+	}()
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
