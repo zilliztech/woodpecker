@@ -198,6 +198,35 @@ func TestMinioFileReaderAdv_ResumeAcrossCompaction(t *testing.T) {
 	}
 }
 
+func TestMinioFileReaderAdv_ResumeAfterMissingOriginalBlock(t *testing.T) {
+	ctx := t.Context()
+	reader, client, compacted := newCompactionResumeReader(t)
+	missing := mockNoSuchKeyError()
+	key := getBlockKey(reader.segmentFileKey, 132)
+	client.EXPECT().StatObject(mock.Anything, reader.bucket, key, reader.logNs, reader.logIdStr).Return(int64(0), false, missing).Once()
+	client.EXPECT().IsObjectNotExistsError(missing).Return(true).Once()
+
+	// Original block 132 is gone. The new footer's 24 blocks use a different numbering.
+	compacted.footer.IndexLength = uint32(len(compacted.blocks) * (codec.RecordHeaderSize + codec.IndexRecordSize))
+	writer := &MinioFileWriter{segmentFileKey: reader.segmentFileKey}
+	data := writer.serializeCompactedFooterAndIndexes(ctx, compacted.blocks, compacted.footer)
+	footerKey := getFooterBlockKey(reader.segmentFileKey)
+	client.EXPECT().StatObject(mock.Anything, reader.bucket, footerKey, reader.logNs, reader.logIdStr).Return(int64(len(data)), false, nil).Once()
+	client.EXPECT().GetObject(mock.Anything, reader.bucket, footerKey, int64(0), int64(len(data)), reader.logNs, reader.logIdStr).Return(&mockFileReader{data: data}, nil).Once()
+
+	state := &proto.LastReadState{SegmentId: reader.segmentId, Version: uint32(codec.FormatVersion), LastBlockId: 131}
+	opt := storage.ReaderOpt{StartEntryID: 161, MaxBatchEntries: 200}
+	batch, err := reader.ReadNextBatchAdv(ctx, opt, state)
+	require.Nil(t, batch)
+	require.ErrorIs(t, err, werr.ErrEntryNotFound)
+	require.Eventually(t, reader.isCompacted.Load, 5*time.Second, time.Millisecond)
+
+	expectCompactedResumeTail(t, reader, client, compacted, 16)
+	batch, err = reader.ReadNextBatchAdv(ctx, opt, state)
+	require.NoError(t, err)
+	requireCompactionResumeTail(t, batch, 161)
+}
+
 func TestMinioFileReaderAdv_CompactedResumeKeepsPosition(t *testing.T) {
 	reader, client, compacted := newCompactionResumeReader(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

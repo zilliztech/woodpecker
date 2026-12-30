@@ -63,7 +63,6 @@ type MinioFileReaderAdv struct {
 	footer      *codec.FooterRecord
 	isCompacted atomic.Bool // if the segment is compacted
 	isCompleted atomic.Bool
-	isFenced    atomic.Bool
 	flags       atomic.Uint32 // stores uint16 value
 	version     atomic.Uint32 // stores uint16 value
 
@@ -102,7 +101,6 @@ func NewMinioFileReaderAdv(ctx context.Context, bucket string, baseDir string, l
 	reader.closed.Store(false)
 	reader.isCompacted.Store(false)
 	reader.isCompleted.Store(false)
-	reader.isFenced.Store(false)
 
 	// try parse footer if exists
 	readFooterErr := reader.tryReadFooterAndIndex(ctx)
@@ -286,7 +284,6 @@ func (f *MinioFileReaderAdv) prefetchIncrementalBlockInfoUnsafe(ctx context.Cont
 				zap.String("segmentFileKey", f.segmentFileKey),
 				zap.Int64("fenceBlockID", blockID),
 				zap.String("blockKey", blockKey))
-			f.isFenced.Store(true)
 			break
 		}
 
@@ -523,11 +520,13 @@ func (f *MinioFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt stora
 	totalReadBytes := 0
 	totalCollectedSize := int64(0)
 	hasDataReadError := false
+	reachedEnd := false
 
 	// Keep reading batches until we have data or reach end
 	for {
 		// 1. Read one batch of blocks (up to maxBytes)
 		batchFutures, nextBlockID, _, hasMoreBlocks, readBlockBatchErr := f.readBlockBatchUnsafe(ctx, currentBlockID, maxBytes, opt.StartEntryID)
+		reachedEnd = !hasMoreBlocks
 
 		if readBlockBatchErr != nil {
 			hasDataReadError = true
@@ -607,7 +606,7 @@ func (f *MinioFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt stora
 		}
 
 		// Stop if no more blocks to read
-		if !hasMoreBlocks {
+		if reachedEnd {
 			logger.Ctx(ctx).Debug("no more blocks available",
 				zap.String("segmentFileKey", f.segmentFileKey),
 				zap.Int("totalEntries", len(allEntries)))
@@ -621,15 +620,10 @@ func (f *MinioFileReaderAdv) readDataBlocksUnsafe(ctx context.Context, opt stora
 	if len(allEntries) == 0 {
 		metrics.WpFileReadBatchLatency.WithLabelValues(metrics.NodeID, f.logNs, f.logIdStr).Observe(float64(time.Since(startTime).Milliseconds()))
 
-		// If no data read error (or error is compaction-related), determine if it is EOF
-		if !hasDataReadError {
-			// only if no data read error, determine if it is EOF
-			if f.isCompleted.Load() || f.isFenced.Load() || f.isCompacted.Load() {
-				return nil, werr.ErrFileReaderEndOfFile
-			}
-			if f.footer != nil || f.isFooterExists(ctx) {
-				return nil, werr.ErrFileReaderEndOfFile
-			}
+		// Only a boundary observed by this scan can establish EOF. A footer
+		// published after a missing block probe may include that very block.
+		if reachedEnd && !hasDataReadError {
+			return nil, werr.ErrFileReaderEndOfFile
 		}
 		// otherwise return EntryNotFound to let reader caller retry later
 		return nil, werr.ErrEntryNotFound.WithCauseErrMsg("no record extract")
@@ -681,11 +675,11 @@ func (f *MinioFileReaderAdv) fetchAndProcessBlock(ctx context.Context, block Blo
 		// Check if block not found - use centralized handling
 		if f.client.IsObjectNotExistsError(getErr) {
 			handleErr := f.handleBlockNotFoundByCompaction(ctx, block.blockID, "GetObject")
-			if handleErr != nil {
+			if handleErr != nil && !werr.ErrEntryNotFound.Is(handleErr) {
 				result.err = handleErr
 				return result
 			}
-			// If handleErr is nil, block legitimately doesn't exist - fall through to return original error
+			// Preserve the original storage error for a failed fetch.
 		}
 		result.err = getErr
 		return result
@@ -794,24 +788,6 @@ func (f *MinioFileReaderAdv) processBlockData(ctx context.Context, blockID int64
 	return entries, readBytes, blockInfo, nil
 }
 
-func (f *MinioFileReaderAdv) isFooterExists(ctx context.Context) bool {
-	ctx, sp := logger.NewIntentCtxWithParent(ctx, SegmentReaderScope, "tryReadFooterAndIndex")
-	defer sp.End()
-	// Check if footer.blk exists
-	footerKey := getFooterBlockKey(f.segmentFileKey)
-	statSize, _, err := f.client.StatObject(ctx, f.bucket, footerKey, f.logNs, f.logIdStr)
-	if err != nil {
-		if f.client.IsObjectNotExistsError(err) {
-			// no footer blk yet
-			return false
-		}
-		logger.Ctx(ctx).Warn("failed to stat footer.blk", zap.String("segmentFileKey", f.segmentFileKey), zap.Error(err))
-		return false
-	}
-	logger.Ctx(ctx).Debug("found footer.blk", zap.String("segmentFileKey", f.segmentFileKey), zap.Int64("size", statSize))
-	return true
-}
-
 func (f *MinioFileReaderAdv) verifyBlockDataIntegrity(ctx context.Context, blockHeaderRecord *codec.BlockHeaderRecord, currentBlockID int64, blockData []byte) error {
 	// Extract the data records part from blockData
 	// For the first block (blockNumber == 0), there might be a HeaderRecord before BlockHeaderRecord
@@ -849,8 +825,9 @@ func (f *MinioFileReaderAdv) getBlockObjectKey(blockNumber int64) string {
 	}
 }
 
-// readBlockBatch reads a single batch of blocks up to maxBytes raw size
-// Returns: futures, nextBlockID, totalRawSize, hasMoreBlocks
+// readBlockBatchUnsafe schedules up to maxBytes of block reads. It returns
+// hasMoreBlocks=false only at a footer boundary or a fence marker. Earlier
+// reads may still fail, so the caller must check their results before EOF.
 func (f *MinioFileReaderAdv) readBlockBatchUnsafe(ctx context.Context, startBlockID int64, maxBytes int64, startEntryID int64) ([]*conc.Future[*BlockReadResult], int64, int64, bool, error) {
 	futures := make([]*conc.Future[*BlockReadResult], 0)
 	currentBlockID := startBlockID
@@ -895,7 +872,6 @@ func (f *MinioFileReaderAdv) readBlockBatchUnsafe(ctx context.Context, startBloc
 				zap.String("segmentFileKey", f.segmentFileKey),
 				zap.Int64("fenceBlockID", currentBlockID),
 				zap.String("blockKey", blockObjKey))
-			f.isFenced.Store(true)
 			hasMoreBlocks = false
 			break
 		}
@@ -956,9 +932,8 @@ func (f *MinioFileReaderAdv) shouldBlockExist(blockID int64) bool {
 	return true
 }
 
-// handleBlockNotFoundByCompaction centralizes block-not-found handling with compaction detection.
-// It determines if a block's absence is due to compaction during read operations and returns
-// appropriate errors or nil for legitimate cases.
+// handleBlockNotFoundByCompaction returns nil only when the missing block
+// is beyond the published boundary of the current layout.
 func (f *MinioFileReaderAdv) handleBlockNotFoundByCompaction(ctx context.Context, blockID int64, operation string) error {
 	// If block shouldn't exist according to current state, it's normal EOF
 	if !f.shouldBlockExist(blockID) {
@@ -990,10 +965,19 @@ func (f *MinioFileReaderAdv) handleBlockNotFoundByCompaction(ctx context.Context
 
 		go f.asyncUpdateReaderState(ctx, footerAndIndex)
 		return werr.ErrFileReaderBlockDeletedByCompaction.WithCauseErrMsg(
-			fmt.Sprintf("block %d deleted by compaction during %s", blockID, operation))
+			fmt.Sprintf("block %d deleted by compaction during %s", blockID, operation),
+		)
 	}
 
-	// Block not found but no compaction detected
+	// A refresh can discover finalization or temporarily miss a known footer.
+	// Check the block number only after ruling out a layout change.
+	footer := f.footer
+	if footer == nil && footerAndIndex != nil {
+		footer = footerAndIndex.footer
+	}
+	if footer == nil || blockID < int64(footer.TotalBlocks) {
+		return werr.ErrEntryNotFound
+	}
 	return nil
 }
 
