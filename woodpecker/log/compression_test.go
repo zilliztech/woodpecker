@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -123,6 +124,7 @@ func TestEntryCompressionMixedReplay(t *testing.T) {
 		want = append(want, payload)
 	}
 	reader := &logBatchReaderImpl{logHandle: &testLogHandleMock{}, batch: batch, pendingReadSegmentId: 7}
+	defer reader.retireReadFrontierMetric()
 	for i, payload := range want {
 		msg, err := reader.ReadNext(t.Context())
 		require.NoError(t, err)
@@ -162,6 +164,71 @@ func TestEntryCompressionCorruptFrames(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEntryCompressionTailRetry(t *testing.T) {
+	ctx := t.Context()
+	h := &testLogHandleMock{}
+	h.Test(t)
+	h.On("GetName").Return("compressed-tail")
+	h.On("GetId").Return(int64(1))
+	h.On("GetNextSegmentId", mock.Anything).Return(int64(4), nil)
+	seg := mocks_segment_handle.NewSegmentHandle(t)
+	h.On("GetExistsReadonlySegmentHandle", mock.Anything, int64(3)).Return(nil, werr.ErrInternalError).Once()
+	h.On("GetExistsReadonlySegmentHandle", mock.Anything, int64(3)).Return(seg, nil).Once()
+	seg.EXPECT().GetId(mock.Anything).Return(int64(3))
+	seg.EXPECT().GetLastAddConfirmed(mock.Anything).Return(int64(6), nil).Once()
+	seg.EXPECT().GetMetadata(mock.Anything).Return(&meta.SegmentMeta{Metadata: &pb.SegmentMetadata{State: pb.SegmentState_Active}})
+
+	raw, err := MarshalMessage(&WriteMessage{Payload: []byte("raw")})
+	require.NoError(t, err)
+	payload := bytes.Repeat([]byte("upsert"), 1024)
+	codec := resolveEntryCodec(ctx, &config.ClientConfig{CompressionType: "zstd"})
+	good, err := codec.marshal(&WriteMessage{Payload: payload})
+	require.NoError(t, err)
+	var frame pb.LogMessageLayout
+	require.NoError(t, proto.Unmarshal(good, &frame))
+	require.Equal(t, pb.CompressionType_ZSTD, frame.Compression)
+	frame.Payload[len(frame.Payload)-1] ^= 1
+	bad, err := proto.Marshal(&frame)
+	require.NoError(t, err)
+
+	// A fresh batch can start with a damaged entry. The next attempt must
+	// fetch the same ID without reusing the bad batch's storage position.
+	batch := func(id int64, data []byte) *pb.BatchReadResult {
+		return &pb.BatchReadResult{
+			Entries:       []*pb.LogEntry{{SegId: 3, EntryId: id, Values: data}},
+			LastReadState: &pb.LastReadState{SegmentId: 3, BlockOffset: id * 100},
+		}
+	}
+	first := batch(7, raw)
+	seg.EXPECT().ReadBatchAdv(mock.Anything, int64(7), mock.Anything, (*pb.LastReadState)(nil)).Return(first, nil).Once()
+	seg.EXPECT().ReadBatchAdv(mock.Anything, int64(8), mock.Anything, first.LastReadState).Return(batch(8, bad), nil).Once()
+	seg.EXPECT().ReadBatchAdv(mock.Anything, int64(8), mock.Anything, (*pb.LastReadState)(nil)).Return(batch(8, good), nil).Once()
+
+	from := LatestLogMessageID()
+	r, err := NewLogBatchReader(ctx, h, nil, &from, "tail", &fakeReaderTempSession{logId: 1, readerName: "tail"}, newTestConfig())
+	require.NoError(t, err)
+	defer r.(*logBatchReaderImpl).retireReadFrontierMetric()
+
+	// Retrying a failed tail lookup still starts just after the confirmed ID.
+	msg, err := r.ReadNext(ctx)
+	require.ErrorIs(t, err, werr.ErrLogReaderReadFailed)
+	require.ErrorIs(t, err, werr.ErrInternalError)
+	require.Nil(t, msg)
+	msg, err = r.ReadNext(ctx)
+	require.NoError(t, err)
+	require.Equal(t, &LogMessageId{SegmentId: 3, EntryId: 7}, msg.Id)
+	require.Equal(t, []byte("raw"), msg.Payload)
+
+	msg, err = r.ReadNext(ctx)
+	require.ErrorIs(t, err, werr.ErrLogReaderReadFailed)
+	require.ErrorIs(t, err, zstd.ErrCRCMismatch)
+	require.Nil(t, msg)
+	msg, err = r.ReadNext(ctx)
+	require.NoError(t, err)
+	require.Equal(t, &LogMessageId{SegmentId: 3, EntryId: 8}, msg.Id)
+	require.Equal(t, payload, msg.Payload)
 }
 
 func TestEntryCompressionWriters(t *testing.T) {
