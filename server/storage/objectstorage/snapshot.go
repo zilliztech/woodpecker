@@ -34,7 +34,7 @@ func (f *MinioFileWriter) SnapshotDetailed() storage.WriterSnapshotDetailed {
 	var bufBytes, bufEntries int64
 	if buf := f.buffer.Load(); buf != nil {
 		bufBytes = buf.DataSize.Load()
-		bufEntries = int64(len(buf.Entries))
+		bufEntries = buf.MaxEntries
 	}
 
 	return storage.WriterSnapshotDetailed{
