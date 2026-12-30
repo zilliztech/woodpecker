@@ -358,6 +358,13 @@ func TestWriteAndTruncateConcurrently(t *testing.T) {
 	}
 }
 
+// The truncation fixtures use repeated 1 KiB payloads and need a roll
+// after two entries regardless of the SDK's default compression setting.
+func configureTruncationSegments(cfg *config.Configuration) {
+	cfg.Woodpecker.Client.CompressionType = "none"
+	cfg.Woodpecker.Client.SegmentRollingPolicy.MaxSize = 2 * 1024
+}
+
 func TestMultiSegmentTruncation(t *testing.T) {
 	testCases := []struct {
 		name        string
@@ -389,8 +396,7 @@ func TestMultiSegmentTruncation(t *testing.T) {
 				cfg.Woodpecker.Storage.RootPath = tc.rootPath
 			}
 
-			// Set small segment rolling policy to force multiple segments
-			cfg.Woodpecker.Client.SegmentRollingPolicy.MaxSize = 1024 * 2 // 2KB
+			configureTruncationSegments(cfg)
 
 			client, err := woodpecker.NewEmbedClientFromConfig(context.Background(), cfg)
 			assert.NoError(t, err)
@@ -685,8 +691,7 @@ func TestReopenAtTruncatedButNotGCedPosition(t *testing.T) {
 			if tc.rootPath != "" {
 				cfg.Woodpecker.Storage.RootPath = tc.rootPath
 			}
-			// Small segment size to force multiple segments.
-			cfg.Woodpecker.Client.SegmentRollingPolicy.MaxSize = 1024 * 2 // 2KB
+			configureTruncationSegments(cfg)
 
 			client, err := woodpecker.NewEmbedClientFromConfig(context.Background(), cfg)
 			assert.NoError(t, err)
@@ -899,8 +904,7 @@ func TestSegmentCleanupAfterTruncation(t *testing.T) {
 				cfg.Woodpecker.Storage.RootPath = tc.rootPath
 			}
 
-			// Set small segment rolling policy to force multiple segments
-			cfg.Woodpecker.Client.SegmentRollingPolicy.MaxSize = 1024 * 2 // 2KB
+			configureTruncationSegments(cfg)
 			// Set short cleanup check interval for tests
 			cfg.Woodpecker.Client.Auditor.MaxInterval = config.NewDurationSecondsFromInt(2) // 2 seconds
 
@@ -1154,8 +1158,7 @@ func TestTruncateAndWriteWithNewSegment(t *testing.T) {
 				cfg.Woodpecker.Storage.RootPath = tc.rootPath
 			}
 
-			// Set small segment rolling policy to force multiple segments
-			cfg.Woodpecker.Client.SegmentRollingPolicy.MaxSize = 1024 * 2 // 2KB
+			configureTruncationSegments(cfg)
 
 			client, err := woodpecker.NewEmbedClientFromConfig(context.Background(), cfg)
 			assert.NoError(t, err)
@@ -1346,9 +1349,8 @@ func TestTruncateAndReopenClient(t *testing.T) {
 				cfg.Woodpecker.Storage.RootPath = tc.rootPath
 			}
 
-			// Set small segment rolling policy to force multiple segments
-			cfg.Woodpecker.Client.SegmentRollingPolicy.MaxSize = 1024 * 2 // 2KB
-			cfg.Woodpecker.Logstore.RetentionPolicy.TTL = 5               // 5 seconds, This means that as long as the waiting time exceeds this period and the auditor clearance time, truncated segment should be cleared
+			configureTruncationSegments(cfg)
+			cfg.Woodpecker.Logstore.RetentionPolicy.TTL = 5 // 5 seconds, This means that as long as the waiting time exceeds this period and the auditor clearance time, truncated segment should be cleared
 
 			// First client instance
 			client, err := woodpecker.NewEmbedClientFromConfig(context.Background(), cfg)
@@ -1576,9 +1578,8 @@ func TestTruncateAndReopenClientWithinTTLProtected(t *testing.T) {
 				cfg.Woodpecker.Storage.RootPath = tc.rootPath
 			}
 
-			// Set small segment rolling policy to force multiple segments
-			cfg.Woodpecker.Client.SegmentRollingPolicy.MaxSize = 1024 * 2 // 2KB
-			cfg.Woodpecker.Logstore.RetentionPolicy.TTL = 3600            // 1h, indicates that the truncated segment has not been cleared due to TTL protection
+			configureTruncationSegments(cfg)
+			cfg.Woodpecker.Logstore.RetentionPolicy.TTL = 3600 // 1h, indicates that the truncated segment has not been cleared due to TTL protection
 
 			// First client instance
 			client, err := woodpecker.NewEmbedClientFromConfig(context.Background(), cfg)

@@ -65,6 +65,7 @@ func NewLogWriter(ctx context.Context, logHandle LogHandle, cfg *config.Configur
 		auditorMaxInterval:   cfg.Woodpecker.Client.Auditor.MaxInterval.Seconds(),
 		compactionPassBudget: cfg.Woodpecker.Client.Auditor.CompactionPassBudget.Duration.Duration(),
 		cfg:                  cfg,
+		codec:                resolveEntryCodec(ctx, &cfg.Woodpecker.Client),
 		logNs:                metrics.BuildLogNs(cfg.Minio.BucketName, cfg.Minio.RootPath),
 		writerClose:          make(chan struct{}, 1),
 		cleanupManager:       segment.NewSegmentCleanupManager(cfg.Minio.BucketName, cfg.Minio.RootPath, logHandle.GetMetadataProvider(), logHandle.(*logHandleImpl).ClientPool),
@@ -95,7 +96,7 @@ func NewLogWriter(ctx context.Context, logHandle LogHandle, cfg *config.Configur
 	w.startAuditor()
 	// Compacted-mark distribution runs on its own goroutine so a slow node can't stall the auditor.
 	w.startNotifyDistributor(cfg.Woodpecker.Storage.IsStorageService())
-	logger.Ctx(ctx).Info("log writer created", zap.String("logName", logHandle.GetName()), zap.Int64("logId", logHandle.GetId()), zap.Int64("sessionId", int64(sessionLock.GetSession().Lease())))
+	logger.Ctx(ctx).Info("log writer created", zap.String("logName", logHandle.GetName()), zap.Int64("logId", logHandle.GetId()), zap.Int64("sessionId", int64(sessionLock.GetSession().Lease())), zap.String("compression", w.codec.String()))
 	return w
 }
 
@@ -110,6 +111,7 @@ type logWriterImpl struct {
 	// compactionPassBudget bounds how long one cycle spends starting compactions.
 	compactionPassBudget time.Duration
 	cfg                  *config.Configuration
+	codec                entryCodec
 	logNs                string
 	writerClose          chan struct{}
 	cleanupManager       segment.SegmentCleanupManager
@@ -242,7 +244,7 @@ func (l *logWriterImpl) Write(ctx context.Context, msg *WriteMessage) *WriteResu
 		}
 		close(ch)
 	}
-	bytes, err := MarshalMessage(msg)
+	bytes, err := l.codec.marshal(msg)
 	if err != nil {
 		logger.Ctx(ctx).Warn("serialize message failed", zap.String("logName", l.logHandle.GetName()), zap.Int64("logId", l.logHandle.GetId()), zap.Error(err))
 		metrics.WpLogWriterOperationLatency.WithLabelValues(l.logNs, l.logIdStr, "write", "error").Observe(float64(time.Since(start).Milliseconds()))
@@ -296,7 +298,7 @@ func (l *logWriterImpl) WriteAsync(ctx context.Context, msg *WriteMessage) <-cha
 		return ch
 	}
 
-	bytes, err := MarshalMessage(msg)
+	bytes, err := l.codec.marshal(msg)
 	if err != nil {
 		logger.Ctx(ctx).Warn("serialize message failed", zap.String("logName", l.logHandle.GetName()), zap.Int64("logId", l.logHandle.GetId()), zap.Error(err))
 		metrics.WpLogWriterOperationLatency.WithLabelValues(l.logNs, l.logIdStr, "write_async", "error").Observe(float64(time.Since(start).Milliseconds()))

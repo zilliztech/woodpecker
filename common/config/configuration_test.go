@@ -32,6 +32,8 @@ func TestNewConfiguration(t *testing.T) {
 
 	assert.Equal(t, "etcd", config.Woodpecker.Meta.Type)
 	assert.Equal(t, "woodpecker", config.Woodpecker.Meta.Prefix)
+	assert.Equal(t, "zstd", config.Woodpecker.Client.CompressionType)
+	assert.Equal(t, "default", config.Woodpecker.Client.CompressionLevel)
 	assert.Equal(t, 10000, config.Woodpecker.Client.SegmentAppend.QueueSize)
 	assert.Equal(t, 3, config.Woodpecker.Client.SegmentAppend.MaxRetries)
 	assert.Equal(t, 1000, config.Woodpecker.Client.SegmentAppend.MaxBatchEntries)
@@ -218,6 +220,22 @@ func TestResolveClientGRPCMessageSizes(t *testing.T) {
 			assert.Equal(t, tt.wantLegacySend, legacySend)
 			assert.Equal(t, tt.wantLegacyRecv, legacyRecv)
 		})
+	}
+}
+
+func TestClientCompressionFromYAML(t *testing.T) {
+	for _, tc := range []struct{ setting, kind, level string }{
+		{"segmentAppend: {}", "zstd", "default"},
+		{"compressionType: none", "none", "default"},
+		{"compressionLevel: faster", "zstd", "faster"},
+		{"compressionType: lz4\n    compressionLevel: better", "lz4", "better"},
+	} {
+		path := filepath.Join(t.TempDir(), "woodpecker.yaml")
+		require.NoError(t, os.WriteFile(path, []byte("woodpecker:\n  client:\n    "+tc.setting+"\n"), 0o600))
+		cfg, err := NewConfiguration(path)
+		require.NoError(t, err)
+		require.Equal(t, tc.kind, cfg.Woodpecker.Client.CompressionType)
+		require.Equal(t, tc.level, cfg.Woodpecker.Client.CompressionLevel)
 	}
 }
 

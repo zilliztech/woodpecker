@@ -229,6 +229,7 @@ func TestServiceUpgrade_DecommissionWithActiveData(t *testing.T) {
 	// Use custom config with small segments for fast data creation
 	cfg, cfgErr := config.NewConfiguration("../../config/woodpecker.yaml")
 	require.NoError(t, cfgErr)
+	cfg.Woodpecker.Client.CompressionType = "none"                // Keep each repeated payload at 1 KiB for size-based rolling.
 	cfg.Woodpecker.Client.SegmentRollingPolicy.MaxSize = 1024 * 2 // 2KB segments
 
 	// Start a 3-node cluster
@@ -321,6 +322,7 @@ func TestServiceUpgrade_DecommissionCompleteAfterDataCleanup(t *testing.T) {
 	cfg, err := config.NewConfiguration("../../config/woodpecker.yaml")
 	require.NoError(t, err)
 
+	cfg.Woodpecker.Client.CompressionType = "none"                // Keep each repeated payload at 1 KiB for size-based rolling.
 	cfg.Woodpecker.Client.SegmentRollingPolicy.MaxSize = 1024 * 2 // 2KB segments for fast rolling
 	cfg.Woodpecker.Client.Auditor.MaxInterval = config.DurationSeconds{
 		Duration: config.NewDuration(2*time.Second, time.Second),

@@ -8975,6 +8975,8 @@ VERIFIED mode=minio messages=1</code></pre></div></div><p><code>WROTE</code> rep
     type: <span class="hl-str">etcd</span>
     prefix: <span class="hl-str">woodpecker</span>
   <span class="hl-kw">client</span>:
+    <span class="hl-kw">compressionType</span>: <span class="hl-str">zstd</span>      <span class="hl-cm"># none, lz4, zstd</span>
+    <span class="hl-kw">compressionLevel</span>: <span class="hl-str">default</span>  <span class="hl-cm"># faster, default, better (ZSTD only)</span>
     <span class="hl-kw">segmentAppend</span>:
       queueSize: <span class="hl-num">10000</span>            <span class="hl-cm"># admitted entries per segment through all replica outcomes and callbacks</span>
       maxRetries: <span class="hl-num">3</span>             <span class="hl-cm"># total attempts per entry and replica, including the first send</span>
@@ -9030,9 +9032,13 @@ VERIFIED mode=minio messages=1</code></pre></div></div><p><code>WROTE</code> rep
 
             <h2>Client Configuration</h2>
             <p>The client uses the defaults in <code>config/woodpecker.yaml</code> even when started without a configuration file. Append admission limits apply per writable segment handle.</p>
+            <p>Each writer resolves and logs its compression settings when opened. An unknown type or ZSTD level triggers a warning and falls back to the default for that setting. Both write APIs compress payloads up to 256 MiB before replication and store the original entry if compression would not reduce its encoded size. Larger payloads stay uncompressed. Properties and message IDs are preserved. Transport limits still apply.</p>
+            <p><strong>Rolling upgrades</strong> &mdash; Configure <code>compressionType: none</code> before upgrading writers. Older SDKs may return compressed bytes to applications. Upgrade all readers, including recovery jobs, before enabling compression. New readers decode mixed entries automatically. Disabling compression affects new writes only, so keep compatible readers while compressed history is retained.</p>
             <p><code>sendTimeout</code> is not an overall append, OpenWriter or Fence deadline. After sending, each entry's final ACK read has a separate internal 30-second budget in both modes, including reads within a batch. Each retry gets fresh attempt budgets.</p>
             <table class="doc-table">
                 <tr><th>Parameter</th><th>Description</th><th>Default</th></tr>
+                <tr><td>compressionType</td><td>Payload codec for new entries. Choose <code>none</code>, <code>lz4</code> or <code>zstd</code>.</td><td>zstd</td></tr>
+                <tr><td>compressionLevel</td><td>ZSTD preset. Choose <code>faster</code>, <code>default</code> or <code>better</code>. Ignored for LZ4 and uncompressed writes.</td><td>default</td></tr>
                 <tr><td>segmentAppend.queueSize</td><td>Positive entry-count admission limit in both modes, covering queued, sending, ACK-waiting and retrying entries until all replica outcomes and the ordered callback finish, even after quorum success.</td><td>10000</td></tr>
                 <tr><td>segmentAppend.maxRetries</td><td>Total attempts per entry and replica, including the initial send. 0 or 1 disables retries. Both modes retry eligible send/ACK failures on the affected replica; non-retryable failure or exhaustion requests rolling, even after quorum success.</td><td>3</td></tr>
                 <tr><td>segmentAppend.maxBatchEntries</td><td>Maximum consecutive queued entries per dispatched batch in both modes. Service mode sends one AddEntries RPC per replica; embedded mode uses local calls. Does not wait for more entries. Values &le; 1 disable batching; retries are individual.</td><td>1000</td></tr>

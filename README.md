@@ -165,6 +165,21 @@ if result.Err != nil {
 
 Service mode uses the same log/writer/reader API after client creation. Its client additionally needs the service storage configuration, an etcd client, and reachable advertised LogStore addresses; see the [service client example](https://zilliztech.github.io/woodpecker/docs.html#quickstart/service). The SDK config above is separate from the operational CLI's `cli.yaml`.
 
+### Configure entry compression
+
+The SDK reads these [defaults](config/woodpecker.yaml) when opening a log writer, including when an existing configuration omits both keys.
+
+```yaml
+woodpecker:
+  client:
+    compressionType: zstd      # none, lz4, zstd
+    compressionLevel: default  # faster, default, better (ZSTD only)
+```
+
+`Write` and `WriteAsync` compress each payload before replication and keep the original entry if the encoded size would stay the same or grow. Properties remain unchanged. The SDK skips compression for payloads over 256 MiB to bound decompression memory. Existing transport limits still apply. Readers automatically decode each entry, even with `compressionType: none`.
+
+**Rolling upgrades** — Set `compressionType: none` on all writers before deploying the new SDK. Older readers can return compressed bytes as application data. Upgrade every reader, including replay and recovery jobs, before opening writers with compression enabled. Setting `none` again affects new writes only. Keep compatible readers until all compressed entries have expired or been removed.
+
 ### Install the operational CLI
 
 Download the binary for your OS and architecture from [Releases](https://github.com/zilliztech/woodpecker/releases/tag/v0.1.47). For example, on macOS with Apple Silicon:

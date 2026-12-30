@@ -1969,6 +1969,10 @@ func TestStagedStorageService_Failover_Case6_FullClusterRestartDurability(t *tes
 	writtenPayloads := make([]string, totalEntries)
 	for i := 0; i < totalEntries; i++ {
 		payload := fmt.Sprintf("case6 durable entry %d", i)
+		// Recover both raw and compressed entries from the same segment.
+		if i%2 != 0 {
+			payload = strings.Repeat(payload, 16)
+		}
 		writtenPayloads[i] = payload
 		result := logWriter.Write(ctx, &log.WriteMessage{Payload: []byte(payload)})
 		require.NoError(t, result.Err, "Failed to write entry %d", i)
